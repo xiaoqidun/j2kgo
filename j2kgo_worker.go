@@ -20,7 +20,7 @@ import (
 	"sync"
 )
 
-// 并行解码的调度器和单个工作协程预留内存，单位为字节
+// 并行解码的调度器和单个工作Goroutine预留内存，单位为字节
 const (
 	decodePoolMemory   = 1024
 	decodeWorkerMemory = 256
@@ -112,10 +112,10 @@ func (w decodeWork) workers(requested int, memory uint64) int {
 	return max(1, min(maximum, w.count, int(min(uint64(maximum), (memory-w.largest-decodePoolMemory)/decodeWorkerMemory))))
 }
 
-// run 执行码块任务并等待全部工作协程退出，复用缓冲的保留容量额外计入预算
+// run 执行码块任务并等待全部工作Goroutine退出，复用缓冲的保留容量额外计入预算
 // 缓冲复用不挤占既有任务的并发预算，内存不足以并发时自动串行
-// 工作协程的panic在任务全部退出后由调用协程重新触发
-// 入参: ctx 上下文, workers 并发上限, memory 可用内存, produce 逐个提交任务
+// 工作Goroutine的panic在任务全部退出后由调用Goroutine重新触发
+// 入参: ctx Context, workers 并发上限, memory 可用内存, produce 逐个提交任务
 // 返回: error 取消、任务执行或任务提交错误
 func (w decodeWork) run(ctx context.Context, workers int, memory uint64, produce func(func(uint64, func(context.Context, *codeBlock) error) error) error) error {
 	if err := ctx.Err(); err != nil {
@@ -135,7 +135,8 @@ func (w decodeWork) run(ctx context.Context, workers int, memory uint64, produce
 	if workers == 1 {
 		var buffer *codeBlock
 		if blockSize > 0 {
-			buffer = newBlockBuffer(blockSize)
+			buffer = acquireBlockBuffer(blockSize)
+			defer releaseBlockBuffer(buffer)
 		}
 		return produce(func(need uint64, run func(context.Context, *codeBlock) error) error {
 			if err := ctx.Err(); err != nil {
@@ -194,7 +195,7 @@ func (w decodeWork) run(ctx context.Context, workers int, memory uint64, produce
 	return err
 }
 
-// submit 等待可用内存和空闲工作协程，提交单个任务
+// submit 等待可用内存和空闲工作Goroutine，提交单个任务
 // 入参: memory 任务所需内存, run 任务函数
 // 返回: error 错误信息
 func (p *decodePool) submit(memory uint64, run func(context.Context, *codeBlock) error) error {
@@ -228,7 +229,8 @@ func (p *decodePool) work() {
 	defer p.wait.Done()
 	var buffer *codeBlock
 	if p.blockSize > 0 {
-		buffer = newBlockBuffer(p.blockSize)
+		buffer = acquireBlockBuffer(p.blockSize)
+		defer releaseBlockBuffer(buffer)
 	}
 	for task := range p.tasks {
 		p.execute(task, buffer)
@@ -236,7 +238,7 @@ func (p *decodePool) work() {
 }
 
 // execute 执行任务并归还内存预算，发生错误或panic时记录原因并取消其余任务
-// 入参: task 解码任务, buffer 当前工作协程的复用缓冲，可为nil
+// 入参: task 解码任务, buffer 当前工作Goroutine的复用缓冲，可为nil
 func (p *decodePool) execute(task decodeTask, buffer *codeBlock) {
 	var err error
 	finished := false

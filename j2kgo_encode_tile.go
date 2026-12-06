@@ -157,7 +157,7 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
-		err = transformWaveletWorkers(ctx, samples.integers, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers, wavelet53)
+		err = transformWaveletWorkers(ctx, samples.integers, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers, wavelet53[int64])
 	} else {
 		err = transformWaveletWorkers(ctx, samples.floats, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers, wavelet97)
 	}

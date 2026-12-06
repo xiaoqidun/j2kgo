@@ -404,10 +404,25 @@ func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, resul
 			count = 3
 		}
 		var samples [3]tileSamples
+		releaseSamples := func() {
+			for c := range count {
+				samples[c].release()
+			}
+		}
 		remaining := limits
 		window := result.components[first].storage
 		for c := 1; c < count; c++ {
 			window = window.Union(result.components[first+c].storage)
+		}
+		useInt32 := params.styles[first].reversible
+		for c := range count {
+			layout := layouts[first+c]
+			layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
+			layout.coding.levels -= d.options.Reduce
+			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
+			if !canUseInt32Wavelet(&layout, d.info.Components[first+c].Precision) {
+				useInt32 = false
+			}
 		}
 		for c := range count {
 			layout := layouts[first+c]
@@ -416,34 +431,43 @@ func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, resul
 			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
 			area := layout.bounds.Intersect(window)
 			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, remaining, d.options.Workers)
+				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, d.options.Workers)
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, area, remaining, d.options.Workers)
+				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, d.options.Workers)
 			}
 			if err != nil {
+				releaseSamples()
 				return err
 			}
-			used := uint64(cap(samples[c].integers)+cap(samples[c].floats)) * 8
+			used := uint64(len(samples[c].int32s))*4 + uint64(len(samples[c].integers)+len(samples[c].floats))*8
 			if used >= remaining.MaxMemoryBytes {
+				releaseSamples()
 				return &LimitError{Resource: "tile samples", Limit: remaining.MaxMemoryBytes, Required: used + 1}
 			}
 			remaining.MaxMemoryBytes -= used
 		}
 		if count == 3 {
 			if params.styles[0].reversible {
-				err = transformRCT(ctx, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, true)
+				if useInt32 {
+					err = transformRCT(ctx, [3][]int32{samples[0].int32s, samples[1].int32s, samples[2].int32s}, true)
+				} else {
+					err = transformRCT(ctx, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, true)
+				}
 			} else {
 				err = transformICT(ctx, [3][]float64{samples[0].floats, samples[1].floats, samples[2].floats}, true)
 			}
 			if err != nil {
+				releaseSamples()
 				return err
 			}
 		}
 		for c := range count {
 			if err := storeTileSamples(ctx, &result.components[first+c], samples[c]); err != nil {
+				releaseSamples()
 				return err
 			}
 		}
+		releaseSamples()
 		first += count
 	}
 	return nil
@@ -724,28 +748,116 @@ func (r *packetByteReader) ReadByte() (byte, error) {
 // 返回: error 错误信息
 func storeTileSamples(ctx context.Context, target *Component, source tileSamples) error {
 	bounds := source.bounds.Intersect(target.storage)
+	if bounds.Empty() {
+		return nil
+	}
 	lo, hi := sampleRange(target.info)
 	offset := int64(0)
 	if !target.info.Signed {
 		offset = int64(1) << (target.info.Precision - 1)
 	}
+	loAdj, hiAdj := lo-offset, hi-offset
+	srcStride := source.bounds.Dx()
+	dstStride := target.storage.Dx()
+	width := bounds.Dx()
+	xShiftSrc := bounds.Min.X - source.bounds.Min.X
+	xShiftDst := bounds.Min.X - target.storage.Min.X
+	if source.int32s != nil {
+		lo32, hi32, off32 := int32(loAdj), int32(hiAdj), int32(offset)
+		if target.width == 1 {
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+				dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+				for i, v := range srcRow {
+					if v < lo32 {
+						v = lo32
+					} else if v > hi32 {
+						v = hi32
+					}
+					dstRow[i] = byte(v + off32)
+				}
+			}
+			return nil
+		}
+		if target.width == 2 {
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+				dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
+				dstRow := target.data[dstOff : dstOff+width*2]
+				for i, v := range srcRow {
+					if v < lo32 {
+						v = lo32
+					} else if v > hi32 {
+						v = hi32
+					}
+					binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(v+off32))
+				}
+			}
+			return nil
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+			for i, v := range srcRow {
+				if v < lo32 {
+					v = lo32
+				} else if v > hi32 {
+					v = hi32
+				}
+				target.setSample(bounds.Min.X+i, y, int64(v+off32))
+			}
+		}
+		return nil
+	}
+	if source.integers != nil {
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			srcRow := source.integers[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+			for i, v := range srcRow {
+				value := max(loAdj, min(hiAdj, v)) + offset
+				target.setSample(bounds.Min.X+i, y, value)
+			}
+		}
+		return nil
+	}
+	fLo, fHi, fOff := float64(lo), float64(hi), float64(offset)
+	if target.width == 1 {
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+			dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+			for i, v := range srcRow {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return FormatError("nonfinite reconstructed sample")
+				}
+				dstRow[i] = byte(int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5)))
+			}
+		}
+		return nil
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			index := (y-source.bounds.Min.Y)*source.bounds.Dx() + x - source.bounds.Min.X
-			var value int64
-			if source.integers != nil {
-				value = max(lo-offset, min(hi-offset, source.integers[index])) + offset
-			} else {
-				v := source.floats[index]
-				if math.IsNaN(v) || math.IsInf(v, 0) {
-					return FormatError("nonfinite reconstructed sample")
-				}
-				value = int64(math.Floor(max(float64(lo), min(float64(hi), v+float64(offset))) + 0.5))
+		srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+		for i, v := range srcRow {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return FormatError("nonfinite reconstructed sample")
 			}
-			target.setSample(x, y, value)
+			value := int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5))
+			target.setSample(bounds.Min.X+i, y, value)
 		}
 	}
 	return nil

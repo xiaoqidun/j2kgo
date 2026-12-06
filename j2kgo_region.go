@@ -55,9 +55,9 @@ func selectRegionBlocks(layout *componentLayout, region image.Rectangle, reduce 
 }
 
 // reconstructRegion 只重建目标区域及小波提升所需的邻域
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 精度, region 区域, limits 资源限制, workers 并发上限
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 精度, useInt32 是否使用32位样本缓冲, region 区域, limits 资源限制, workers 并发上限
 // 返回: tileSamples 区域样本, error 错误信息
-func reconstructRegion(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, region image.Rectangle, limits Limits, workers int) (tileSamples, error) {
+func reconstructRegion(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, useInt32 bool, region image.Rectangle, limits Limits, workers int) (tileSamples, error) {
 	if err := ctx.Err(); err != nil {
 		return tileSamples{}, err
 	}
@@ -70,7 +70,11 @@ func reconstructRegion(ctx context.Context, source *inputSource, layout *compone
 	}
 	var err error
 	if layout.coding.reversible {
-		result.integers, err = reconstructWindow[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet53)
+		if useInt32 {
+			result.int32s, err = reconstructWindow[int32](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet53[int32])
+		} else {
+			result.integers, err = reconstructWindow[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet53[int64])
+		}
 	} else {
 		result.floats, err = reconstructWindow[float64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet97)
 	}
@@ -101,6 +105,7 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 	}
 	var regions [33]image.Rectangle
 	count, column := uint64(0), uint64(0)
+	elemBytes := sampleElemBytes[T]()
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -108,14 +113,14 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), layout.coding.reversible)
 			column = max(column, uint64(window.Dy()))
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/8))
+		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
 		if err != nil {
 			return nil, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	memory, err := checkedProduct("region wavelet memory", count+column, 8, limits.MaxMemoryBytes)
+	memory, err := checkedProduct("region wavelet memory", count+column, elemBytes, limits.MaxMemoryBytes)
 	if err != nil {
 		return nil, err
 	}

@@ -37,12 +37,12 @@ const (
 
 // waveletSample 小波变换样本类型
 type waveletSample interface {
-	int64 | float64
+	int32 | int64 | float64
 }
 
 // wavelet53 执行单轴5/3提升变换，保留交错顺序
 // 入参: values 样本, origin 轴起点, inverse 是否逆变换
-func wavelet53(values []int64, origin int, inverse bool) {
+func wavelet53[T int32 | int64](values []T, origin int, inverse bool) {
 	n := len(values)
 	if n < 2 {
 		if n == 1 && origin&1 != 0 {
@@ -67,7 +67,7 @@ func wavelet53(values []int64, origin int, inverse bool) {
 
 // update53 执行5/3小波更新步骤
 // 入参: values 样本, parity 待处理下标的奇偶性, inverse 是否逆变换
-func update53(values []int64, parity int, inverse bool) {
+func update53[T int32 | int64](values []T, parity int, inverse bool) {
 	last := len(values) - 1
 	if inverse {
 		if parity == 0 {
@@ -108,7 +108,7 @@ func update53(values []int64, parity int, inverse bool) {
 
 // predict53 执行5/3小波预测步骤
 // 入参: values 样本, parity 待处理下标的奇偶性, inverse 是否逆变换
-func predict53(values []int64, parity int, inverse bool) {
+func predict53[T int32 | int64](values []T, parity int, inverse bool) {
 	last := len(values) - 1
 	if inverse {
 		if parity == 0 {
@@ -264,8 +264,8 @@ func waveletRepack[T waveletSample](dst, src []T, origin int) {
 	}
 }
 
-// transformWaveletWorkers 在内存预算内使用列分块和并发协程执行二维多级变换
-// 入参: ctx 上下文, data 样本, stride 行跨度, bounds 分量边界, levels 分解级数, inverse 是否逆变换, budget 可用工作内存字节数, workers 并发上限, line 单轴变换
+// transformWaveletWorkers 在内存预算内使用列分块和并发Goroutine执行二维多级变换
+// 入参: ctx Context, data 样本, stride 行跨度, bounds 分量边界, levels 分解级数, inverse 是否逆变换, budget 可用工作内存字节数, workers 并发上限, line 单轴变换
 // 返回: error 错误信息
 func transformWaveletWorkers[T waveletSample](ctx context.Context, data []T, stride int, bounds image.Rectangle, levels int, inverse bool, budget uint64, workers int, line func([]T, int, bool)) error {
 	return transformWaveletPlan(ctx, data, stride, bounds, levels, inverse, nil, budget, workers, line)
@@ -292,12 +292,13 @@ func transformWaveletPlan[T waveletSample](ctx context.Context, data []T, stride
 	if span+uint64(w) > uint64(len(data)) {
 		return FormatError("wavelet buffer size")
 	}
+	elemBytes := sampleElemBytes[T]()
 	if scratch != nil {
 		if len(scratch)/2 < max(w, h) {
 			return FormatError("wavelet buffer size")
 		}
-		budget = uint64(len(scratch)) * 8
-	} else if budget/16 < uint64(max(w, h)) {
+		budget = uint64(len(scratch)) * elemBytes
+	} else if budget/(2*elemBytes) < uint64(max(w, h)) {
 		return FormatError("wavelet buffer size")
 	}
 	nWorkers := 1
@@ -306,16 +307,19 @@ func transformWaveletPlan[T waveletSample](ctx context.Context, data []T, stride
 	}
 	strip := min(waveletColStrip, w)
 	perWorker := max(w, strip*h)
-	if nWorkers > 1 && uint64(nWorkers)*uint64(perWorker)*8 > budget {
-		nWorkers = max(1, int(budget/(uint64(perWorker)*8)))
+	if nWorkers > 1 && uint64(nWorkers)*uint64(perWorker)*elemBytes > budget {
+		nWorkers = max(1, int(budget/(uint64(perWorker)*elemBytes)))
 	}
-	if nWorkers == 1 && uint64(perWorker)*8 > budget {
-		strip = max(1, int((budget/8)/uint64(h)))
+	if nWorkers == 1 && uint64(perWorker)*elemBytes > budget {
+		strip = max(1, int((budget/elemBytes)/uint64(h)))
 		perWorker = max(w, strip*h)
 	}
 	workBuf := scratch
+	var pooledWork []T
 	if nWorkers > 1 || len(workBuf) < perWorker {
-		workBuf = make([]T, nWorkers*perWorker)
+		pooledWork = acquireWaveletWork[T](nWorkers * perWorker)
+		workBuf = pooledWork
+		defer releaseWaveletWork(pooledWork)
 	}
 	var stages [33]image.Rectangle
 	stages[0] = bounds
@@ -355,7 +359,7 @@ func transformWaveletPlan[T waveletSample](ctx context.Context, data []T, stride
 }
 
 // waveletRows 原位处理当前分解级的全部行
-// 入参: ctx 上下文, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单协程缓冲长度, workers 并发数, line 单轴变换
+// 入参: ctx Context, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数, line 单轴变换
 // 返回: error 错误信息
 func waveletRows[T waveletSample](ctx context.Context, data []T, stride int, bounds image.Rectangle, inverse bool, workBuf []T, perWorker, workers int, line func([]T, int, bool)) error {
 	w, h := bounds.Dx(), bounds.Dy()
@@ -391,7 +395,7 @@ func waveletRows[T waveletSample](ctx context.Context, data []T, stride int, bou
 }
 
 // waveletCols 按列分块转置执行当前分解级的垂直变换
-// 入参: ctx 上下文, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单协程缓冲长度, strip 分块列数, workers 并发数, line 单轴变换
+// 入参: ctx Context, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 分块列数, workers 并发数, line 单轴变换
 // 返回: error 错误信息
 func waveletCols[T waveletSample](ctx context.Context, data []T, stride int, bounds image.Rectangle, inverse bool, workBuf []T, perWorker, strip, workers int, line func([]T, int, bool)) error {
 	w, h := bounds.Dx(), bounds.Dy()
@@ -475,8 +479,8 @@ func waveletCols[T waveletSample](ctx context.Context, data []T, stride int, bou
 	})
 }
 
-// runWaveletWorkers 将连续区间切分给多个工作协程并行执行
-// 入参: ctx 上下文, workers 并发数, count 总任务数, fn 区间处理函数
+// runWaveletWorkers 将连续区间切分给多个工作Goroutine并行执行
+// 入参: ctx Context, workers 并发数, count 总任务数, fn 区间处理函数
 // 返回: error 错误信息
 func runWaveletWorkers(ctx context.Context, workers, count int, fn func(context.Context, int, int, int) error) error {
 	if workers <= 1 || count <= 1 {

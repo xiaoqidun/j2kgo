@@ -22,14 +22,63 @@ import (
 // tileSamples 保存小波逆变换后的分量样本，尚未进行分量逆变换和直流偏移恢复
 type tileSamples struct {
 	bounds   image.Rectangle
+	int32s   []int32
 	integers []int64
 	floats   []float64
+	pooled   bool
+}
+
+// release 将池化借出的分量样本缓冲归还分桶池
+func (s *tileSamples) release() {
+	if !s.pooled {
+		return
+	}
+	s.pooled = false
+	if s.int32s != nil {
+		releaseInt32Slice(s.int32s)
+		s.int32s = nil
+	}
+	if s.integers != nil {
+		releaseInt64Slice(s.integers)
+		s.integers = nil
+	}
+	if s.floats != nil {
+		releaseFloat64Slice(s.floats)
+		s.floats = nil
+	}
+}
+
+// canUseInt32Wavelet 严格判断可逆5/3小波与后续RCT是否在int32范围内数学零溢出
+// 入参: layout 分量分区, precision 分量精度
+// 返回: bool 是否可安全使用int32缓冲
+func canUseInt32Wavelet(layout *componentLayout, precision uint8) bool {
+	if !layout.coding.reversible || precision > 16 || layout.coding.levels > 9 {
+		return false
+	}
+	maxPlanes := 0
+	for _, resolution := range layout.resolutions {
+		for _, precinct := range resolution.precincts {
+			for _, band := range precinct.bands {
+				for i := range band.blocks {
+					block := &band.blocks[i]
+					if len(block.segments) == 0 || block.segments[0].retained == 0 {
+						continue
+					}
+					planes := block.bitPlanes - int(layout.roi)
+					if planes > maxPlanes {
+						maxPlanes = planes
+					}
+				}
+			}
+		}
+	}
+	return maxPlanes+3*layout.coding.levels <= 28
 }
 
 // reconstructComponent 解码瓦片分量的各子带并执行逆小波变换
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, limits 可用资源限制, workers 并发上限
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, useInt32 是否使用32位样本缓冲, limits 可用资源限制, workers 并发上限
 // 返回: tileSamples 分量样本, error 错误信息
-func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, limits Limits, workers int) (tileSamples, error) {
+func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, useInt32 bool, limits Limits, workers int) (tileSamples, error) {
 	if err := ctx.Err(); err != nil {
 		return tileSamples{}, err
 	}
@@ -45,32 +94,47 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	if err != nil {
 		return tileSamples{}, err
 	}
-	memory, err := checkedProduct("wavelet memory", count, 8, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
+	elemBytes := uint64(8)
+	if layout.coding.reversible && useInt32 {
+		elemBytes = 4
+	}
+	memory, err := checkedProduct("wavelet memory", count, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
 	if err != nil {
 		return tileSamples{}, err
 	}
 	scratchSize := uint64(max(layout.bounds.Dx(), layout.bounds.Dy())) * 2
-	memory, err = checkTotal("wavelet memory", memory, scratchSize*8, limits.MaxMemoryBytes)
+	memory, err = checkTotal("wavelet memory", memory, scratchSize*elemBytes, limits.MaxMemoryBytes)
 	if err != nil {
 		return tileSamples{}, err
 	}
 	available := limits.MaxMemoryBytes - memory
+	result.pooled = true
 	if layout.coding.reversible {
-		result.integers = make([]int64, int(count))
+		if useInt32 {
+			result.int32s = acquireInt32Slice(int(count), true)
+		} else {
+			result.integers = acquireInt64Slice(int(count), true)
+		}
 	} else {
-		result.floats = make([]float64, int(count))
+		result.floats = acquireFloat64Slice(int(count), true)
 	}
 	if err := loadComponentBands(ctx, source, layout, quant, precision, result, available, workers); err != nil {
+		result.release()
 		return tileSamples{}, err
 	}
-	waveletBudget := available + scratchSize*8
+	waveletBudget := available + scratchSize*elemBytes
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
-		err = transformWaveletWorkers(ctx, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet53)
+		if useInt32 {
+			err = transformWaveletWorkers(ctx, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet53[int32])
+		} else {
+			err = transformWaveletWorkers(ctx, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet53[int64])
+		}
 	} else {
 		err = transformWaveletWorkers(ctx, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet97)
 	}
 	if err != nil {
+		result.release()
 		return tileSamples{}, err
 	}
 	return result, nil
@@ -138,7 +202,11 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 									index := (y-block.bounds.Min.Y)*block.bounds.Dx() + x - block.bounds.Min.X
 									target := (y-band.bounds.Min.Y+yOffset)*layout.bounds.Dx() + x - band.bounds.Min.X + xOffset
 									if layout.coding.reversible {
-										result.integers[target] = decoded.coefficient(index, true)
+										if result.int32s != nil {
+											result.int32s[target] = int32(decoded.coefficient(index, true))
+										} else {
+											result.integers[target] = decoded.coefficient(index, true)
+										}
 									} else {
 										result.floats[target] = decoded.coefficientFloat(index, scale)
 									}

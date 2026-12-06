@@ -22,28 +22,46 @@ import (
 // transformRCT 对前三个等尺寸分量执行T.800附录G的可逆变换
 // 入参: ctx 上下文, planes 分量样本, inverse 是否逆变换
 // 返回: error 错误信息
-func transformRCT(ctx context.Context, planes [3][]int64, inverse bool) error {
+func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse bool) error {
 	if len(planes[0]) != len(planes[1]) || len(planes[0]) != len(planes[2]) {
 		return FormatError("component transform dimensions")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for i := range planes[0] {
+	p0, p1, p2 := planes[0], planes[1], planes[2]
+	if _, is32 := any(p0).([]int32); is32 {
+		for i := range p0 {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			a, b, c := p0[i], p1[i], p2[i]
+			if inverse {
+				g := a - ((b + c) >> 2)
+				p0[i], p1[i], p2[i] = c+g, g, b+g
+			} else {
+				p0[i], p1[i], p2[i] = (a+2*b+c)>>2, c-b, a-b
+			}
+		}
+		return nil
+	}
+	for i := range p0 {
 		if i&4095 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		a, b, c := planes[0][i], planes[1][i], planes[2][i]
+		a, b, c := int64(p0[i]), int64(p1[i]), int64(p2[i])
 		if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
 			return FormatError("component transform arithmetic range")
 		}
 		if inverse {
 			g := a - ((b + c) >> 2)
-			planes[0][i], planes[1][i], planes[2][i] = c+g, g, b+g
+			p0[i], p1[i], p2[i] = T(c+g), T(g), T(b+g)
 		} else {
-			planes[0][i], planes[1][i], planes[2][i] = (a+2*b+c)>>2, c-b, a-b
+			p0[i], p1[i], p2[i] = T((a+2*b+c)>>2), T(c-b), T(a-b)
 		}
 	}
 	return nil
