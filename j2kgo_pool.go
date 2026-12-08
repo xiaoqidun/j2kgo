@@ -27,12 +27,19 @@ const (
 	poolBuckets  = poolMaxShift - poolMinShift + 1
 )
 
-// 分桶切片池与码块工作缓冲池，复用高频临时内存以降低GC压力
+// blockScratch 保存单个工作Goroutine复用的码块缓冲与码字切片
+type blockScratch struct {
+	block       *codeBlock
+	codewordBuf []byte
+	segmentsBuf []blockSegment
+}
+
+// 分桶切片池与工作缓冲池，复用高频临时内存以降低GC压力
 var (
 	int32SlicePools   [poolBuckets]sync.Pool
 	int64SlicePools   [poolBuckets]sync.Pool
 	float64SlicePools [poolBuckets]sync.Pool
-	codeBlockPool     sync.Pool
+	blockScratchPool  sync.Pool
 )
 
 // sampleElemBytes 返回样本类型的单元素字节数
@@ -186,24 +193,47 @@ func releaseWaveletWork[T waveletSample](s []T) {
 	}
 }
 
-// acquireBlockBuffer 从池借用或分配码块工作缓冲
-// 入参: samples 所需样本数
-// 返回: *codeBlock 码块工作缓冲
-func acquireBlockBuffer(samples int) *codeBlock {
-	if samples <= 4096 {
-		if raw := codeBlockPool.Get(); raw != nil {
-			return raw.(*codeBlock)
-		}
-		return newBlockBuffer(4096)
+// acquireBlockScratch 从池借用或分配单工作Goroutine专属的码块与码字复用缓冲
+// 入参: blockSize 所需码块样本数，零值表示不预分配码块缓冲
+// 返回: *blockScratch 工作复用缓冲
+func acquireBlockScratch(blockSize int) *blockScratch {
+	var s *blockScratch
+	if raw := blockScratchPool.Get(); raw != nil {
+		s = raw.(*blockScratch)
+	} else {
+		s = &blockScratch{}
 	}
-	return newBlockBuffer(samples)
+	if blockSize > 0 && blockSize <= 4096 {
+		if s.block == nil || cap(s.block.mag32) < 4096 {
+			s.block = newBlockBuffer(4096)
+		}
+	}
+	return s
 }
 
-// releaseBlockBuffer 将码块工作缓冲归还池中
-// 入参: buf 码块工作缓冲
-func releaseBlockBuffer(buf *codeBlock) {
-	if buf == nil || cap(buf.magnitude) != 4096 {
+// releaseBlockScratch 清理引用后将工作复用缓冲归还池中，限制保留容量防止大内存滞留
+// 入参: s 工作复用缓冲
+func releaseBlockScratch(s *blockScratch) {
+	if s == nil {
 		return
 	}
-	codeBlockPool.Put(buf)
+	if cap(s.segmentsBuf) > 64 {
+		s.segmentsBuf = nil
+	} else if cap(s.segmentsBuf) > 0 {
+		clear(s.segmentsBuf[:cap(s.segmentsBuf)])
+		s.segmentsBuf = s.segmentsBuf[:0]
+	}
+	if cap(s.codewordBuf) > 65536 {
+		s.codewordBuf = nil
+	} else {
+		s.codewordBuf = s.codewordBuf[:0]
+	}
+	if s.block != nil {
+		if cap(s.block.mag32) != 4096 {
+			s.block = nil
+		} else if cap(s.block.magnitude) > 4096 {
+			s.block.magnitude = nil
+		}
+	}
+	blockScratchPool.Put(s)
 }

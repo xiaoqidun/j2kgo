@@ -40,6 +40,20 @@ type encodedBlockResult struct {
 	prefixes []ratePoint
 }
 
+// encodeBlockTask 保存单个待编码码块的平坦任务参数
+type encodeBlockTask struct {
+	block            *packetBlock
+	bandBounds       image.Rectangle
+	xOffset          int
+	yOffset          int
+	orientation      bandOrientation
+	maxPlanes        int
+	scale            float64
+	distortionWeight float64
+	limit            int64
+	memory           uint64
+}
+
 // tile 编码一个瓦片并直接写出各段码字
 // 入参: raster 原始图像, plan 编码参数, index 瓦片序号
 // 返回: error 错误信息
@@ -112,13 +126,7 @@ func (w *codestreamWriter) tile(raster *Raster, plan encodingPlan, index int) er
 			}
 		}
 		if count == 3 {
-			var err error
-			if reversible {
-				err = transformRCT(w.ctx, [3][]int64{planes[0].integers, planes[1].integers, planes[2].integers}, false)
-			} else {
-				err = transformICT(w.ctx, [3][]float64{planes[0].floats, planes[1].floats, planes[2].floats}, false)
-			}
-			if err != nil {
+			if err := applyColorTransform(w.ctx, planes, reversible, false, plan.workers); err != nil {
 				return err
 			}
 		}
@@ -157,9 +165,9 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
-		err = transformWaveletWorkers(ctx, samples.integers, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers, wavelet53[int64])
+		err = transformWavelet53(ctx, samples.integers, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
 	} else {
-		err = transformWaveletWorkers(ctx, samples.floats, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers, wavelet97)
+		err = transformWavelet97(ctx, samples.floats, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
 	}
 	t.budget.used -= minWavelet
 	if err != nil {
@@ -185,14 +193,49 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	defer func() { t.budget.used -= resultsMem }()
 	var work decodeWork
 	available := t.budget.limit - t.budget.used
-	for _, resolution := range layout.resolutions {
+	tasks := make([]encodeBlockTask, 0, blockCount)
+	for level, resolution := range layout.resolutions {
+		low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
 		for _, precinct := range resolution.precincts {
 			for _, band := range precinct.bands {
+				xOffset, yOffset, bandIndex := 0, 0, 0
+				if band.orientation&1 != 0 {
+					xOffset = low.Dx()
+				}
+				if band.orientation&2 != 0 {
+					yOffset = low.Dy()
+				}
+				if level > 0 {
+					bandIndex = 3*(level-1) + int(band.orientation)
+				}
+				step, err := quant.step(bandIndex, layout.coding.levels)
+				if err != nil {
+					return err
+				}
+				scale := quantizationScale(info.Precision, band.orientation, step)
+				distortionWeight := weight * layout.coding.rateWeight(level, band.orientation)
+				if !layout.coding.reversible {
+					distortionWeight *= scale * scale
+				}
+				limit := int64(1) << max(0, band.maxPlanes)
 				for i := range band.blocks {
 					block := &band.blocks[i]
-					if err := work.addEncode(block.bounds.Dx()*block.bounds.Dy(), available); err != nil {
+					need, err := work.addEncode(block.bounds.Dx()*block.bounds.Dy(), available)
+					if err != nil {
 						return err
 					}
+					tasks = append(tasks, encodeBlockTask{
+						block:            block,
+						bandBounds:       band.bounds,
+						xOffset:          xOffset,
+						yOffset:          yOffset,
+						orientation:      band.orientation,
+						maxPlanes:        band.maxPlanes,
+						scale:            scale,
+						distortionWeight: distortionWeight,
+						limit:            limit,
+						memory:           need,
+					})
 				}
 			}
 		}
@@ -229,77 +272,45 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 		}
 		return nil
 	}
-	err = work.run(ctx, workers, available, func(submit func(uint64, func(context.Context, *codeBlock) error) error) error {
-		resultIdx := 0
-		for level, resolution := range layout.resolutions {
-			low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
-			for _, precinct := range resolution.precincts {
-				for _, band := range precinct.bands {
-					xOffset, yOffset, bandIndex := 0, 0, 0
-					if band.orientation&1 != 0 {
-						xOffset = low.Dx()
-					}
-					if band.orientation&2 != 0 {
-						yOffset = low.Dy()
-					}
-					if level > 0 {
-						bandIndex = 3*(level-1) + int(band.orientation)
-					}
-					step, err := quant.step(bandIndex, layout.coding.levels)
-					if err != nil {
-						return err
-					}
-					scale := quantizationScale(info.Precision, band.orientation, step)
-					distortionWeight := weight * layout.coding.rateWeight(level, band.orientation)
-					if !layout.coding.reversible {
-						distortionWeight *= scale * scale
-					}
-					limit := int64(1) << max(0, band.maxPlanes)
-					bandBounds := band.bounds
-					orientation := band.orientation
-					for i := range band.blocks {
-						block := &band.blocks[i]
-						idx := resultIdx
-						resultIdx++
-						count := block.bounds.Dx() * block.bounds.Dy()
-						need := uint64(count)*11 + 512
-						if err := submit(need, func(ctx context.Context, buffer *codeBlock) error {
-							b, err := reuseCodeBlock(buffer, block.bounds.Dx(), block.bounds.Dy(), orientation, layout.coding.style, Limits{MaxMemoryBytes: need})
-							if err != nil {
-								return err
-							}
-							planes, initBase, initROI, err := loadEncodeBlock(b, samples, mask, layout.bounds.Dx(), bandBounds, block.bounds, xOffset, yOffset, layout.coding.reversible, scale, limit, layout.roi, needRates)
-							if err != nil {
-								return err
-							}
-							encoded, points, err := encodePreparedBlock(ctx, b, planes, initBase, initROI, needRates)
-							if err != nil {
-								return err
-							}
-							var prefixes []ratePoint
-							if needRates {
-								for n := range points {
-									points[n].distortion *= distortionWeight
-								}
-								if len(points) > 165 {
-									prefixes = points
-									points = make([]ratePoint, len(prefixes))
-									copy(points, prefixes)
-								}
-								points = rateHull(points)
-							}
-							if err := chargeOutput(encoded, points, prefixes); err != nil {
-								return err
-							}
-							results[idx] = encodedBlockResult{block: block, encoded: encoded, points: points, prefixes: prefixes}
-							return nil
-						}); err != nil {
-							return err
-						}
-					}
-				}
-			}
+	stride := layout.bounds.Dx()
+	reversible := layout.coding.reversible
+	style := layout.coding.style
+	roi := layout.roi
+	err = work.runTasks(ctx, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		var buffer *codeBlock
+		if reuseBlock {
+			buffer = scratch.block
 		}
+		use32 := task.maxPlanes <= 30
+		b, err := reuseCodeBlock(buffer, task.block.bounds.Dx(), task.block.bounds.Dy(), task.orientation, style, use32, Limits{MaxMemoryBytes: task.memory})
+		if err != nil {
+			return err
+		}
+		planes, initBase, initROI, err := loadEncodeBlock(b, samples, mask, stride, task.bandBounds, task.block.bounds, task.xOffset, task.yOffset, reversible, task.scale, task.limit, roi, needRates)
+		if err != nil {
+			return err
+		}
+		encoded, points, err := encodePreparedBlock(wctx, b, planes, initBase, initROI, needRates)
+		if err != nil {
+			return err
+		}
+		var prefixes []ratePoint
+		if needRates {
+			for n := range points {
+				points[n].distortion *= task.distortionWeight
+			}
+			if len(points) > 165 {
+				prefixes = points
+				points = make([]ratePoint, len(prefixes))
+				copy(points, prefixes)
+			}
+			points = rateHull(points)
+		}
+		if err := chargeOutput(encoded, points, prefixes); err != nil {
+			return err
+		}
+		results[idx] = encodedBlockResult{block: task.block, encoded: encoded, points: points, prefixes: prefixes}
 		return nil
 	})
 	if err != nil {
@@ -337,6 +348,68 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 	bw := blockBounds.Dx()
 	planes := 0
 	var initBase, initROI float64
+	if b.use32 && mask == nil && shift == 0 {
+		mag32 := b.mag32
+		flags := b.flags
+		if reversible {
+			integers := samples.integers
+			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+				srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
+				dstRow := (y - blockBounds.Min.Y) * bw
+				for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
+					value := integers[srcRow+x]
+					if value <= -limit || value >= limit {
+						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+					}
+					target := dstRow + x - blockBounds.Min.X
+					if value < 0 {
+						flags[target] = blockNegative
+						value = -value
+					}
+					mag := uint32(value)
+					mag32[target] = mag
+					if depth := bits.Len32(mag); depth > planes {
+						planes = depth
+					}
+					if needRates && mag != 0 {
+						d := float64(mag)
+						initBase += d * d
+					}
+				}
+			}
+			return planes, initBase, 0, nil
+		}
+		floats := samples.floats
+		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+			srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
+			dstRow := (y - blockBounds.Min.Y) * bw
+			for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
+				v := floats[srcRow+x] / scale
+				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+					return 0, 0, 0, FormatError("quantized coefficient range")
+				}
+				value := int64(v)
+				if value <= -limit || value >= limit {
+					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+				}
+				target := dstRow + x - blockBounds.Min.X
+				if value < 0 {
+					flags[target] = blockNegative
+					value = -value
+				}
+				mag := uint32(value)
+				mag32[target] = mag
+				if depth := bits.Len32(mag); depth > planes {
+					planes = depth
+				}
+				if needRates && mag != 0 {
+					d := float64(mag)
+					initBase += d * d
+				}
+			}
+		}
+		return planes, initBase, 0, nil
+	}
 	for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
 		srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
 		dstRow := (y - blockBounds.Min.Y) * bw
@@ -348,7 +421,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				value = samples.integers[source]
 			} else {
 				v := samples.floats[source] / scale
-				if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) >= 1<<62 {
+				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
 					return 0, 0, 0, FormatError("quantized coefficient range")
 				}
 				value = int64(v)
@@ -364,7 +437,11 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				value = -value
 			}
 			mag := uint64(value)
-			b.magnitude[target] = mag
+			if b.use32 {
+				b.mag32[target] = uint32(mag)
+			} else {
+				b.magnitude[target] = mag
+			}
 			depth := bits.Len64(mag)
 			if depth > 62 {
 				return 0, 0, 0, UnsupportedError("code-block coefficient precision")

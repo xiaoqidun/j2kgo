@@ -14,7 +14,13 @@
 
 package j2kgo
 
-import "io"
+import (
+	"io"
+	"math/bits"
+)
+
+// mqEmptyData 空码段使用的虚拟填充字节
+var mqEmptyData = [2]byte{255, 255}
 
 // mqProbabilities T.800表C.2规定的47组概率与状态转移
 var mqProbabilities = [...]mqProbability{
@@ -45,10 +51,11 @@ type mqProbability struct {
 
 // mqTransition 概率估计值、左移值和后继合并状态
 type mqTransition struct {
-	qe   uint32
-	qe16 uint32
-	nmps uint8
-	nlps uint8
+	qe      uint32
+	qe16    uint32
+	nmps    uint8
+	nlps    uint8
+	qeShift uint8
 }
 
 // mqEncoder MQ算术编码寄存器及上下文
@@ -80,7 +87,7 @@ func makeMQTransitions() [256]mqTransition {
 			if p.switchMPS {
 				nlps ^= 1
 			}
-			table[uint8(i)<<1|mps] = mqTransition{qe: p.qe, qe16: p.qe << 16, nmps: p.mps<<1 | mps, nlps: nlps}
+			table[uint8(i)<<1|mps] = mqTransition{qe: p.qe, qe16: p.qe << 16, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
 		}
 	}
 	return table
@@ -127,30 +134,40 @@ func (e *mqEncoder) encode(context int, value uint8) {
 		e.c += t.qe
 		return
 	}
-	e.encodeSlow(context, value, st, t, a)
+	e.a, e.c = e.encodeSlowReg(context, value, st, t, a, e.c)
 }
 
-// encodeSlow 处理需要状态转移和归一化的MQ编码路径
-// 入参: context 上下文索引, value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度
-func (e *mqEncoder) encodeSlow(context int, value, st uint8, t *mqTransition, a uint32) {
+// encodeSlowReg 通过寄存器参数和返回值处理状态转移与批量归一化，减少内存写回
+// 入参: context 上下文索引, value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器
+// 返回: uint32 更新后的区间长度, uint32 更新后的码寄存器
+func (e *mqEncoder) encodeSlowReg(context int, value, st uint8, t *mqTransition, a, c uint32) (uint32, uint32) {
+	var n int
 	if value == st&1 {
 		if a < t.qe {
-			e.a = t.qe
+			a = t.qe
+			n = int(t.qeShift)
 		} else {
-			e.a = a
-			e.c += t.qe
+			c += t.qe
+			n = 16 - bits.Len32(a)
 		}
 		e.states[context] = t.nmps
 	} else {
 		if a < t.qe {
-			e.a = a
-			e.c += t.qe
+			c += t.qe
+			n = 16 - bits.Len32(a)
 		} else {
-			e.a = t.qe
+			a = t.qe
+			n = int(t.qeShift)
 		}
 		e.states[context] = t.nlps
 	}
-	e.renormalize()
+	if n < int(e.ct) {
+		e.ct -= uint8(n)
+		return a << n, c << n
+	}
+	e.a, e.c = a, c
+	e.renormalizeBits(n)
+	return e.a, e.c
 }
 
 // shifts 返回编码器自初始化以来的累计归一化移位次数
@@ -159,14 +176,35 @@ func (e *mqEncoder) shifts() int {
 	return e.bitsOut + int(e.ctInit) - int(e.ct)
 }
 
-// renormalize 归一化编码区间并输出完整字节
+// renormalize 基于有效位宽批量归一化编码区间并输出完整字节
 func (e *mqEncoder) renormalize() {
-	for e.a < 0x8000 {
-		e.a <<= 1
-		e.c <<= 1
-		e.ct--
+	if e.a >= 0x8000 {
+		return
+	}
+	n := 16 - bits.Len32(e.a)
+	if n < int(e.ct) {
+		e.a <<= n
+		e.c <<= n
+		e.ct -= uint8(n)
+		return
+	}
+	e.renormalizeBits(n)
+}
+
+// renormalizeBits 处理跨字节边界的批量编码区间归一化与字节输出
+// 入参: n 待左移位数
+func (e *mqEncoder) renormalizeBits(n int) {
+	e.a <<= n
+	for {
+		s := min(n, int(e.ct))
+		e.c <<= s
+		e.ct -= uint8(s)
+		n -= s
 		if e.ct == 0 {
 			e.byteOut()
+		}
+		if n == 0 {
+			return
 		}
 	}
 }
@@ -238,58 +276,89 @@ func (d *mqDecoder) decode(context int) uint8 {
 		d.c -= t.qe16
 		return st & 1
 	}
-	return d.decodeSlow(context, st, t, a)
-}
-
-// decodeSlow 处理需要状态转移和归一化的MQ解码路径
-// 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度
-// 返回: uint8 二值符号
-func (d *mqDecoder) decodeSlow(context int, st uint8, t *mqTransition, a uint32) uint8 {
-	value := st & 1
-	if d.c < t.qe16 {
-		if a < t.qe {
-			d.states[context] = t.nmps
-		} else {
-			value ^= 1
-			d.states[context] = t.nlps
-		}
-		d.a = t.qe
-	} else {
-		d.c -= t.qe16
-		d.a = a
-		if a < t.qe {
-			value ^= 1
-			d.states[context] = t.nlps
-		} else {
-			d.states[context] = t.nmps
-		}
-	}
-	d.renormalize()
+	var value uint8
+	value, d.a, d.c = d.decodeSlowReg(context, st, t, a, d.c)
 	return value
 }
 
-// renormalize 归一化解码区间并补充输入字节
+// decodeSlowReg 通过寄存器参数和返回值处理状态转移与批量归一化，减少内存写回
+// 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器
+// 返回: uint8 二值符号, uint32 更新后的区间长度, uint32 更新后的码寄存器
+func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a, c uint32) (uint8, uint32, uint32) {
+	value := st & 1
+	var n int
+	if c < t.qe16 {
+		if a < t.qe {
+			d.states[context] = t.nmps
+		} else {
+			value ^= 1
+			d.states[context] = t.nlps
+		}
+		a = t.qe
+		n = int(t.qeShift)
+	} else {
+		c -= t.qe16
+		if a < t.qe {
+			value ^= 1
+			d.states[context] = t.nlps
+		} else {
+			d.states[context] = t.nmps
+		}
+		n = 16 - bits.Len32(a)
+	}
+	if n <= int(d.ct) {
+		d.ct -= uint8(n)
+		return value, a << n, c << n
+	}
+	d.a, d.c = a, c
+	d.renormalizeBits(n)
+	return value, d.a, d.c
+}
+
+// renormalize 基于有效位宽批量归一化解码区间并补充输入字节
 func (d *mqDecoder) renormalize() {
-	for d.a < 0x8000 {
+	if d.a >= 0x8000 {
+		return
+	}
+	n := 16 - bits.Len32(d.a)
+	if n <= int(d.ct) {
+		d.a <<= n
+		d.c <<= n
+		d.ct -= uint8(n)
+		return
+	}
+	d.renormalizeBits(n)
+}
+
+// renormalizeBits 处理跨字节边界的批量解码区间归一化与字节补充
+// 入参: n 待左移位数
+func (d *mqDecoder) renormalizeBits(n int) {
+	d.a <<= n
+	for {
 		if d.ct == 0 {
 			d.byteIn()
 		}
-		d.a <<= 1
-		d.c <<= 1
-		d.ct--
+		s := min(n, int(d.ct))
+		d.c <<= s
+		d.ct -= uint8(s)
+		n -= s
+		if n == 0 {
+			return
+		}
 	}
 }
 
 // byteIn 按标记边界规则读取字节，码段之外使用虚拟0xFF填充
 func (d *mqDecoder) byteIn() {
-	current, next := byte(255), byte(255)
-	if d.position < len(d.data) {
-		current = d.data[d.position]
-	}
 	if d.position+1 < len(d.data) {
-		next = d.data[d.position+1]
-	}
-	if current == 255 {
+		current := d.data[d.position]
+		next := d.data[d.position+1]
+		if current != 255 {
+			d.position++
+			d.c += uint32(next) << 8
+			d.ct = 8
+			return
+		}
 		if next > 0x8f {
 			d.c += 0xff00
 			d.ct = 8
@@ -298,9 +367,11 @@ func (d *mqDecoder) byteIn() {
 		d.position++
 		d.c += uint32(next) << 9
 		d.ct = 7
-	} else {
-		d.position++
-		d.c += uint32(next) << 8
-		d.ct = 8
+		return
 	}
+	if d.position < len(d.data) && d.data[d.position] != 255 {
+		d.position++
+	}
+	d.c += 0xff00
+	d.ct = 8
 }

@@ -208,6 +208,13 @@ func (p displayPlan) memory(limits Limits) (uint64, error) {
 // 入参: ctx 上下文, raster 原始图像, plan 显示参数, limits 可用预算
 // 返回: image.Image 显示图像, error 错误信息
 func renderRasterImage(ctx context.Context, raster *Raster, plan displayPlan, limits Limits) (image.Image, error) {
+	return renderRasterImageWorkers(ctx, raster, plan, limits, 0)
+}
+
+// renderRasterImageWorkers 按显示参数和并发上限生成独立图像，并限制内存用量
+// 入参: ctx Context, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限
+// 返回: image.Image 显示图像, error 错误信息
+func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayPlan, limits Limits, workers int) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -221,24 +228,33 @@ func renderRasterImage(ctx context.Context, raster *Raster, plan displayPlan, li
 		}
 	}
 	m, data := displayImage(plan)
-	if ok, err := renderFast8(ctx, data, raster, plan); ok || err != nil {
+	if ok, err := renderFast8(ctx, data, raster, plan, workers); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
-	for y := 0; y < plan.grid.Dy(); y++ {
-		for x := 0; x < plan.grid.Dx(); x++ {
-			if x&1023 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+	w, h := plan.grid.Dx(), plan.grid.Dy()
+	minRows := max(16, colorParallelSamples/max(1, w))
+	if err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
+			gy := (y + plan.grid.Min.Y) * plan.step
+			rowOff := y * w * plan.bytesPerPixel
+			for x := 0; x < w; x++ {
+				if x&1023 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				offset := rowOff + x*plan.bytesPerPixel
+				if err := displayPixel(data[offset:], raster, plan, (x+plan.grid.Min.X)*plan.step, gy); err != nil {
+					return err
 				}
 			}
-			offset := (y*plan.grid.Dx() + x) * plan.bytesPerPixel
-			if err := displayPixel(data[offset:], raster, plan, (x+plan.grid.Min.X)*plan.step, (y+plan.grid.Min.Y)*plan.step); err != nil {
-				return nil, err
-			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -246,10 +262,10 @@ func renderRasterImage(ctx context.Context, raster *Raster, plan displayPlan, li
 	return m, nil
 }
 
-// renderFast8 对无调色板、无子采样、无颜色变换的无符号8位图像执行整行切片渲染
-// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数
+// renderFast8 对无调色板、无子采样、无颜色变换的无符号8位图像执行按行条带安全并行渲染
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, workers 并发上限
 // 返回: bool 是否命中快路径, error 错误信息
-func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPlan) (bool, error) {
+func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, workers int) (bool, error) {
 	if plan.wide || plan.icc != nil || plan.space == ColorSYCC || plan.step != 1 || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
 		return false, nil
 	}
@@ -270,94 +286,104 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 		return true, ctx.Err()
 	}
 	gx, gy := plan.grid.Min.X, plan.grid.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, w))
 	if plan.count == 1 && plan.alpha < 0 {
 		c0 := &raster.components[plan.colors[0]]
 		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
-		for y := range h {
-			for x0 := 0; x0 < w; x0 += 4096 {
-				if err := ctx.Err(); err != nil {
-					return true, err
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				for x0 := 0; x0 < w; x0 += 4096 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					n := min(4096, w-x0)
+					off := b0 + y*s0 + x0
+					copy(dst[y*w+x0:y*w+x0+n], c0.data[off:off+n])
 				}
-				n := min(4096, w-x0)
-				off := b0 + y*s0 + x0
-				copy(dst[y*w+x0:y*w+x0+n], c0.data[off:off+n])
 			}
-		}
-		return true, ctx.Err()
+			return nil
+		})
+		return true, err
 	}
 	if plan.count == 1 {
 		c0, ca := &raster.components[plan.colors[0]], &raster.components[plan.alpha]
 		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
 		sa, ba := ca.storage.Dx(), (gy-ca.storage.Min.Y)*ca.storage.Dx()+gx-ca.storage.Min.X
-		for y := range h {
-			for x0 := 0; x0 < w; x0 += 4096 {
-				if err := ctx.Err(); err != nil {
-					return true, err
-				}
-				n := min(4096, w-x0)
-				gRow := c0.data[b0+y*s0+x0 : b0+y*s0+x0+n]
-				aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
-				out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
-				_ = out[n*4-1]
-				_ = aRow[n-1]
-				for x, g := range gRow {
-					j := x * 4
-					out[j], out[j+1], out[j+2], out[j+3] = g, g, g, aRow[x]
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				for x0 := 0; x0 < w; x0 += 4096 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					n := min(4096, w-x0)
+					gRow := c0.data[b0+y*s0+x0 : b0+y*s0+x0+n]
+					aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
+					out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
+					_ = out[n*4-1]
+					_ = aRow[n-1]
+					for x, g := range gRow {
+						binary.LittleEndian.PutUint32(out[x*4:], uint32(g)*0x00010101|uint32(aRow[x])<<24)
+					}
 				}
 			}
-		}
-		return true, ctx.Err()
+			return nil
+		})
+		return true, err
 	}
 	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
 	s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
 	s1, b1 := c1.storage.Dx(), (gy-c1.storage.Min.Y)*c1.storage.Dx()+gx-c1.storage.Min.X
 	s2, b2 := c2.storage.Dx(), (gy-c2.storage.Min.Y)*c2.storage.Dx()+gx-c2.storage.Min.X
 	if plan.alpha < 0 {
-		for y := range h {
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				for x0 := 0; x0 < w; x0 += 4096 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					n := min(4096, w-x0)
+					rRow := c0.data[b0+y*s0+x0 : b0+y*s0+x0+n]
+					gRow := c1.data[b1+y*s1+x0 : b1+y*s1+x0+n]
+					bRow := c2.data[b2+y*s2+x0 : b2+y*s2+x0+n]
+					out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
+					_ = out[n*4-1]
+					_ = gRow[n-1]
+					_ = bRow[n-1]
+					for x, rv := range rRow {
+						binary.LittleEndian.PutUint32(out[x*4:], uint32(rv)|uint32(gRow[x])<<8|uint32(bRow[x])<<16|0xff000000)
+					}
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	ca := &raster.components[plan.alpha]
+	sa, ba := ca.storage.Dx(), (gy-ca.storage.Min.Y)*ca.storage.Dx()+gx-ca.storage.Min.X
+	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
 			for x0 := 0; x0 < w; x0 += 4096 {
-				if err := ctx.Err(); err != nil {
-					return true, err
+				if err := wctx.Err(); err != nil {
+					return err
 				}
 				n := min(4096, w-x0)
 				rRow := c0.data[b0+y*s0+x0 : b0+y*s0+x0+n]
 				gRow := c1.data[b1+y*s1+x0 : b1+y*s1+x0+n]
 				bRow := c2.data[b2+y*s2+x0 : b2+y*s2+x0+n]
+				aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
 				out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
 				_ = out[n*4-1]
 				_ = gRow[n-1]
 				_ = bRow[n-1]
+				_ = aRow[n-1]
 				for x, rv := range rRow {
-					j := x * 4
-					out[j], out[j+1], out[j+2], out[j+3] = rv, gRow[x], bRow[x], 255
+					binary.LittleEndian.PutUint32(out[x*4:], uint32(rv)|uint32(gRow[x])<<8|uint32(bRow[x])<<16|uint32(aRow[x])<<24)
 				}
 			}
 		}
-		return true, ctx.Err()
-	}
-	ca := &raster.components[plan.alpha]
-	sa, ba := ca.storage.Dx(), (gy-ca.storage.Min.Y)*ca.storage.Dx()+gx-ca.storage.Min.X
-	for y := range h {
-		for x0 := 0; x0 < w; x0 += 4096 {
-			if err := ctx.Err(); err != nil {
-				return true, err
-			}
-			n := min(4096, w-x0)
-			rRow := c0.data[b0+y*s0+x0 : b0+y*s0+x0+n]
-			gRow := c1.data[b1+y*s1+x0 : b1+y*s1+x0+n]
-			bRow := c2.data[b2+y*s2+x0 : b2+y*s2+x0+n]
-			aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
-			out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
-			_ = out[n*4-1]
-			_ = gRow[n-1]
-			_ = bRow[n-1]
-			_ = aRow[n-1]
-			for x, rv := range rRow {
-				j := x * 4
-				out[j], out[j+1], out[j+2], out[j+3] = rv, gRow[x], bRow[x], aRow[x]
-			}
-		}
-	}
-	return true, ctx.Err()
+		return nil
+	})
+	return true, err
 }
 
 // displayStep 计算所有分量采样间隔的最大公约数，作为显示网格间隔

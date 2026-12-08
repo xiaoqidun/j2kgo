@@ -53,6 +53,7 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	if err != nil {
 		return nil, err
 	}
+	workers := d.options.Workers
 	if memory >= d.options.Limits.MaxMemoryBytes {
 		return nil, &LimitError{Resource: "display memory", Limit: d.options.Limits.MaxMemoryBytes, Required: memory + 1}
 	}
@@ -72,5 +73,5 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, err
 	}
 	limits.MaxMemoryBytes -= live
-	return renderRasterImage(ctx, raster, plan, limits)
+	return renderRasterImageWorkers(ctx, raster, plan, limits, workers)
 }

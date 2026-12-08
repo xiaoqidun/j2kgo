@@ -23,9 +23,10 @@ import (
 // inputChunkSize 为顺序输入分配的缓存块大小，单位为字节
 const inputChunkSize = 32 << 10
 
-// inputSource 提供随机读取，顺序输入使用分块缓存
+// inputSource 提供随机读取，支持内存切片零拷贝与顺序分块缓存
 type inputSource struct {
 	r         io.ReaderAt
+	data      []byte
 	base      int64
 	size      int64
 	chunks    [][]byte
@@ -85,6 +86,12 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		if uint64(end-base) > limits.MaxInputBytes {
 			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(end - base)}
 		}
+		if raw, ok := r.(interface{ Bytes() []byte }); ok {
+			b := raw.Bytes()
+			if int64(len(b)) == end {
+				return &inputSource{data: b[base:end:end], size: end - base}, nil
+			}
+		}
 		return &inputSource{r: random, base: base, size: end - base}, nil
 	}
 	return bufferInput(ctx, r, limits)
@@ -137,6 +144,32 @@ func (s *inputSource) reader(ctx context.Context) io.Reader {
 	return io.NewSectionReader(contextReaderAt{ctx: ctx, source: s}, 0, s.size)
 }
 
+// slice 在底层为连续内存字节切片时返回只读子切片，避免码字拷贝
+// 入参: offset 相对输入起点的字节偏移, length 字节长度
+// 返回: []byte 只读子切片, bool 是否命中零拷贝
+func (s *inputSource) slice(offset, length int64) ([]byte, bool) {
+	if length == 0 {
+		return nil, true
+	}
+	if offset < 0 || length < 0 || offset > s.size || length > s.size-offset {
+		return nil, false
+	}
+	if s.data != nil {
+		end := offset + length
+		return s.data[offset:end:end], true
+	}
+	if s.r == nil && s.chunkSize > 0 {
+		chunkIndex := offset / int64(s.chunkSize)
+		chunkOffset := offset % int64(s.chunkSize)
+		chunk := s.chunks[chunkIndex]
+		if chunkOffset+length <= int64(len(chunk)) {
+			end := chunkOffset + length
+			return chunk[chunkOffset:end:end], true
+		}
+	}
+	return nil, false
+}
+
 // readAt 读取指定区间，不越过输入边界
 // 入参: ctx 上下文, data 目标缓冲, offset 相对输入起点的字节偏移
 // 返回: int 已读字节数, error 错误信息
@@ -154,6 +187,13 @@ func (s *inputSource) readAt(ctx context.Context, data []byte, offset int64) (in
 		return 0, io.EOF
 	}
 	length := min(int64(len(data)), s.size-offset)
+	if s.data != nil {
+		n := copy(data[:length], s.data[offset:offset+length])
+		if n != len(data) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
 	if s.r != nil {
 		n, err := s.r.ReadAt(data[:length], s.base+offset)
 		if ctx.Err() != nil {

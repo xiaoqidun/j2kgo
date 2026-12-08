@@ -341,6 +341,13 @@ func locateCodestream(ctx context.Context, source *inputSource, limits Limits) (
 // 入参: ctx 上下文, tile 瓦片索引, result 目标图像, limits 可用资源限制
 // 返回: error 错误信息
 func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster, limits Limits) error {
+	return d.decodeTileWorkers(ctx, tile, result, limits, d.options.Workers)
+}
+
+// decodeTileWorkers 按指定并发上限解码一个瓦片并将重建样本写入原始分量
+// 入参: ctx Context, tile 瓦片索引, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限
+// 返回: error 错误信息
+func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raster, limits Limits, workers int) error {
 	prepared, err := d.prepareTile(ctx, tile, result.supportBounds(), limits)
 	if err != nil {
 		return err
@@ -349,7 +356,7 @@ func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster, limi
 		return &LimitError{Resource: "tile memory", Limit: limits.MaxMemoryBytes, Required: prepared.memory + 1}
 	}
 	limits.MaxMemoryBytes -= prepared.memory
-	return d.reconstructTile(ctx, prepared, result, limits)
+	return d.reconstructTileWorkers(ctx, prepared, result, limits, workers)
 }
 
 // prepareTile 建立可复用的瓦片解码索引，不分配整幅图像样本
@@ -396,6 +403,13 @@ func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectan
 // 入参: ctx 上下文, tile 瓦片解码状态, result 目标图像, limits 可用资源限制
 // 返回: error 错误信息
 func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits) error {
+	return d.reconstructTileWorkers(ctx, tile, result, limits, d.options.Workers)
+}
+
+// reconstructTileWorkers 按指定并发上限重建目标分量并执行分量逆变换
+// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限
+// 返回: error 错误信息
+func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits, workers int) error {
 	params, layouts := tile.params, tile.layouts
 	var err error
 	for first := 0; first < len(layouts); {
@@ -431,9 +445,9 @@ func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, resul
 			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
 			area := layout.bounds.Intersect(window)
 			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, d.options.Workers)
+				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers)
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, d.options.Workers)
+				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers)
 			}
 			if err != nil {
 				releaseSamples()
@@ -447,22 +461,13 @@ func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, resul
 			remaining.MaxMemoryBytes -= used
 		}
 		if count == 3 {
-			if params.styles[0].reversible {
-				if useInt32 {
-					err = transformRCT(ctx, [3][]int32{samples[0].int32s, samples[1].int32s, samples[2].int32s}, true)
-				} else {
-					err = transformRCT(ctx, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, true)
-				}
-			} else {
-				err = transformICT(ctx, [3][]float64{samples[0].floats, samples[1].floats, samples[2].floats}, true)
-			}
-			if err != nil {
+			if err := applyColorTransform(ctx, samples, params.styles[0].reversible, true, workers); err != nil {
 				releaseSamples()
 				return err
 			}
 		}
 		for c := range count {
-			if err := storeTileSamples(ctx, &result.components[first+c], samples[c]); err != nil {
+			if err := storeTileSamplesWorkers(ctx, &result.components[first+c], samples[c], workers); err != nil {
 				releaseSamples()
 				return err
 			}
@@ -743,10 +748,10 @@ func (r *packetByteReader) ReadByte() (byte, error) {
 	return value, nil
 }
 
-// storeTileSamples 恢复直流偏移，将重建样本限制在有效值域内并写入目标分量
-// 入参: ctx 上下文, target 目标分量, source 重建样本
+// storeTileSamplesWorkers 恢复直流偏移，将重建样本限制在有效值域内并按行条带安全并行写入目标分量
+// 入参: ctx Context, target 目标分量, source 重建样本, workers 并发上限
 // 返回: error 错误信息
-func storeTileSamples(ctx context.Context, target *Component, source tileSamples) error {
+func storeTileSamplesWorkers(ctx context.Context, target *Component, source tileSamples, workers int) error {
 	bounds := source.bounds.Intersect(target.storage)
 	if bounds.Empty() {
 		return nil
@@ -759,47 +764,61 @@ func storeTileSamples(ctx context.Context, target *Component, source tileSamples
 	loAdj, hiAdj := lo-offset, hi-offset
 	srcStride := source.bounds.Dx()
 	dstStride := target.storage.Dx()
-	width := bounds.Dx()
+	width, height := bounds.Dx(), bounds.Dy()
 	xShiftSrc := bounds.Min.X - source.bounds.Min.X
 	xShiftDst := bounds.Min.X - target.storage.Min.X
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
 	if source.int32s != nil {
 		lo32, hi32, off32 := int32(loAdj), int32(hiAdj), int32(offset)
 		if target.width == 1 {
-			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
-				dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
-				for i, v := range srcRow {
-					if v < lo32 {
-						v = lo32
-					} else if v > hi32 {
-						v = hi32
+			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
 					}
-					dstRow[i] = byte(v + off32)
+					y := yMin + dy
+					srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+					_ = dstRow[width-1]
+					for i, v := range srcRow {
+						if v < lo32 {
+							v = lo32
+						} else if v > hi32 {
+							v = hi32
+						}
+						dstRow[i] = byte(v + off32)
+					}
 				}
-			}
-			return nil
+				return nil
+			})
 		}
 		if target.width == 2 {
-			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
-				dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
-				dstRow := target.data[dstOff : dstOff+width*2]
-				for i, v := range srcRow {
-					if v < lo32 {
-						v = lo32
-					} else if v > hi32 {
-						v = hi32
+			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
 					}
-					binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(v+off32))
+					y := yMin + dy
+					srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
+					dstRow := target.data[dstOff : dstOff+width*2]
+					_ = dstRow[width*2-1]
+					for i, v := range srcRow {
+						if v < lo32 {
+							v = lo32
+						} else if v > hi32 {
+							v = hi32
+						}
+						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(v+off32))
+					}
 				}
-			}
-			return nil
+				return nil
+			})
 		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			if err := ctx.Err(); err != nil {
@@ -818,6 +837,55 @@ func storeTileSamples(ctx context.Context, target *Component, source tileSamples
 		return nil
 	}
 	if source.integers != nil {
+		if target.width == 1 {
+			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					y := yMin + dy
+					srcRow := source.integers[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+					_ = dstRow[width-1]
+					for i, v := range srcRow {
+						if v < loAdj {
+							v = loAdj
+						} else if v > hiAdj {
+							v = hiAdj
+						}
+						dstRow[i] = byte(v + offset)
+					}
+				}
+				return nil
+			})
+		}
+		if target.width == 2 {
+			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					y := yMin + dy
+					srcRow := source.integers[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
+					dstRow := target.data[dstOff : dstOff+width*2]
+					_ = dstRow[width*2-1]
+					for i, v := range srcRow {
+						if v < loAdj {
+							v = loAdj
+						} else if v > hiAdj {
+							v = hiAdj
+						}
+						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(v+offset))
+					}
+				}
+				return nil
+			})
+		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -832,20 +900,26 @@ func storeTileSamples(ctx context.Context, target *Component, source tileSamples
 	}
 	fLo, fHi, fOff := float64(lo), float64(hi), float64(offset)
 	if target.width == 1 {
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
-			dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
-			for i, v := range srcRow {
-				if math.IsNaN(v) || math.IsInf(v, 0) {
-					return FormatError("nonfinite reconstructed sample")
+		return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			for dy := start; dy < end; dy++ {
+				if (dy-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
 				}
-				dstRow[i] = byte(int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5)))
+				y := yMin + dy
+				srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+				dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+				_ = dstRow[width-1]
+				for i, v := range srcRow {
+					if math.Float64bits(v)&float64ExpMask == float64ExpMask {
+						return FormatError("nonfinite reconstructed sample")
+					}
+					dstRow[i] = byte(int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5)))
+				}
 			}
-		}
-		return nil
+			return nil
+		})
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
@@ -853,7 +927,7 @@ func storeTileSamples(ctx context.Context, target *Component, source tileSamples
 		}
 		srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 		for i, v := range srcRow {
-			if math.IsNaN(v) || math.IsInf(v, 0) {
+			if math.Float64bits(v)&float64ExpMask == float64ExpMask {
 				return FormatError("nonfinite reconstructed sample")
 			}
 			value := int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5))

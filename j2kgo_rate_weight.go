@@ -30,7 +30,7 @@ func makeWaveletRateWeights() [2][33][4]float64 {
 				lift97(values[:], 0, -0.25)
 				lift97(values[:], 1, 0.5)
 			} else {
-				wavelet97(values[:], 0, true)
+				wavelet97Inverse(values[:], 0)
 			}
 			for lag := range correlation[band] {
 				for i := lag; i < len(values); i++ {

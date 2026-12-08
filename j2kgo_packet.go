@@ -283,12 +283,12 @@ func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, t
 	return offset, !complete, nil
 }
 
-// loadPacketBlock 合并相邻码字读取，各编码段共用精确分配的缓冲
-// 入参: ctx 上下文, source 输入源, block 码块, limits 资源限制
-// 返回: encodedBlock 已编码的码块, error 错误信息
-func loadPacketBlock(ctx context.Context, source *inputSource, block *packetBlock, limits Limits) (encodedBlock, error) {
+// loadPacketBlockInto 合并相邻码字读取并复用工作缓冲，底层连续内存单段直接零拷贝引用
+// 入参: ctx 上下文, source 输入源, block 码块, limits 资源限制, codewordBuf 复用码字缓冲, segmentsBuf 复用编码段缓冲
+// 返回: encodedBlock 已编码的码块, []byte 更新后的码字缓冲, []blockSegment 更新后的编码段缓冲, error 错误信息
+func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packetBlock, limits Limits, codewordBuf []byte, segmentsBuf []blockSegment) (encodedBlock, []byte, []blockSegment, error) {
 	if err := ctx.Err(); err != nil {
-		return encodedBlock{}, err
+		return encodedBlock{}, codewordBuf, segmentsBuf, err
 	}
 	limits = limits.normalized()
 	count := 0
@@ -297,62 +297,98 @@ func loadPacketBlock(ctx context.Context, source *inputSource, block *packetBloc
 	}
 	memory, err := checkedProduct("codeword memory", uint64(count), 32, limits.MaxMemoryBytes)
 	if err != nil {
-		return encodedBlock{}, err
+		return encodedBlock{}, codewordBuf, segmentsBuf, err
 	}
 	var length uint64
 	for _, segment := range block.segments[:count] {
 		if err := ctx.Err(); err != nil {
-			return encodedBlock{}, err
+			return encodedBlock{}, codewordBuf, segmentsBuf, err
 		}
 		for i, part := range segment.parts {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
-					return encodedBlock{}, err
+					return encodedBlock{}, codewordBuf, segmentsBuf, err
 				}
 			}
 			if part.offset < 0 || part.length < 0 || part.offset > source.size || part.length > source.size-part.offset {
-				return encodedBlock{}, FormatError("codeword input extent")
+				return encodedBlock{}, codewordBuf, segmentsBuf, FormatError("codeword input extent")
 			}
-			var err error
 			length, err = checkTotal("codeword memory", length, uint64(part.length), min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
 			if err != nil {
-				return encodedBlock{}, err
+				return encodedBlock{}, codewordBuf, segmentsBuf, err
 			}
 			memory, err = checkTotal("codeword memory", memory, uint64(part.length), limits.MaxMemoryBytes)
 			if err != nil {
-				return encodedBlock{}, err
+				return encodedBlock{}, codewordBuf, segmentsBuf, err
 			}
 		}
 	}
-	result := encodedBlock{bitPlanes: block.bitPlanes, segments: make([]blockSegment, count)}
-	data := make([]byte, int(length))
+	var segments []blockSegment
+	if cap(segmentsBuf) >= count {
+		segments = segmentsBuf[:count]
+	} else {
+		segments = make([]blockSegment, count)
+		segmentsBuf = segments
+	}
+	var data []byte
 	pos := 0
 	for i, segment := range block.segments[:count] {
 		if err := ctx.Err(); err != nil {
-			return encodedBlock{}, err
+			return encodedBlock{}, codewordBuf, segmentsBuf, err
+		}
+		if len(segment.parts) == 0 {
+			segments[i] = blockSegment{passes: segment.retained}
+			continue
+		}
+		span := segment.parts[0]
+		part := 1
+		for part < len(segment.parts) && segment.parts[part].offset == span.offset+span.length {
+			span.length += segment.parts[part].length
+			part++
+			if part&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return encodedBlock{}, codewordBuf, segmentsBuf, err
+				}
+			}
+		}
+		if part == len(segment.parts) {
+			if sub, ok := source.slice(span.offset, span.length); ok {
+				segments[i] = blockSegment{data: sub, passes: segment.retained}
+				continue
+			}
+		}
+		if data == nil {
+			if cap(codewordBuf) < int(length) {
+				codewordBuf = make([]byte, int(length))
+			}
+			data = codewordBuf[:int(length)]
 		}
 		start := pos
-		for part := 0; part < len(segment.parts); {
+		if _, err := source.readAt(ctx, data[pos:pos+int(span.length)], span.offset); err != nil {
+			return encodedBlock{}, codewordBuf, segmentsBuf, err
+		}
+		pos += int(span.length)
+		for part < len(segment.parts) {
 			if err := ctx.Err(); err != nil {
-				return encodedBlock{}, err
+				return encodedBlock{}, codewordBuf, segmentsBuf, err
 			}
-			span := segment.parts[part]
+			next := segment.parts[part]
 			part++
-			for part < len(segment.parts) && segment.parts[part].offset == span.offset+span.length {
-				span.length += segment.parts[part].length
+			for part < len(segment.parts) && segment.parts[part].offset == next.offset+next.length {
+				next.length += segment.parts[part].length
 				part++
 				if part&1023 == 0 {
 					if err := ctx.Err(); err != nil {
-						return encodedBlock{}, err
+						return encodedBlock{}, codewordBuf, segmentsBuf, err
 					}
 				}
 			}
-			if _, err := source.readAt(ctx, data[pos:pos+int(span.length)], span.offset); err != nil {
-				return encodedBlock{}, err
+			if _, err := source.readAt(ctx, data[pos:pos+int(next.length)], next.offset); err != nil {
+				return encodedBlock{}, codewordBuf, segmentsBuf, err
 			}
-			pos += int(span.length)
+			pos += int(next.length)
 		}
-		result.segments[i] = blockSegment{data: data[start:pos:pos], passes: segment.retained}
+		segments[i] = blockSegment{data: data[start:pos:pos], passes: segment.retained}
 	}
-	return result, ctx.Err()
+	return encodedBlock{bitPlanes: block.bitPlanes, segments: segments}, codewordBuf, segmentsBuf, ctx.Err()
 }

@@ -17,7 +17,21 @@ package j2kgo
 import (
 	"context"
 	"image"
+	"math"
 )
+
+// halfExpTable 预计算0.5*2^k查找表，与math.Ldexp逐位等价
+var halfExpTable = makeHalfExpTable()
+
+// makeHalfExpTable 生成不可逆系数中点重建使用的2的幂查找表
+// 返回: [63]float64 查找表
+func makeHalfExpTable() [63]float64 {
+	var table [63]float64
+	for i := range table {
+		table[i] = math.Ldexp(0.5, i)
+	}
+	return table
+}
 
 // tileSamples 保存小波逆变换后的分量样本，尚未进行分量逆变换和直流偏移恢复
 type tileSamples struct {
@@ -126,12 +140,12 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
 		if useInt32 {
-			err = transformWaveletWorkers(ctx, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet53[int32])
+			err = transformWavelet53(ctx, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 		} else {
-			err = transformWaveletWorkers(ctx, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet53[int64])
+			err = transformWavelet53(ctx, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 		}
 	} else {
-		err = transformWaveletWorkers(ctx, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers, wavelet97)
+		err = transformWavelet97(ctx, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 	}
 	if err != nil {
 		result.release()
@@ -140,86 +154,220 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	return result, nil
 }
 
-// loadComponentBands 在共享预算内并行解码子带并写入不重叠的系数区域
+// loadComponentBands 单次收集平坦码块任务并通过无锁工作池并行解码写回系数缓冲
 // 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, memory 可用内存, workers 并发上限
 // 返回: error 错误信息
 func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, memory uint64, workers int) error {
 	var work decodeWork
+	totalBlocks := 0
 	for _, resolution := range layout.resolutions {
 		for _, precinct := range resolution.precincts {
 			for _, band := range precinct.bands {
+				totalBlocks += len(band.blocks)
+			}
+		}
+	}
+	if totalBlocks == 0 {
+		return ctx.Err()
+	}
+	tasks := make([]blockTask, 0, totalBlocks)
+	for level, resolution := range layout.resolutions {
+		low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
+		for _, precinct := range resolution.precincts {
+			for _, band := range precinct.bands {
+				index := 0
+				if level > 0 {
+					index = 3*(level-1) + int(band.orientation)
+				}
+				step, err := quant.step(index, layout.coding.levels)
+				if err != nil {
+					return err
+				}
+				scale := quantizationScale(precision, band.orientation, step)
+				xOffset, yOffset := 0, 0
+				if band.orientation&1 != 0 {
+					xOffset = low.Dx()
+				}
+				if band.orientation&2 != 0 {
+					yOffset = low.Dy()
+				}
+				bandPrec := band.maxPlanes - int(layout.roi)
 				for i := range band.blocks {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 					block := &band.blocks[i]
-					if len(block.segments) != 0 && block.segments[0].retained != 0 {
-						if err := work.add(source, block, memory); err != nil {
-							return err
-						}
+					if len(block.segments) == 0 || block.segments[0].retained == 0 {
+						continue
 					}
+					need, err := work.add(source, block, memory)
+					if err != nil {
+						return err
+					}
+					tasks = append(tasks, blockTask{
+						block:       block,
+						bandBounds:  band.bounds,
+						xOffset:     xOffset,
+						yOffset:     yOffset,
+						orientation: band.orientation,
+						precision:   bandPrec,
+						scale:       scale,
+						memory:      need,
+					})
 				}
 			}
 		}
 	}
-	return work.run(ctx, workers, memory, func(submit func(uint64, func(context.Context, *codeBlock) error) error) error {
-		for level, resolution := range layout.resolutions {
-			low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
-			for _, precinct := range resolution.precincts {
-				for _, band := range precinct.bands {
-					index := 0
-					if level > 0 {
-						index = 3*(level-1) + int(band.orientation)
-					}
-					step, err := quant.step(index, layout.coding.levels)
-					if err != nil {
-						return err
-					}
-					scale := quantizationScale(precision, band.orientation, step)
-					xOffset, yOffset := 0, 0
-					if band.orientation&1 != 0 {
-						xOffset = low.Dx()
-					}
-					if band.orientation&2 != 0 {
-						yOffset = low.Dy()
-					}
-					for i := range band.blocks {
-						block := &band.blocks[i]
-						if len(block.segments) == 0 || block.segments[0].retained == 0 {
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	stride := layout.bounds.Dx()
+	reversible := layout.coding.reversible
+	style := layout.coding.style
+	roi := layout.roi
+	return work.runTasks(ctx, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
+		if err != nil {
+			return err
+		}
+		storeBlockCoefficients(decoded, task.block.bounds, task.bandBounds, task.xOffset, task.yOffset, stride, reversible, task.scale, result)
+		return wctx.Err()
+	})
+}
+
+// storeBlockCoefficients 将解码后的码块系数按行写回已清零的瓦片分量样本缓冲
+// 入参: decoded 已解码码块, blockBounds 码块边界, bandBounds 子带边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, stride 分量行跨度, reversible 是否可逆变换, scale 不可逆量化步长, result 目标样本缓冲
+func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Rectangle, xOffset, yOffset, stride int, reversible bool, scale float64, result tileSamples) {
+	bw, bh := blockBounds.Dx(), blockBounds.Dy()
+	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
+	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
+	flags, lowest := decoded.flags, decoded.lowest
+	if reversible {
+		if result.int32s != nil {
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				for y := range bh {
+					srcRow := y * bw
+					dstRow := result.int32s[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+					for x := range bw {
+						i := srcRow + x
+						flag := flags[i]
+						if flag&blockSignificant == 0 {
 							continue
 						}
-						need, err := packetBlockMemory(source, block, memory)
-						if err != nil {
-							return err
+						v := mag32[i]
+						if v == 0 {
+							continue
 						}
-						if err := submit(need, func(ctx context.Context, buffer *codeBlock) error {
-							decoded, err := decodePacketBlock(ctx, source, block, band.orientation, layout.coding.style, layout.roi, band.maxPlanes-int(layout.roi), need, buffer)
-							if err != nil {
-								return err
-							}
-							for y := block.bounds.Min.Y; y < block.bounds.Max.Y; y++ {
-								for x := block.bounds.Min.X; x < block.bounds.Max.X; x++ {
-									index := (y-block.bounds.Min.Y)*block.bounds.Dx() + x - block.bounds.Min.X
-									target := (y-band.bounds.Min.Y+yOffset)*layout.bounds.Dx() + x - band.bounds.Min.X + xOffset
-									if layout.coding.reversible {
-										if result.int32s != nil {
-											result.int32s[target] = int32(decoded.coefficient(index, true))
-										} else {
-											result.integers[target] = decoded.coefficient(index, true)
-										}
-									} else {
-										result.floats[target] = decoded.coefficientFloat(index, scale)
-									}
-								}
-							}
-							return ctx.Err()
-						}); err != nil {
-							return err
+						if low := lowest[i]; low > 0 {
+							v |= uint32(1) << (low - 1)
 						}
+						val := int32(v)
+						if flag&blockNegative != 0 {
+							val = -val
+						}
+						dstRow[x] = val
 					}
 				}
+				return
+			}
+			for y := range bh {
+				srcRow := y * bw
+				dstRow := result.int32s[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+				for x := range bw {
+					i := srcRow + x
+					if flags[i]&blockSignificant == 0 {
+						continue
+					}
+					dstRow[x] = int32(decoded.coefficient(i, true))
+				}
+			}
+			return
+		}
+		if decoded.use32 {
+			mag32 := decoded.mag32
+			for y := range bh {
+				srcRow := y * bw
+				dstRow := result.integers[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+				for x := range bw {
+					i := srcRow + x
+					flag := flags[i]
+					if flag&blockSignificant == 0 {
+						continue
+					}
+					v := uint64(mag32[i])
+					if v == 0 {
+						continue
+					}
+					if low := lowest[i]; low > 0 {
+						v |= uint64(1) << (low - 1)
+					}
+					val := int64(v)
+					if flag&blockNegative != 0 {
+						val = -val
+					}
+					dstRow[x] = val
+				}
+			}
+			return
+		}
+		for y := range bh {
+			srcRow := y * bw
+			dstRow := result.integers[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+			for x := range bw {
+				i := srcRow + x
+				if flags[i]&blockSignificant == 0 {
+					continue
+				}
+				dstRow[x] = decoded.coefficient(i, true)
 			}
 		}
-		return nil
-	})
+		return
+	}
+	if decoded.use32 {
+		mag32 := decoded.mag32
+		for y := range bh {
+			srcRow := y * bw
+			dstRow := result.floats[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+			for x := range bw {
+				i := srcRow + x
+				flag := flags[i]
+				if flag&blockSignificant == 0 {
+					continue
+				}
+				v := mag32[i]
+				if v == 0 {
+					continue
+				}
+				val := (float64(v) + halfExpTable[lowest[i]]) * scale
+				if flag&blockNegative != 0 {
+					val = -val
+				}
+				dstRow[x] = val
+			}
+		}
+		return
+	}
+	mag64 := decoded.magnitude
+	for y := range bh {
+		srcRow := y * bw
+		dstRow := result.floats[(dstBaseY+y)*stride+dstBaseX : (dstBaseY+y)*stride+dstBaseX+bw]
+		for x := range bw {
+			i := srcRow + x
+			flag := flags[i]
+			if flag&blockSignificant == 0 {
+				continue
+			}
+			v := mag64[i]
+			if v == 0 {
+				continue
+			}
+			val := (float64(v) + halfExpTable[lowest[i]]) * scale
+			if flag&blockNegative != 0 {
+				val = -val
+			}
+			dstRow[x] = val
+		}
+	}
 }

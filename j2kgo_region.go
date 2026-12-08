@@ -71,12 +71,12 @@ func reconstructRegion(ctx context.Context, source *inputSource, layout *compone
 	var err error
 	if layout.coding.reversible {
 		if useInt32 {
-			result.int32s, err = reconstructWindow[int32](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet53[int32])
+			result.int32s, err = reconstructWindow53[int32](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers)
 		} else {
-			result.integers, err = reconstructWindow[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet53[int64])
+			result.integers, err = reconstructWindow53[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers)
 		}
 	} else {
-		result.floats, err = reconstructWindow[float64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, wavelet97)
+		result.floats, err = reconstructWindow97(ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers)
 	}
 	return result, err
 }
@@ -93,10 +93,10 @@ func waveletWindow(region, bounds image.Rectangle, reversible bool) image.Rectan
 		int(min(int64(bounds.Max.X), int64(region.Max.X)+margin)), int(min(int64(bounds.Max.Y), int64(region.Max.Y)+margin)))
 }
 
-// reconstructWindow 复用同一缓冲逐级重建低频窗口并合并高频子带
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, line 单轴逆变换
+// reconstructWindow53 复用同一缓冲逐级执行5/3可逆窗口重建
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限
 // 返回: []T 区域样本, error 错误信息
-func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int, line func([]T, int, bool)) ([]T, error) {
+func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 		regions[current] = area
 		window := area
 		if current > 0 {
-			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), layout.coding.reversible)
+			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), true)
 			column = max(column, uint64(window.Dy()))
 		}
 		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
@@ -137,7 +137,7 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 		window := area
 		var low image.Rectangle
 		if current > 0 {
-			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), layout.coding.reversible)
+			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), true)
 			low = reduceBounds(window, 1)
 		}
 		work := data[:window.Dx()*window.Dy()]
@@ -158,7 +158,7 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 			return nil, err
 		}
 		if current > 0 {
-			if err := inverseWindow(ctx, work, window, lineBuffer[:window.Dy()], line); err != nil {
+			if err := inverseWindow53(ctx, work, window, lineBuffer[:window.Dy()]); err != nil {
 				return nil, err
 			}
 		}
@@ -176,95 +176,177 @@ func reconstructWindow[T waveletSample](ctx context.Context, source *inputSource
 	return data[:region.Dx()*region.Dy()], nil
 }
 
-// loadWindowBands 只解码与当前小波窗口相交的码块
+// reconstructWindow97 复用同一缓冲逐级执行9/7不可逆窗口重建
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限
+// 返回: []float64 区域样本, error 错误信息
+func reconstructWindow97(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int) ([]float64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if region.Empty() {
+		return nil, nil
+	}
+	var regions [33]image.Rectangle
+	count, column := uint64(0), uint64(0)
+	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
+		regions[current] = area
+		window := area
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), false)
+			column = max(column, uint64(window.Dy()))
+		}
+		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/8))
+		if err != nil {
+			return nil, err
+		}
+		count = max(count, samples)
+		area = reduceBounds(window, 1)
+	}
+	memory, err := checkedProduct("region wavelet memory", count+column, 8, limits.MaxMemoryBytes)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]float64, int(count))
+	lineBuffer := make([]float64, int(column))
+	for current := 0; current <= level; current++ {
+		area := regions[current]
+		if area.Empty() {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		window := area
+		var low image.Rectangle
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layout.bounds, layout.coding.levels-current), false)
+			low = reduceBounds(window, 1)
+		}
+		work := data[:window.Dx()*window.Dy()]
+		clear(work[low.Dx()*low.Dy():])
+		for y := low.Max.Y - 1; y >= low.Min.Y; y-- {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			for x := low.Max.X - 1; x >= low.Min.X; x-- {
+				from := (y-low.Min.Y)*low.Dx() + x - low.Min.X
+				to := (2*y-window.Min.Y)*window.Dx() + 2*x - window.Min.X
+				value := work[from]
+				work[from] = 0
+				work[to] = value
+			}
+		}
+		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, limits.MaxMemoryBytes-memory, workers); err != nil {
+			return nil, err
+		}
+		if current > 0 {
+			if err := inverseWindow97(ctx, work, window, lineBuffer[:window.Dy()]); err != nil {
+				return nil, err
+			}
+		}
+		if window != area {
+			for y := area.Min.Y; y < area.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				from := (y-window.Min.Y)*window.Dx() + area.Min.X - window.Min.X
+				to := (y - area.Min.Y) * area.Dx()
+				copy(work[to:to+area.Dx()], work[from:from+area.Dx()])
+			}
+		}
+	}
+	return data[:region.Dx()*region.Dy()], nil
+}
+
+// loadWindowBands 只解码与当前小波窗口相交的码块，使用平坦任务数组无锁并行执行
 // 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, window 重建窗口, data 样本缓冲, memory 码块内存预算, workers 并发上限
 // 返回: error 错误信息
 func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, window image.Rectangle, data []T, memory uint64, workers int) error {
 	var work decodeWork
+	var tasks []blockTask
 	for _, precinct := range layout.resolutions[level].precincts {
 		for _, band := range precinct.bands {
 			area := window
+			index := 0
 			if level > 0 {
 				area = subbandBounds(window, 0, band.orientation)
+				index = 3*(level-1) + int(band.orientation)
 			}
+			step, err := quant.step(index, layout.coding.levels)
+			if err != nil {
+				return err
+			}
+			scale := quantizationScale(precision, band.orientation, step)
+			bandPrec := band.maxPlanes - int(layout.roi)
 			for i := range band.blocks {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 				block := &band.blocks[i]
-				if block.bounds.Overlaps(area) && len(block.segments) != 0 && block.segments[0].retained != 0 {
-					if err := work.add(source, block, memory); err != nil {
-						return err
-					}
+				intersection := block.bounds.Intersect(area)
+				if intersection.Empty() || len(block.segments) == 0 || block.segments[0].retained == 0 {
+					continue
 				}
-			}
-		}
-	}
-	return work.run(ctx, workers, memory, func(submit func(uint64, func(context.Context, *codeBlock) error) error) error {
-		for _, precinct := range layout.resolutions[level].precincts {
-			for _, band := range precinct.bands {
-				area := window
-				index := 0
-				if level > 0 {
-					area = subbandBounds(window, 0, band.orientation)
-					index = 3*(level-1) + int(band.orientation)
-				}
-				step, err := quant.step(index, layout.coding.levels)
+				need, err := work.add(source, block, memory)
 				if err != nil {
 					return err
 				}
-				scale := quantizationScale(precision, band.orientation, step)
-				for i := range band.blocks {
-					block := &band.blocks[i]
-					intersection := block.bounds.Intersect(area)
-					if intersection.Empty() || len(block.segments) == 0 || block.segments[0].retained == 0 {
-						continue
-					}
-					need, err := packetBlockMemory(source, block, memory)
-					if err != nil {
-						return err
-					}
-					if err := submit(need, func(ctx context.Context, buffer *codeBlock) error {
-						decoded, err := decodePacketBlock(ctx, source, block, band.orientation, layout.coding.style, layout.roi, band.maxPlanes-int(layout.roi), need, buffer)
-						if err != nil {
-							return err
-						}
-						for y := intersection.Min.Y; y < intersection.Max.Y; y++ {
-							for x := intersection.Min.X; x < intersection.Max.X; x++ {
-								index := (y-block.bounds.Min.Y)*block.bounds.Dx() + x - block.bounds.Min.X
-								tx, ty := x, y
-								if level > 0 {
-									tx, ty = x*2+int(band.orientation&1), y*2+int(band.orientation>>1)
-								}
-								target := (ty-window.Min.Y)*window.Dx() + tx - window.Min.X
-								if layout.coding.reversible {
-									data[target] = T(decoded.coefficient(index, true))
-								} else {
-									data[target] = T(decoded.coefficientFloat(index, scale))
-								}
-							}
-						}
-						return ctx.Err()
-					}); err != nil {
-						return err
-					}
+				tasks = append(tasks, blockTask{
+					block:        block,
+					intersection: intersection,
+					orientation:  band.orientation,
+					precision:    bandPrec,
+					scale:        scale,
+					memory:       need,
+				})
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	reversible := layout.coding.reversible
+	style := layout.coding.style
+	roi := layout.roi
+	winW := window.Dx()
+	return work.runTasks(ctx, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
+		if err != nil {
+			return err
+		}
+		block := task.block
+		intersection := task.intersection
+		bw := block.bounds.Dx()
+		for y := intersection.Min.Y; y < intersection.Max.Y; y++ {
+			for x := intersection.Min.X; x < intersection.Max.X; x++ {
+				srcIdx := (y-block.bounds.Min.Y)*bw + x - block.bounds.Min.X
+				tx, ty := x, y
+				if level > 0 {
+					tx, ty = x*2+int(task.orientation&1), y*2+int(task.orientation>>1)
+				}
+				target := (ty-window.Min.Y)*winW + tx - window.Min.X
+				if reversible {
+					data[target] = T(decoded.coefficient(srcIdx, true))
+				} else {
+					data[target] = T(decoded.coefficientFloat(srcIdx, task.scale))
 				}
 			}
 		}
-		return nil
+		return wctx.Err()
 	})
 }
 
-// inverseWindow 对交错系数执行单级二维逆变换
-// 入参: ctx 上下文, data 交错样本, window 窗口, column 列缓冲, line 单轴逆变换
+// inverseWindow53 对交错系数执行单级二维5/3逆变换
+// 入参: ctx 上下文, data 交错样本, window 窗口, column 列缓冲
 // 返回: error 错误信息
-func inverseWindow[T waveletSample](ctx context.Context, data []T, window image.Rectangle, column []T, line func([]T, int, bool)) error {
+func inverseWindow53[T int32 | int64](ctx context.Context, data []T, window image.Rectangle, column []T) error {
 	w, h := window.Dx(), window.Dy()
 	for y := range h {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line(data[y*w:(y+1)*w], window.Min.X, true)
+		wavelet53Inverse(data[y*w:(y+1)*w], window.Min.X)
 	}
 	for x := range w {
 		if err := ctx.Err(); err != nil {
@@ -273,7 +355,33 @@ func inverseWindow[T waveletSample](ctx context.Context, data []T, window image.
 		for y := range h {
 			column[y] = data[y*w+x]
 		}
-		line(column, window.Min.Y, true)
+		wavelet53Inverse(column, window.Min.Y)
+		for y := range h {
+			data[y*w+x] = column[y]
+		}
+	}
+	return nil
+}
+
+// inverseWindow97 对交错系数执行单级二维9/7逆变换
+// 入参: ctx 上下文, data 交错样本, window 窗口, column 列缓冲
+// 返回: error 错误信息
+func inverseWindow97(ctx context.Context, data []float64, window image.Rectangle, column []float64) error {
+	w, h := window.Dx(), window.Dy()
+	for y := range h {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wavelet97Inverse(data[y*w:(y+1)*w], window.Min.X)
+	}
+	for x := range w {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for y := range h {
+			column[y] = data[y*w+x]
+		}
+		wavelet97Inverse(column, window.Min.Y)
 		for y := range h {
 			data[y*w+x] = column[y]
 		}
