@@ -39,15 +39,6 @@ const (
 	blockColHasSig
 )
 
-// blockContexts 保存各子带方向和邻接显著状态对应的上下文索引
-var blockContexts = makeBlockContexts()
-
-// signContribTable 将标志位低2位映射为符号贡献值
-var signContribTable = [4]int8{0, 1, 0, -1}
-
-// signContextTable 预计算水平与垂直符号贡献组合对应的上下文及预测位
-var signContextTable = makeSignContextTable()
-
 // bandOrientation 小波子带方向
 type bandOrientation uint8
 
@@ -71,13 +62,24 @@ type codeBlock struct {
 	roi           uint8
 	precision     uint8
 	use32         bool
+	hasSig        bool
 	mag32         []uint32
 	magnitude     []uint64
 	state         []uint8
 	flags         []uint8
 	lowest        []uint8
 	neighbors     []uint8
+	rowSig        [16]uint64
 }
+
+// blockContexts 保存各子带方向和邻接显著状态对应的上下文索引
+var blockContexts = makeBlockContexts()
+
+// signContribTable 将标志位低2位映射为符号贡献值
+var signContribTable = [4]int8{0, 1, 0, -1}
+
+// signContextTable 预计算水平与垂直符号贡献组合对应的上下文及预测位
+var signContextTable = makeSignContextTable()
 
 // reuseCodeBlock 校验码块参数，按位宽选择幅度缓冲并清空状态缓冲
 // 入参: buffer 已单独计入预算的复用缓冲，可为nil, width 宽度, height 高度, orientation 子带方向, style 编码方式, use32 是否使用32位幅度缓冲, limits 当前码块资源限制
@@ -1282,6 +1284,8 @@ func (b *codeBlock) decodeSignMQ(x, y, plane int, mq *mqDecoder) {
 	}
 	b.flags[i] = flag
 	b.flags[(y&^3)*w+x] |= blockColHasSig
+	b.hasSig = true
+	b.rowSig[y>>6] |= uint64(1) << (uint(y) & 63)
 	b.decodeInitMagnitudeBit(i, plane)
 	b.markNeighbors(x, y)
 }
@@ -1305,6 +1309,8 @@ func (b *codeBlock) decodeSignRaw(x, y, plane int, raw *rawBits) error {
 	}
 	b.flags[i] = flag
 	b.flags[(y&^3)*w+x] |= blockColHasSig
+	b.hasSig = true
+	b.rowSig[y>>6] |= uint64(1) << (uint(y) & 63)
 	b.decodeInitMagnitudeBit(i, plane)
 	b.markNeighbors(x, y)
 	return nil

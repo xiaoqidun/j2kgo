@@ -17,16 +17,44 @@ package j2kgo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"sync"
+	"sync/atomic"
 )
 
 // displayMetadataMemory 显示参数及标准图像结构的内存预算
 const displayMetadataMemory uint64 = 512
 
-// displayPlan 保存显示网格、通道顺序及输出颜色模型
+// sYCC到sRGB的标准转换系数常量
+const (
+	syccCrR = 1.402
+	syccCbG = 0.114 * 1.772 / 0.587
+	syccCrG = 0.299 * 1.402 / 0.587
+	syccCbB = 1.772
+)
+
+// iccTransformMemory 颜色转换参数的内存预算，不含原始配置及查找表
+const iccTransformMemory uint64 = 512
+
+// sRGB输出传递函数分段查表的区间边界、步数及保守误差上界
+const (
+	srgbLinearCut   = 0.0031308
+	srgbSeg1End     = 0.03125
+	srgbSeg2End     = 0.125
+	srgbSeg1Steps   = 2048
+	srgbSeg2Steps   = 2048
+	srgbSeg3Steps   = 4096
+	srgbSeg1Scale   = float64(srgbSeg1Steps) / (srgbSeg1End - srgbLinearCut)
+	srgbSeg2Scale   = float64(srgbSeg2Steps) / (srgbSeg2End - srgbSeg1End)
+	srgbSeg3Scale   = float64(srgbSeg3Steps) / (1.0 - srgbSeg2End)
+	srgbLUTErrBound = 8e-8
+)
+
+// displayPlan 保存显示网格、通道顺序、预计算偏移及输出颜色模型
 type displayPlan struct {
 	grid          image.Rectangle
 	step          int
@@ -39,9 +67,78 @@ type displayPlan struct {
 	premultiplied bool
 	wide          bool
 	space         ColorSpace
+	cbOffset      float64
+	crOffset      float64
 	icc           *iccTransform
 	model         color.Model
 	bytesPerPixel int
+}
+
+// srgbTransferTables 保存三段非均匀分布的sRGB输出传递函数查找表
+type srgbTransferTables struct {
+	seg1 [srgbSeg1Steps + 1]float64
+	seg2 [srgbSeg2Steps + 1]float64
+	seg3 [srgbSeg3Steps + 1]float64
+}
+
+// iccTransform 保存JP2受限ICC的曲线与合成矩阵
+type iccTransform struct {
+	count  int
+	curves [3]iccCurve
+	matrix [3][3]float64
+	input  [3][]float64
+}
+
+// iccCurve 引用ICC曲线数据，不复制采样表
+type iccCurve struct {
+	table []byte
+	kind  uint16
+	param [7]float64
+}
+
+// iccTag 保存受限ICC转换所需的标签
+type iccTag struct {
+	name string
+	data []byte
+}
+
+// iccDisplayMatrix D50白点下XYZ到线性sRGB的转换矩阵
+var iccDisplayMatrix = makeICCDisplayMatrix()
+
+// srgbTables 预计算的sRGB高精度分段查找表
+var srgbTables = makeSRGBTransferTables()
+
+// Image 将原始分量转换为标准图像，输出原点为零，不修改原图
+// 显示通道最高支持16位精度，更高精度须通过Component读取原始样本
+// 资源限制仅用于输出图像和转换缓存，不包含原图内存
+// 入参: ctx 上下文, limits 输出及转换缓存的资源限制
+// 返回: image.Image 图像副本, error 错误信息
+func (r *Raster) Image(ctx context.Context, limits Limits) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil raster")
+	}
+	if err := validateInfo(r.info); err != nil {
+		return nil, err
+	}
+	limits = limits.normalized()
+	metadata := displayMetadataMemory
+	if len(r.info.ICCProfile) != 0 {
+		metadata += iccTransformMemory
+	}
+	if _, err := checkTotal("display memory", 0, metadata, limits.MaxMemoryBytes); err != nil {
+		return nil, err
+	}
+	info := r.info
+	info.Bounds = r.extent
+	plan, err := makeDisplayPlan(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	plan.grid = displayGrid(r.info.Bounds, plan.step)
+	return renderRasterImage(ctx, r, plan, limits)
 }
 
 // makeDisplayPlan 根据颜色空间和通道定义确定输出格式，不推断多分量裸码流的颜色空间
@@ -131,6 +228,10 @@ func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
 		plan.alphaPrec = c.Precision
 		plan.wide = plan.wide || c.Precision > 8
 	}
+	if plan.space == ColorSYCC {
+		plan.cbOffset = float64(int64(1)<<(plan.precisions[1]-1)) / float64(int64(1)<<plan.precisions[1]-1)
+		plan.crOffset = float64(int64(1)<<(plan.precisions[2]-1)) / float64(int64(1)<<plan.precisions[2]-1)
+	}
 	plan.step = displayStep(info)
 	plan.grid = displayGrid(info.Bounds, plan.step)
 	plan.model, plan.bytesPerPixel = color.NRGBAModel, 4
@@ -150,39 +251,6 @@ func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
 		}
 	}
 	return plan, nil
-}
-
-// Image 将原始分量转换为标准图像，输出原点为零，不修改原图
-// 显示通道最高支持16位精度，更高精度须通过Component读取原始样本
-// 资源限制仅用于输出图像和转换缓存，不包含原图内存
-// 入参: ctx 上下文, limits 输出及转换缓存的资源限制
-// 返回: image.Image 图像副本, error 错误信息
-func (r *Raster) Image(ctx context.Context, limits Limits) (image.Image, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, fmt.Errorf("nil raster")
-	}
-	if err := validateInfo(r.info); err != nil {
-		return nil, err
-	}
-	limits = limits.normalized()
-	metadata := displayMetadataMemory
-	if len(r.info.ICCProfile) != 0 {
-		metadata += iccTransformMemory
-	}
-	if _, err := checkTotal("display memory", 0, metadata, limits.MaxMemoryBytes); err != nil {
-		return nil, err
-	}
-	info := r.info
-	info.Bounds = r.extent
-	plan, err := makeDisplayPlan(ctx, info)
-	if err != nil {
-		return nil, err
-	}
-	plan.grid = displayGrid(r.info.Bounds, plan.step)
-	return renderRasterImage(ctx, r, plan, limits)
 }
 
 // memory 检查输出尺寸并计算图像及转换参数的内存用量，不含可选查找表
@@ -222,13 +290,39 @@ func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayP
 	if err != nil {
 		return nil, err
 	}
-	if plan.icc != nil && !plan.premultiplied && uint64(plan.grid.Dx())*uint64(plan.grid.Dy()) >= 256 {
-		if err := plan.icc.prepare(ctx, raster.info, plan.colors, limits.MaxMemoryBytes-memory); err != nil {
+	extraBudget := limits.MaxMemoryBytes - memory
+	pixels := uint64(plan.grid.Dx()) * uint64(plan.grid.Dy())
+	if plan.icc != nil && !plan.premultiplied && pixels >= 256 {
+		if err := plan.icc.prepare(ctx, raster.info, plan.colors, pixels, extraBudget); err != nil {
 			return nil, err
+		}
+		for i := range plan.icc.count {
+			lutMem := uint64(len(plan.icc.input[i])) * 8
+			if lutMem <= extraBudget {
+				extraBudget -= lutMem
+			}
 		}
 	}
 	m, data := displayImage(plan)
 	if ok, err := renderFast8(ctx, data, raster, plan, workers); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	if ok, err := renderFast16(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	if ok, err := renderFastSYCC(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	if ok, err := renderFastICC(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
@@ -260,6 +354,97 @@ func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayP
 		return nil, err
 	}
 	return m, nil
+}
+
+// buildComponentXMap 预计算显示网格每列对应的分量行内列偏移
+// 入参: c 分量, grid 显示网格, step 网格步长, budget 剩余查找表预算指针
+// 返回: []int 列偏移切片, bool 是否满足预算并创建成功
+func buildComponentXMap(c *Component, grid image.Rectangle, step int, budget *uint64) ([]int, bool) {
+	w := grid.Dx()
+	need := uint64(w) * 8
+	if need > *budget {
+		return nil, false
+	}
+	*budget -= need
+	table := make([]int, w)
+	minX, maxX := c.storage.Min.X, c.storage.Max.X-1
+	gx0 := grid.Min.X * step
+	xStep, xOff := c.info.XStep, c.info.XOffset
+	for x := range w {
+		cx := max(minX, min(maxX, registeredCoordinate(gx0+x*step, xStep, xOff)))
+		table[x] = cx - minX
+	}
+	return table, true
+}
+
+// componentRowOffset 计算显示行在分量数据切片中的起始字节偏移
+// 入参: c 分量, gy 参考网格纵坐标
+// 返回: int 字节偏移
+func componentRowOffset(c *Component, gy int) int {
+	cy := max(c.storage.Min.Y, min(c.storage.Max.Y-1, registeredCoordinate(gy, c.info.YStep, c.info.YOffset)))
+	return (cy - c.storage.Min.Y) * c.storage.Dx() * c.width
+}
+
+// makeScale16LUT 为低于16位的无符号通道预建到65535满量程的查表，超出预算或高于12位时返回nil
+// 入参: precision 通道精度, budget 剩余查找表预算指针
+// 返回: []uint16 查表切片
+func makeScale16LUT(precision uint8, budget *uint64) []uint16 {
+	if precision == 16 || precision > 12 {
+		return nil
+	}
+	count := 1 << precision
+	need := uint64(count) * 2
+	if need > *budget {
+		return nil
+	}
+	*budget -= need
+	table := make([]uint16, count)
+	scale := int64(count - 1)
+	for v := range count {
+		table[v] = uint16((int64(v)*65535 + scale/2) / scale)
+	}
+	return table
+}
+
+// scaleSample16 将无符号通道样本缩放到16位满量程
+// 入参: v 样本值, precision 通道精度, lut 可选查表
+// 返回: uint16 16位值
+func scaleSample16(v uint16, precision uint8, lut []uint16) uint16 {
+	if precision == 16 {
+		return v
+	}
+	if len(lut) > 0 {
+		return lut[min(int(v), len(lut)-1)]
+	}
+	scale := int64(1)<<precision - 1
+	return uint16((int64(v)*65535 + scale/2) / scale)
+}
+
+// readRowUnsignedSample 读取行内指定列偏移的无符号8位或16位样本
+// 入参: row 行字节切片, width 单样本字节宽, col 列偏移
+// 返回: uint16 样本值
+func readRowUnsignedSample(row []byte, width, col int) uint16 {
+	if width == 1 {
+		return uint16(row[col])
+	}
+	return binary.LittleEndian.Uint16(row[col*2:])
+}
+
+// readRowOffsetSample 读取行内指定列偏移样本并按有符号标志偏移到无符号区间
+// 入参: row 行字节切片, width 单样本字节宽, col 列偏移, precision 通道精度, signed 是否有符号
+// 返回: int64 偏置后的无符号整数值
+func readRowOffsetSample(row []byte, width, col int, precision uint8, signed bool) int64 {
+	var u uint64
+	if width == 1 {
+		u = uint64(row[col])
+	} else {
+		u = uint64(binary.LittleEndian.Uint16(row[col*2:]))
+	}
+	if !signed {
+		return int64(u)
+	}
+	shift := 64 - precision
+	return (int64(u<<shift) >> shift) + (int64(1) << (precision - 1))
 }
 
 // renderFast8 对无调色板、无子采样、无颜色变换的无符号8位图像执行按行条带安全并行渲染
@@ -379,6 +564,697 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 				for x, rv := range rRow {
 					binary.LittleEndian.PutUint32(out[x*4:], uint32(rv)|uint32(gRow[x])<<8|uint32(bRow[x])<<16|uint32(aRow[x])<<24)
 				}
+			}
+		}
+		return nil
+	})
+	return true, err
+}
+
+// renderFast16 对无调色板、无子采样、无颜色变换的高色深图像执行按行分片并行渲染
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// 返回: bool 是否命中快路径, error 错误信息
+func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+	if !plan.wide || plan.icc != nil || plan.space == ColorSYCC || plan.step != 1 || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
+		return false, nil
+	}
+	for i := range plan.count {
+		c := &raster.components[plan.colors[i]]
+		if c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
+			return false, nil
+		}
+	}
+	if plan.alpha >= 0 {
+		c := &raster.components[plan.alpha]
+		if c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
+			return false, nil
+		}
+	}
+	w, h := plan.grid.Dx(), plan.grid.Dy()
+	if w == 0 || h == 0 {
+		return true, ctx.Err()
+	}
+	gx, gy := plan.grid.Min.X, plan.grid.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, w))
+	var luts [3][]uint16
+	for i := range plan.count {
+		luts[i] = makeScale16LUT(plan.precisions[i], &budget)
+	}
+	var alphaLUT []uint16
+	if plan.alpha >= 0 {
+		alphaLUT = makeScale16LUT(plan.alphaPrec, &budget)
+	}
+	if plan.count == 1 && plan.alpha < 0 {
+		c0 := &raster.components[plan.colors[0]]
+		p0, w0, s0 := c0.info.Precision, c0.width, c0.storage.Dx()
+		b0 := ((gy-c0.storage.Min.Y)*s0 + gx - c0.storage.Min.X) * w0
+		rowStride := s0 * w0
+		lut0 := luts[0]
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				src := c0.data[b0+y*rowStride : b0+y*rowStride+w*w0]
+				out := dst[y*w*2 : (y+1)*w*2]
+				_ = out[w*2-1]
+				if w0 == 2 && p0 == 16 {
+					for x := range w {
+						binary.BigEndian.PutUint16(out[x*2:], binary.LittleEndian.Uint16(src[x*2:]))
+					}
+					continue
+				}
+				if w0 == 2 && len(lut0) > 0 {
+					maxIdx := len(lut0) - 1
+					for x := range w {
+						binary.BigEndian.PutUint16(out[x*2:], lut0[min(int(binary.LittleEndian.Uint16(src[x*2:])), maxIdx)])
+					}
+					continue
+				}
+				for x := range w {
+					binary.BigEndian.PutUint16(out[x*2:], scaleSample16(readRowUnsignedSample(src, w0, x), p0, lut0))
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	if plan.count == 1 {
+		c0, ca := &raster.components[plan.colors[0]], &raster.components[plan.alpha]
+		p0, pa := c0.info.Precision, ca.info.Precision
+		w0, wa := c0.width, ca.width
+		s0, sa := c0.storage.Dx()*w0, ca.storage.Dx()*wa
+		b0 := ((gy-c0.storage.Min.Y)*c0.storage.Dx() + gx - c0.storage.Min.X) * w0
+		ba := ((gy-ca.storage.Min.Y)*ca.storage.Dx() + gx - ca.storage.Min.X) * wa
+		lut0 := luts[0]
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				gRow := c0.data[b0+y*s0 : b0+y*s0+w*w0]
+				aRow := ca.data[ba+y*sa : ba+y*sa+w*wa]
+				out := dst[y*w*8 : (y+1)*w*8]
+				_ = out[w*8-1]
+				for x := range w {
+					g := scaleSample16(readRowUnsignedSample(gRow, w0, x), p0, lut0)
+					a := scaleSample16(readRowUnsignedSample(aRow, wa, x), pa, alphaLUT)
+					off := x * 8
+					binary.BigEndian.PutUint16(out[off:], g)
+					binary.BigEndian.PutUint16(out[off+2:], g)
+					binary.BigEndian.PutUint16(out[off+4:], g)
+					binary.BigEndian.PutUint16(out[off+6:], a)
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
+	p0, p1, p2 := c0.info.Precision, c1.info.Precision, c2.info.Precision
+	w0, w1, w2 := c0.width, c1.width, c2.width
+	s0, s1, s2 := c0.storage.Dx()*w0, c1.storage.Dx()*w1, c2.storage.Dx()*w2
+	b0 := ((gy-c0.storage.Min.Y)*c0.storage.Dx() + gx - c0.storage.Min.X) * w0
+	b1 := ((gy-c1.storage.Min.Y)*c1.storage.Dx() + gx - c1.storage.Min.X) * w1
+	b2 := ((gy-c2.storage.Min.Y)*c2.storage.Dx() + gx - c2.storage.Min.X) * w2
+	lut0, lut1, lut2 := luts[0], luts[1], luts[2]
+	if plan.alpha < 0 {
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				rRow := c0.data[b0+y*s0 : b0+y*s0+w*w0]
+				gRow := c1.data[b1+y*s1 : b1+y*s1+w*w1]
+				bRow := c2.data[b2+y*s2 : b2+y*s2+w*w2]
+				out := dst[y*w*8 : (y+1)*w*8]
+				_ = out[w*8-1]
+				if w0 == 2 && w1 == 2 && w2 == 2 && p0 == 16 && p1 == 16 && p2 == 16 {
+					_ = rRow[w*2-1]
+					_ = gRow[w*2-1]
+					_ = bRow[w*2-1]
+					for x := range w {
+						off := x * 8
+						binary.BigEndian.PutUint16(out[off:], binary.LittleEndian.Uint16(rRow[x*2:]))
+						binary.BigEndian.PutUint16(out[off+2:], binary.LittleEndian.Uint16(gRow[x*2:]))
+						binary.BigEndian.PutUint16(out[off+4:], binary.LittleEndian.Uint16(bRow[x*2:]))
+						out[off+6], out[off+7] = 0xff, 0xff
+					}
+					continue
+				}
+				if w0 == 2 && w1 == 2 && w2 == 2 && len(lut0) > 0 && len(lut1) > 0 && len(lut2) > 0 {
+					m0, m1, m2 := len(lut0)-1, len(lut1)-1, len(lut2)-1
+					_ = rRow[w*2-1]
+					_ = gRow[w*2-1]
+					_ = bRow[w*2-1]
+					for x := range w {
+						off := x * 8
+						binary.BigEndian.PutUint16(out[off:], lut0[min(int(binary.LittleEndian.Uint16(rRow[x*2:])), m0)])
+						binary.BigEndian.PutUint16(out[off+2:], lut1[min(int(binary.LittleEndian.Uint16(gRow[x*2:])), m1)])
+						binary.BigEndian.PutUint16(out[off+4:], lut2[min(int(binary.LittleEndian.Uint16(bRow[x*2:])), m2)])
+						out[off+6], out[off+7] = 0xff, 0xff
+					}
+					continue
+				}
+				for x := range w {
+					off := x * 8
+					binary.BigEndian.PutUint16(out[off:], scaleSample16(readRowUnsignedSample(rRow, w0, x), p0, lut0))
+					binary.BigEndian.PutUint16(out[off+2:], scaleSample16(readRowUnsignedSample(gRow, w1, x), p1, lut1))
+					binary.BigEndian.PutUint16(out[off+4:], scaleSample16(readRowUnsignedSample(bRow, w2, x), p2, lut2))
+					out[off+6], out[off+7] = 0xff, 0xff
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	ca := &raster.components[plan.alpha]
+	pa, wa := ca.info.Precision, ca.width
+	sa := ca.storage.Dx() * wa
+	ba := ((gy-ca.storage.Min.Y)*ca.storage.Dx() + gx - ca.storage.Min.X) * wa
+	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
+			if (y-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			rRow := c0.data[b0+y*s0 : b0+y*s0+w*w0]
+			gRow := c1.data[b1+y*s1 : b1+y*s1+w*w1]
+			bRow := c2.data[b2+y*s2 : b2+y*s2+w*w2]
+			aRow := ca.data[ba+y*sa : ba+y*sa+w*wa]
+			out := dst[y*w*8 : (y+1)*w*8]
+			_ = out[w*8-1]
+			for x := range w {
+				off := x * 8
+				binary.BigEndian.PutUint16(out[off:], scaleSample16(readRowUnsignedSample(rRow, w0, x), p0, lut0))
+				binary.BigEndian.PutUint16(out[off+2:], scaleSample16(readRowUnsignedSample(gRow, w1, x), p1, lut1))
+				binary.BigEndian.PutUint16(out[off+4:], scaleSample16(readRowUnsignedSample(bRow, w2, x), p2, lut2))
+				binary.BigEndian.PutUint16(out[off+6:], scaleSample16(readRowUnsignedSample(aRow, wa, x), pa, alphaLUT))
+			}
+		}
+		return nil
+	})
+	return true, err
+}
+
+// renderFastSYCC 对无调色板非预乘sYCC图像执行按行特化并行渲染，外提配准索引及色度偏移
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// 返回: bool 是否命中快路径, error 错误信息
+func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+	if plan.space != ColorSYCC || plan.icc != nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
+		return false, nil
+	}
+	w, h := plan.grid.Dx(), plan.grid.Dy()
+	if w == 0 || h == 0 {
+		return true, ctx.Err()
+	}
+	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
+	cbOff, crOff := plan.cbOffset, plan.crOffset
+	minRows := max(16, colorParallelSamples/max(1, w))
+	if !plan.wide && plan.alpha < 0 && plan.step == 1 &&
+		c0.info.Precision == 8 && c1.info.Precision == 8 && c2.info.Precision == 8 &&
+		c0.info.XStep == 1 && c0.info.YStep == 1 && c0.info.XOffset == 0 && c0.info.YOffset == 0 &&
+		c1.info.XStep == 2 && c2.info.XStep == 2 && c1.info.YStep == c2.info.YStep && (c1.info.YStep == 1 || c1.info.YStep == 2) &&
+		c1.info.XOffset == 0 && c1.info.YOffset == 0 && c2.info.XOffset == 0 && c2.info.YOffset == 0 &&
+		plan.grid.In(c0.storage) {
+		var yTab, cbGTab, cbBTab, crRTab, crGTab [256]float64
+		for i := range 256 {
+			yTab[i] = float64(i) / 255.0
+			cb := float64(i)/255.0 - cbOff
+			cr := float64(i)/255.0 - crOff
+			cbGTab[i] = -syccCbG * cb
+			cbBTab[i] = syccCbB * cb
+			crRTab[i] = syccCrR * cr
+			crGTab[i] = -syccCrG * cr
+		}
+		gx, gy := plan.grid.Min.X, plan.grid.Min.Y
+		yShift := uint(c1.info.YStep - 1)
+		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
+		s1, s2 := c1.storage.Dx(), c2.storage.Dx()
+		minX1, maxX1 := c1.storage.Min.X, c1.storage.Max.X-1
+		minY1, maxY1 := c1.storage.Min.Y, c1.storage.Max.Y-1
+		minX2, maxX2 := c2.storage.Min.X, c2.storage.Max.X-1
+		minY2, maxY2 := c2.storage.Min.Y, c2.storage.Max.Y-1
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				refY := gy + y
+				cy1 := max(minY1, min(maxY1, refY>>yShift))
+				cy2 := max(minY2, min(maxY2, refY>>yShift))
+				yRow := c0.data[b0+y*s0 : b0+y*s0+w]
+				cbRow := c1.data[(cy1-minY1)*s1 : (cy1-minY1+1)*s1]
+				crRow := c2.data[(cy2-minY2)*s2 : (cy2-minY2+1)*s2]
+				out := dst[y*w*4 : (y+1)*w*4]
+				_ = out[w*4-1]
+				_ = yRow[w-1]
+				x := 0
+				if gx&1 != 0 {
+					cx := gx >> 1
+					cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+					yv := yTab[yRow[0]]
+					rv := uint32(math.Floor(max(0, min(1, yv+crRTab[crv]))*255 + 0.5))
+					gv := uint32(math.Floor(max(0, min(1, yv+cbGTab[cbv]+crGTab[crv]))*255 + 0.5))
+					bv := uint32(math.Floor(max(0, min(1, yv+cbBTab[cbv]))*255 + 0.5))
+					binary.LittleEndian.PutUint32(out[0:], rv|gv<<8|bv<<16|0xff000000)
+					x = 1
+				}
+				for ; x+1 < w; x += 2 {
+					cx := (gx + x) >> 1
+					cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+					rD, g1D, g2D, bD := crRTab[crv], cbGTab[cbv], crGTab[crv], cbBTab[cbv]
+					y0 := yTab[yRow[x]]
+					r0 := uint32(math.Floor(max(0, min(1, y0+rD))*255 + 0.5))
+					g0 := uint32(math.Floor(max(0, min(1, y0+g1D+g2D))*255 + 0.5))
+					b0v := uint32(math.Floor(max(0, min(1, y0+bD))*255 + 0.5))
+					binary.LittleEndian.PutUint32(out[x*4:], r0|g0<<8|b0v<<16|0xff000000)
+					y1 := yTab[yRow[x+1]]
+					r1 := uint32(math.Floor(max(0, min(1, y1+rD))*255 + 0.5))
+					g1 := uint32(math.Floor(max(0, min(1, y1+g1D+g2D))*255 + 0.5))
+					b1v := uint32(math.Floor(max(0, min(1, y1+bD))*255 + 0.5))
+					binary.LittleEndian.PutUint32(out[(x+1)*4:], r1|g1<<8|b1v<<16|0xff000000)
+				}
+				if x < w {
+					cx := (gx + x) >> 1
+					cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+					yv := yTab[yRow[x]]
+					rv := uint32(math.Floor(max(0, min(1, yv+crRTab[crv]))*255 + 0.5))
+					gv := uint32(math.Floor(max(0, min(1, yv+cbGTab[cbv]+crGTab[crv]))*255 + 0.5))
+					bv := uint32(math.Floor(max(0, min(1, yv+cbBTab[cbv]))*255 + 0.5))
+					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|0xff000000)
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	x0Map, ok := buildComponentXMap(c0, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	x1Map, ok := buildComponentXMap(c1, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	x2Map, ok := buildComponentXMap(c2, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	var ca *Component
+	var xaMap []int
+	var alphaLUT16 []uint16
+	if plan.alpha >= 0 {
+		ca = &raster.components[plan.alpha]
+		xaMap, ok = buildComponentXMap(ca, plan.grid, plan.step, &budget)
+		if !ok {
+			return false, nil
+		}
+		if plan.wide {
+			alphaLUT16 = makeScale16LUT(plan.alphaPrec, &budget)
+		}
+	}
+	inv0 := 1.0 / float64(int64(1)<<plan.precisions[0]-1)
+	inv1 := 1.0 / float64(int64(1)<<plan.precisions[1]-1)
+	inv2 := 1.0 / float64(int64(1)<<plan.precisions[2]-1)
+	w0, w1, w2 := c0.width, c1.width, c2.width
+	maxF := float64(255)
+	if plan.wide {
+		maxF = 65535
+	}
+	alphaScale := int64(1)<<plan.alphaPrec - 1
+	rowBytes0, rowBytes1, rowBytes2 := c0.storage.Dx()*w0, c1.storage.Dx()*w1, c2.storage.Dx()*w2
+	var rowBytesA int
+	if ca != nil {
+		rowBytesA = ca.storage.Dx() * ca.width
+	}
+	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
+			if (y-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			gy := (y + plan.grid.Min.Y) * plan.step
+			off0 := componentRowOffset(c0, gy)
+			off1 := componentRowOffset(c1, gy)
+			off2 := componentRowOffset(c2, gy)
+			row0 := c0.data[off0 : off0+rowBytes0]
+			row1 := c1.data[off1 : off1+rowBytes1]
+			row2 := c2.data[off2 : off2+rowBytes2]
+			var rowA []byte
+			if ca != nil {
+				offA := componentRowOffset(ca, gy)
+				rowA = ca.data[offA : offA+rowBytesA]
+			}
+			out := dst[y*w*plan.bytesPerPixel : (y+1)*w*plan.bytesPerPixel]
+			_ = out[w*plan.bytesPerPixel-1]
+			_ = x0Map[w-1]
+			_ = x1Map[w-1]
+			_ = x2Map[w-1]
+			if !plan.wide {
+				for x := range w {
+					yv := float64(readRowUnsignedSample(row0, w0, x0Map[x])) * inv0
+					cb := float64(readRowUnsignedSample(row1, w1, x1Map[x]))*inv1 - cbOff
+					cr := float64(readRowUnsignedSample(row2, w2, x2Map[x]))*inv2 - crOff
+					rv := uint32(math.Floor(max(0, min(1, yv+syccCrR*cr))*maxF + 0.5))
+					gv := uint32(math.Floor(max(0, min(1, yv-syccCbG*cb-syccCrG*cr))*maxF + 0.5))
+					bv := uint32(math.Floor(max(0, min(1, yv+syccCbB*cb))*maxF + 0.5))
+					av := uint32(255)
+					if ca != nil {
+						a := int64(readRowUnsignedSample(rowA, ca.width, xaMap[x]))
+						if alphaScale != 255 {
+							a = (a*255 + alphaScale/2) / alphaScale
+						}
+						av = uint32(a)
+					}
+					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|av<<24)
+				}
+				continue
+			}
+			for x := range w {
+				yv := float64(readRowUnsignedSample(row0, w0, x0Map[x])) * inv0
+				cb := float64(readRowUnsignedSample(row1, w1, x1Map[x]))*inv1 - cbOff
+				cr := float64(readRowUnsignedSample(row2, w2, x2Map[x]))*inv2 - crOff
+				rv := uint16(math.Floor(max(0, min(1, yv+syccCrR*cr))*maxF + 0.5))
+				gv := uint16(math.Floor(max(0, min(1, yv-syccCbG*cb-syccCrG*cr))*maxF + 0.5))
+				bv := uint16(math.Floor(max(0, min(1, yv+syccCbB*cb))*maxF + 0.5))
+				av := uint16(65535)
+				if ca != nil {
+					av = scaleSample16(readRowUnsignedSample(rowA, ca.width, xaMap[x]), plan.alphaPrec, alphaLUT16)
+				}
+				off := x * 8
+				binary.BigEndian.PutUint16(out[off:], rv)
+				binary.BigEndian.PutUint16(out[off+2:], gv)
+				binary.BigEndian.PutUint16(out[off+4:], bv)
+				binary.BigEndian.PutUint16(out[off+6:], av)
+			}
+		}
+		return nil
+	})
+	return true, err
+}
+
+// renderFastICC 对无调色板非预乘受限ICC图像执行按行特化并行渲染，使用输入整数查表与分段sRGB查表消除逐像素math.Pow
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// 返回: bool 是否命中快路径, error 错误信息
+func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+	if plan.icc == nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
+		return false, nil
+	}
+	w, h := plan.grid.Dx(), plan.grid.Dy()
+	if w == 0 || h == 0 {
+		return true, ctx.Err()
+	}
+	icc := plan.icc
+	maxF := float64(255)
+	if plan.wide {
+		maxF = 65535
+	}
+	minRows := max(16, colorParallelSamples/max(1, w))
+	var ca *Component
+	var xaMap []int
+	var alphaLUT16 []uint16
+	alphaScale := int64(1)<<plan.alphaPrec - 1
+	directAlpha := false
+	if plan.alpha >= 0 {
+		ca = &raster.components[plan.alpha]
+		directAlpha = plan.step == 1 && ca.info.XStep == 1 && ca.info.YStep == 1 && ca.info.XOffset == 0 && ca.info.YOffset == 0 && plan.grid.In(ca.storage)
+		if !directAlpha {
+			var ok bool
+			xaMap, ok = buildComponentXMap(ca, plan.grid, plan.step, &budget)
+			if !ok {
+				return false, nil
+			}
+		}
+		if plan.wide {
+			alphaLUT16 = makeScale16LUT(plan.alphaPrec, &budget)
+		}
+	}
+	if plan.count == 1 {
+		c0 := &raster.components[plan.colors[0]]
+		direct0 := plan.step == 1 && c0.info.XStep == 1 && c0.info.YStep == 1 && c0.info.XOffset == 0 && c0.info.YOffset == 0 && plan.grid.In(c0.storage)
+		var x0Map []int
+		if !direct0 {
+			var ok bool
+			x0Map, ok = buildComponentXMap(c0, plan.grid, plan.step, &budget)
+			if !ok {
+				return false, nil
+			}
+		}
+		p0, s0, w0 := plan.precisions[0], plan.signed[0], c0.width
+		inv0 := 1.0 / float64(int64(1)<<p0-1)
+		lut0 := icc.input[0]
+		curve0 := icc.curves[0]
+		rowBytes0 := c0.storage.Dx() * w0
+		xShift0 := plan.grid.Min.X - c0.storage.Min.X
+		var rowBytesA, xShiftA int
+		if ca != nil {
+			rowBytesA = ca.storage.Dx() * ca.width
+			xShiftA = plan.grid.Min.X - ca.storage.Min.X
+		}
+		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				gy := (y + plan.grid.Min.Y) * plan.step
+				off0 := componentRowOffset(c0, gy)
+				row0 := c0.data[off0 : off0+rowBytes0]
+				var rowA []byte
+				if ca != nil {
+					offA := componentRowOffset(ca, gy)
+					rowA = ca.data[offA : offA+rowBytesA]
+				}
+				out := dst[y*w*plan.bytesPerPixel : (y+1)*w*plan.bytesPerPixel]
+				_ = out[w*plan.bytesPerPixel-1]
+				for x := range w {
+					col0 := xShift0 + x
+					if !direct0 {
+						col0 = x0Map[x]
+					}
+					v0 := readRowOffsetSample(row0, w0, col0, p0, s0)
+					var lin float64
+					if len(lut0) > 0 {
+						lin = lut0[min(int(v0), len(lut0)-1)]
+					} else {
+						lin = curve0.value(float64(v0) * inv0)
+					}
+					q := srgbTransferQuant(lin, maxF)
+					if ca == nil {
+						if !plan.wide {
+							out[x] = byte(q)
+						} else {
+							binary.BigEndian.PutUint16(out[x*2:], uint16(q))
+						}
+						continue
+					}
+					colA := xShiftA + x
+					if !directAlpha {
+						colA = xaMap[x]
+					}
+					if !plan.wide {
+						a := int64(readRowUnsignedSample(rowA, ca.width, colA))
+						if alphaScale != 255 {
+							a = (a*255 + alphaScale/2) / alphaScale
+						}
+						binary.LittleEndian.PutUint32(out[x*4:], uint32(q)*0x00010101|uint32(a)<<24)
+						continue
+					}
+					a := scaleSample16(readRowUnsignedSample(rowA, ca.width, colA), plan.alphaPrec, alphaLUT16)
+					off := x * 8
+					g16 := uint16(q)
+					binary.BigEndian.PutUint16(out[off:], g16)
+					binary.BigEndian.PutUint16(out[off+2:], g16)
+					binary.BigEndian.PutUint16(out[off+4:], g16)
+					binary.BigEndian.PutUint16(out[off+6:], a)
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
+	direct0 := plan.step == 1 && c0.info.XStep == 1 && c0.info.YStep == 1 && c0.info.XOffset == 0 && c0.info.YOffset == 0 && plan.grid.In(c0.storage)
+	direct1 := plan.step == 1 && c1.info.XStep == 1 && c1.info.YStep == 1 && c1.info.XOffset == 0 && c1.info.YOffset == 0 && plan.grid.In(c1.storage)
+	direct2 := plan.step == 1 && c2.info.XStep == 1 && c2.info.YStep == 1 && c2.info.XOffset == 0 && c2.info.YOffset == 0 && plan.grid.In(c2.storage)
+	var x0Map, x1Map, x2Map []int
+	if !direct0 {
+		var ok bool
+		x0Map, ok = buildComponentXMap(c0, plan.grid, plan.step, &budget)
+		if !ok {
+			return false, nil
+		}
+	}
+	if !direct1 {
+		var ok bool
+		x1Map, ok = buildComponentXMap(c1, plan.grid, plan.step, &budget)
+		if !ok {
+			return false, nil
+		}
+	}
+	if !direct2 {
+		var ok bool
+		x2Map, ok = buildComponentXMap(c2, plan.grid, plan.step, &budget)
+		if !ok {
+			return false, nil
+		}
+	}
+	p0, p1, p2 := plan.precisions[0], plan.precisions[1], plan.precisions[2]
+	s0, s1, s2 := plan.signed[0], plan.signed[1], plan.signed[2]
+	w0, w1, w2 := c0.width, c1.width, c2.width
+	inv0 := 1.0 / float64(int64(1)<<p0-1)
+	inv1 := 1.0 / float64(int64(1)<<p1-1)
+	inv2 := 1.0 / float64(int64(1)<<p2-1)
+	lut0, lut1, lut2 := icc.input[0], icc.input[1], icc.input[2]
+	curve0, curve1, curve2 := icc.curves[0], icc.curves[1], icc.curves[2]
+	m00, m01, m02 := icc.matrix[0][0], icc.matrix[0][1], icc.matrix[0][2]
+	m10, m11, m12 := icc.matrix[1][0], icc.matrix[1][1], icc.matrix[1][2]
+	m20, m21, m22 := icc.matrix[2][0], icc.matrix[2][1], icc.matrix[2][2]
+	rowBytes0, rowBytes1, rowBytes2 := c0.storage.Dx()*w0, c1.storage.Dx()*w1, c2.storage.Dx()*w2
+	xShift0, xShift1, xShift2 := plan.grid.Min.X-c0.storage.Min.X, plan.grid.Min.X-c1.storage.Min.X, plan.grid.Min.X-c2.storage.Min.X
+	var rowBytesA, xShiftA int
+	if ca != nil {
+		rowBytesA = ca.storage.Dx() * ca.width
+		xShiftA = plan.grid.Min.X - ca.storage.Min.X
+	}
+	fastDirectAll := direct0 && direct1 && direct2 && !s0 && !s1 && !s2 && len(lut0) > 0 && len(lut1) > 0 && len(lut2) > 0 && ca == nil
+	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
+			if (y-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			gy := (y + plan.grid.Min.Y) * plan.step
+			off0 := componentRowOffset(c0, gy)
+			off1 := componentRowOffset(c1, gy)
+			off2 := componentRowOffset(c2, gy)
+			row0 := c0.data[off0 : off0+rowBytes0]
+			row1 := c1.data[off1 : off1+rowBytes1]
+			row2 := c2.data[off2 : off2+rowBytes2]
+			out := dst[y*w*plan.bytesPerPixel : (y+1)*w*plan.bytesPerPixel]
+			_ = out[w*plan.bytesPerPixel-1]
+			if fastDirectAll && !plan.wide && w0 == 1 && w1 == 1 && w2 == 1 {
+				rRow := row0[xShift0 : xShift0+w]
+				gRow := row1[xShift1 : xShift1+w]
+				bRow := row2[xShift2 : xShift2+w]
+				_ = rRow[w-1]
+				_ = gRow[w-1]
+				_ = bRow[w-1]
+				m0, m1, m2 := len(lut0)-1, len(lut1)-1, len(lut2)-1
+				for x, r8 := range rRow {
+					lr := lut0[min(int(r8), m0)]
+					lg := lut1[min(int(gRow[x]), m1)]
+					lb := lut2[min(int(bRow[x]), m2)]
+					rv := uint32(srgbTransferQuant(m00*lr+m01*lg+m02*lb, 255))
+					gv := uint32(srgbTransferQuant(m10*lr+m11*lg+m12*lb, 255))
+					bv := uint32(srgbTransferQuant(m20*lr+m21*lg+m22*lb, 255))
+					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|0xff000000)
+				}
+				continue
+			}
+			if fastDirectAll && plan.wide && w0 == 2 && w1 == 2 && w2 == 2 {
+				rRow := row0[xShift0*2 : (xShift0+w)*2]
+				gRow := row1[xShift1*2 : (xShift1+w)*2]
+				bRow := row2[xShift2*2 : (xShift2+w)*2]
+				_ = rRow[w*2-1]
+				_ = gRow[w*2-1]
+				_ = bRow[w*2-1]
+				m0, m1, m2 := len(lut0)-1, len(lut1)-1, len(lut2)-1
+				for x := range w {
+					lr := lut0[min(int(binary.LittleEndian.Uint16(rRow[x*2:])), m0)]
+					lg := lut1[min(int(binary.LittleEndian.Uint16(gRow[x*2:])), m1)]
+					lb := lut2[min(int(binary.LittleEndian.Uint16(bRow[x*2:])), m2)]
+					off := x * 8
+					binary.BigEndian.PutUint16(out[off:], uint16(srgbTransferQuant(m00*lr+m01*lg+m02*lb, 65535)))
+					binary.BigEndian.PutUint16(out[off+2:], uint16(srgbTransferQuant(m10*lr+m11*lg+m12*lb, 65535)))
+					binary.BigEndian.PutUint16(out[off+4:], uint16(srgbTransferQuant(m20*lr+m21*lg+m22*lb, 65535)))
+					out[off+6], out[off+7] = 0xff, 0xff
+				}
+				continue
+			}
+			var rowA []byte
+			if ca != nil {
+				offA := componentRowOffset(ca, gy)
+				rowA = ca.data[offA : offA+rowBytesA]
+			}
+			for x := range w {
+				col0, col1, col2 := xShift0+x, xShift1+x, xShift2+x
+				if !direct0 {
+					col0 = x0Map[x]
+				}
+				if !direct1 {
+					col1 = x1Map[x]
+				}
+				if !direct2 {
+					col2 = x2Map[x]
+				}
+				v0 := readRowOffsetSample(row0, w0, col0, p0, s0)
+				v1 := readRowOffsetSample(row1, w1, col1, p1, s1)
+				v2 := readRowOffsetSample(row2, w2, col2, p2, s2)
+				var lr, lg, lb float64
+				if len(lut0) > 0 {
+					lr = lut0[min(int(v0), len(lut0)-1)]
+				} else {
+					lr = curve0.value(float64(v0) * inv0)
+				}
+				if len(lut1) > 0 {
+					lg = lut1[min(int(v1), len(lut1)-1)]
+				} else {
+					lg = curve1.value(float64(v1) * inv1)
+				}
+				if len(lut2) > 0 {
+					lb = lut2[min(int(v2), len(lut2)-1)]
+				} else {
+					lb = curve2.value(float64(v2) * inv2)
+				}
+				qr := srgbTransferQuant(m00*lr+m01*lg+m02*lb, maxF)
+				qg := srgbTransferQuant(m10*lr+m11*lg+m12*lb, maxF)
+				qb := srgbTransferQuant(m20*lr+m21*lg+m22*lb, maxF)
+				if !plan.wide {
+					av := uint32(255)
+					if ca != nil {
+						colA := xShiftA + x
+						if !directAlpha {
+							colA = xaMap[x]
+						}
+						a := int64(readRowUnsignedSample(rowA, ca.width, colA))
+						if alphaScale != 255 {
+							a = (a*255 + alphaScale/2) / alphaScale
+						}
+						av = uint32(a)
+					}
+					binary.LittleEndian.PutUint32(out[x*4:], uint32(qr)|uint32(qg)<<8|uint32(qb)<<16|av<<24)
+					continue
+				}
+				av := uint16(65535)
+				if ca != nil {
+					colA := xShiftA + x
+					if !directAlpha {
+						colA = xaMap[x]
+					}
+					av = scaleSample16(readRowUnsignedSample(rowA, ca.width, colA), plan.alphaPrec, alphaLUT16)
+				}
+				off := x * 8
+				binary.BigEndian.PutUint16(out[off:], uint16(qr))
+				binary.BigEndian.PutUint16(out[off+2:], uint16(qg))
+				binary.BigEndian.PutUint16(out[off+4:], uint16(qb))
+				binary.BigEndian.PutUint16(out[off+6:], av)
 			}
 		}
 		return nil
@@ -512,21 +1388,23 @@ func displayPixel(dst []byte, raster *Raster, plan displayPlan, x, y int) error 
 				normalized[i] /= alpha
 			}
 		}
-		var rgb [3]float64
 		if plan.icc != nil {
-			rgb = plan.icc.convert(normalized)
-		} else {
-			cbOffset := float64(int64(1)<<(plan.precisions[1]-1)) / float64(int64(1)<<plan.precisions[1]-1)
-			crOffset := float64(int64(1)<<(plan.precisions[2]-1)) / float64(int64(1)<<plan.precisions[2]-1)
-			yv, cb, cr := normalized[0], normalized[1]-cbOffset, normalized[2]-crOffset
-			rgb = [3]float64{yv + 1.402*cr, yv - (0.114*1.772/0.587)*cb - (0.299*1.402/0.587)*cr, yv + 1.772*cb}
-		}
-		for i, value := range rgb {
-			value = max(0, min(1, value)) * float64(maximum)
+			scale := float64(maximum)
 			if plan.premultiplied {
-				value *= alpha
+				scale *= alpha
 			}
-			values[i] = int64(math.Floor(value + 0.5))
+			q := plan.icc.convertQuant(normalized, scale)
+			values[0], values[1], values[2] = q[0], q[1], q[2]
+		} else {
+			yv, cb, cr := normalized[0], normalized[1]-plan.cbOffset, normalized[2]-plan.crOffset
+			rgb := [3]float64{yv + syccCrR*cr, yv - syccCbG*cb - syccCrG*cr, yv + syccCbB*cb}
+			for i, value := range rgb {
+				value = max(0, min(1, value)) * float64(maximum)
+				if plan.premultiplied {
+					value *= alpha
+				}
+				values[i] = int64(math.Floor(value + 0.5))
+			}
 		}
 	}
 	count := 4
@@ -541,4 +1419,668 @@ func displayPixel(dst []byte, raster *Raster, plan displayPlan, x, y int) error 
 		}
 	}
 	return nil
+}
+
+// displaySampleBounds 计算目标区域及其显示所需的分量样本范围
+// 入参: region 目标区域, extent 完整图像的参考网格边界, spec 分量信息, step 显示网格间隔
+// 返回: image.Rectangle 分量存储范围
+func displaySampleBounds(region, extent image.Rectangle, spec ComponentInfo, step int) image.Rectangle {
+	bounds := componentBounds(region, spec)
+	full := componentBounds(extent, spec)
+	grid := displayGrid(region, step)
+	if full.Empty() || grid.Empty() || region == extent {
+		return bounds
+	}
+	x0 := max(full.Min.X, min(full.Max.X-1, registeredCoordinate(grid.Min.X*step, spec.XStep, spec.XOffset)))
+	y0 := max(full.Min.Y, min(full.Max.Y-1, registeredCoordinate(grid.Min.Y*step, spec.YStep, spec.YOffset)))
+	x1 := max(full.Min.X, min(full.Max.X-1, registeredCoordinate((grid.Max.X-1)*step, spec.XStep, spec.XOffset)))
+	y1 := max(full.Min.Y, min(full.Max.Y-1, registeredCoordinate((grid.Max.Y-1)*step, spec.YStep, spec.YOffset)))
+	return bounds.Union(image.Rect(x0, y0, x1+1, y1+1))
+}
+
+// supportBounds 返回覆盖所有分量存储范围的参考网格区域
+// 返回: image.Rectangle 解码所需区域
+func (r *Raster) supportBounds() image.Rectangle {
+	bounds := r.info.Bounds
+	for _, c := range r.components {
+		if c.storage.Empty() {
+			continue
+		}
+		x0 := int64(c.storage.Min.X) * int64(c.info.XStep)
+		y0 := int64(c.storage.Min.Y) * int64(c.info.YStep)
+		x1 := int64(c.storage.Max.X-1)*int64(c.info.XStep) + 1
+		y1 := int64(c.storage.Max.Y-1)*int64(c.info.YStep) + 1
+		bounds = bounds.Union(image.Rect(int(max(x0, int64(r.extent.Min.X))), int(max(y0, int64(r.extent.Min.Y))), int(min(x1, int64(r.extent.Max.X))), int(min(y1, int64(r.extent.Max.Y)))))
+	}
+	return bounds
+}
+
+// needsTile 判断瓦片是否包含目标区域或显示所需的相邻样本
+// 入参: bounds 降低分辨率后的瓦片参考网格边界
+// 返回: bool 是否需要解码
+func (r *Raster) needsTile(bounds image.Rectangle) bool {
+	for _, c := range r.components {
+		if componentBounds(bounds, c.info).Overlaps(c.storage) {
+			return true
+		}
+	}
+	return false
+}
+
+// tileRange 计算目标区域覆盖的瓦片行列范围
+// 入参: bounds 降低分辨率后的参考网格区域, reduce 分辨率缩减级数
+// 返回: image.Rectangle 瓦片行列范围
+func (s *streamIndex) tileRange(bounds image.Rectangle, reduce int) image.Rectangle {
+	if bounds.Empty() {
+		return image.Rectangle{}
+	}
+	scale := int64(1) << reduce
+	x0 := max(0, int64(bounds.Min.X)*scale-int64(s.tileOrigin.X)) / int64(s.tileSize[0])
+	y0 := max(0, int64(bounds.Min.Y)*scale-int64(s.tileOrigin.Y)) / int64(s.tileSize[1])
+	x1 := max(0, int64(bounds.Max.X-1)*scale-int64(s.tileOrigin.X))/int64(s.tileSize[0]) + 1
+	y1 := max(0, int64(bounds.Max.Y-1)*scale-int64(s.tileOrigin.Y))/int64(s.tileSize[1]) + 1
+	return image.Rect(int(min(x0, int64(s.columns))), int(min(y0, int64(s.rows))), int(min(x1, int64(s.columns))), int(min(y1, int64(s.rows))))
+}
+
+// estimateTileMemory 估算单个独立瓦片解码时的峰值工作内存，用于确定安全并发瓦片数
+// 入参: index 瓦片索引
+// 返回: uint64 估算字节数
+func (d *Decoder) estimateTileMemory(index int) uint64 {
+	tb := reduceBounds(d.index.tileBounds(index), d.options.Reduce)
+	pixels := uint64(tb.Dx()) * uint64(tb.Dy())
+	activeComp := uint64(min(3, len(d.info.Components)))
+	return pixels*activeComp*8 + uint64(max(tb.Dx(), tb.Dy()))*128 + 262144
+}
+
+// decodeSupportingTiles 解码目标区域及显示所需相邻样本所在的瓦片，多独立瓦片自动启用瓦片级并行
+// 入参: ctx Context, result 目标图像, limits 可用资源限制, skip 已重建瓦片索引，负值表示不跳过
+// 返回: error 错误信息
+func (d *Decoder) decodeSupportingTiles(ctx context.Context, result *Raster, limits Limits, skip int) error {
+	area := d.index.tileRange(result.supportBounds(), d.options.Reduce)
+	if skip < 0 {
+		if err := d.prepareTileCache(ctx, result, limits); err != nil {
+			return err
+		}
+	} else {
+		d.clearTileCache()
+	}
+	var tiles []int
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			index := y*d.index.columns + x
+			if index == skip || !result.needsTile(reduceBounds(d.index.tileBounds(index), d.options.Reduce)) {
+				continue
+			}
+			tiles = append(tiles, index)
+		}
+	}
+	if len(tiles) == 0 {
+		return ctx.Err()
+	}
+	fullImage := result.info.Bounds == result.extent
+	if fullImage && skip < 0 {
+		defer d.clearTileCache()
+	}
+	workers := resolveWorkers(d.options.Workers)
+	if len(tiles) >= 2 && (len(d.cache) == 0 || fullImage) && workers >= 2 {
+		tileWorkers := min(workers, len(tiles))
+		estMem := d.estimateTileMemory(tiles[0])
+		if estMem > 0 && limits.MaxMemoryBytes/estMem < uint64(tileWorkers) {
+			tileWorkers = int(limits.MaxMemoryBytes / estMem)
+		}
+		if tileWorkers >= 2 {
+			return d.decodeTilesParallel(ctx, tiles, result, limits, tileWorkers, max(1, workers/tileWorkers))
+		}
+	}
+	for _, index := range tiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := d.decodeCachedTile(ctx, index, result, limits)
+		var limitErr *LimitError
+		if err != nil && len(d.cache) != 0 && errors.As(err, &limitErr) {
+			d.clearTileCache()
+			err = d.decodeTile(ctx, index, result, limits)
+		}
+		if err != nil {
+			return fmt.Errorf("tile %d: %w", index, err)
+		}
+	}
+	return nil
+}
+
+// decodeTilesParallel 无锁并发解码互不重叠的独立瓦片，均分预算不足时对未完成瓦片串行回退
+// 入参: ctx Context, tiles 待解码瓦片索引列表, result 目标图像, limits 总可用资源限制, tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发上限
+// 返回: error 错误信息
+func (d *Decoder) decodeTilesParallel(ctx context.Context, tiles []int, result *Raster, limits Limits, tileWorkers, innerWorkers int) error {
+	cacheMem := d.tileCacheMemory()
+	if cacheMem >= limits.MaxMemoryBytes {
+		d.clearTileCache()
+		cacheMem = 0
+	}
+	tileLimits := limits
+	tileLimits.MaxMemoryBytes = (limits.MaxMemoryBytes - cacheMem) / uint64(tileWorkers)
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	count := len(tiles)
+	doneFlags := make([]atomic.Bool, count)
+	var next atomic.Int64
+	var mu sync.Mutex
+	var firstErr error
+	var limitFallback bool
+	var panicValue any
+	var panicked bool
+	var wg sync.WaitGroup
+	workerLoop := func() {
+		localPool := newWaveletPool(innerWorkers)
+		defer localPool.close()
+		finished := false
+		defer func() {
+			if !finished {
+				value := recover()
+				mu.Lock()
+				if !panicked {
+					panicked, panicValue = true, value
+					cancel()
+				}
+				mu.Unlock()
+				next.Add(int64(count))
+			}
+		}()
+		for {
+			pos := int(next.Add(1) - 1)
+			if pos >= count {
+				break
+			}
+			if err := child.Err(); err != nil {
+				next.Add(int64(count))
+				break
+			}
+			index := tiles[pos]
+			var err error
+			if prepared := d.cachedTile(index); prepared != nil {
+				err = d.reconstructTileWorkers(child, prepared, result, tileLimits, innerWorkers, localPool)
+			} else {
+				err = d.decodeTileWorkers(child, index, result, tileLimits, innerWorkers, localPool)
+			}
+			if err == nil {
+				doneFlags[pos].Store(true)
+				continue
+			}
+			var limitErr *LimitError
+			mu.Lock()
+			if errors.As(err, &limitErr) {
+				limitFallback = true
+			} else if firstErr == nil {
+				firstErr = fmt.Errorf("tile %d: %w", index, err)
+				cancel()
+			}
+			mu.Unlock()
+			next.Add(int64(count))
+			break
+		}
+		finished = true
+	}
+	wg.Add(tileWorkers - 1)
+	for range tileWorkers - 1 {
+		go func() {
+			defer wg.Done()
+			workerLoop()
+		}()
+	}
+	workerLoop()
+	wg.Wait()
+	if panicked {
+		panic(panicValue)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if limitFallback {
+		for pos, index := range tiles {
+			if doneFlags[pos].Load() {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := d.decodeTile(ctx, index, result, limits); err != nil {
+				return fmt.Errorf("tile %d: %w", index, err)
+			}
+		}
+	}
+	return nil
+}
+
+// makeSRGBTransferTables 构造三段线性插值查表，全区间插值误差低于srgbLUTErrBound
+// 返回: srgbTransferTables 分段查表
+func makeSRGBTransferTables() srgbTransferTables {
+	var t srgbTransferTables
+	for i := range t.seg1 {
+		x := srgbLinearCut + (srgbSeg1End-srgbLinearCut)*float64(i)/float64(srgbSeg1Steps)
+		t.seg1[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	for i := range t.seg2 {
+		x := srgbSeg1End + (srgbSeg2End-srgbSeg1End)*float64(i)/float64(srgbSeg2Steps)
+		t.seg2[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	for i := range t.seg3 {
+		x := srgbSeg2End + (1.0-srgbSeg2End)*float64(i)/float64(srgbSeg3Steps)
+		t.seg3[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	t.seg3[srgbSeg3Steps] = 1.0
+	return t
+}
+
+// readRestrictedICC 按ISO15076-1解析矩阵或灰度ICC配置，引用原始数据
+// 入参: ctx 上下文, profile ICC配置
+// 返回: iccTransform 颜色转换参数, error 错误信息
+func readRestrictedICC(ctx context.Context, profile []byte) (iccTransform, error) {
+	var result iccTransform
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if len(profile) < 132 || uint64(binary.BigEndian.Uint32(profile)) != uint64(len(profile)) || string(profile[36:40]) != "acsp" {
+		return result, FormatError("ICC profile header")
+	}
+	if profile[8] != 2 && profile[8] != 4 {
+		return result, UnsupportedError("ICC profile version")
+	}
+	if class := string(profile[12:16]); class != "scnr" && class != "mntr" {
+		return result, UnsupportedError("JP2 requires an ICC input or display profile")
+	}
+	if string(profile[20:24]) != "XYZ " {
+		return result, UnsupportedError("JP2 requires an ICC XYZ connection space")
+	}
+	switch string(profile[16:20]) {
+	case "GRAY":
+		result.count = 1
+	case "RGB ":
+		result.count = 3
+	default:
+		return result, UnsupportedError("JP2 requires an ICC gray or matrix RGB profile")
+	}
+	tags := [7]iccTag{{name: "kTRC"}, {name: "rTRC"}, {name: "gTRC"}, {name: "bTRC"}, {name: "rXYZ"}, {name: "gXYZ"}, {name: "bXYZ"}}
+	count := uint64(binary.BigEndian.Uint32(profile[128:132]))
+	start := uint64(132) + 12*count
+	if start > uint64(len(profile)) {
+		return result, FormatError("ICC tag table length")
+	}
+	for pos := 132; uint64(pos) < start; pos += 12 {
+		if (pos-132)%12288 == 0 {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+		}
+		name := string(profile[pos : pos+4])
+		offset := uint64(binary.BigEndian.Uint32(profile[pos+4 : pos+8]))
+		size := uint64(binary.BigEndian.Uint32(profile[pos+8 : pos+12]))
+		if offset < start || offset&3 != 0 || size < 8 || offset+size > uint64(len(profile)) {
+			return result, FormatError("ICC tag extent")
+		}
+		if (name[:3] == "A2B" || name[:3] == "D2B") && name[3] >= '0' && name[3] <= '3' {
+			return result, UnsupportedError("JP2 restricted ICC excludes multidimensional transforms")
+		}
+		for i := range tags {
+			if name == tags[i].name {
+				if tags[i].data != nil {
+					return result, FormatError("duplicate ICC transform tag")
+				}
+				tags[i].data = profile[offset : offset+size]
+			}
+		}
+	}
+	if result.count == 1 {
+		curve, err := readICCCurve(ctx, tags[0].data, profile[8])
+		result.curves[0] = curve
+		return result, err
+	}
+	for i := range result.count {
+		curve, err := readICCCurve(ctx, tags[1+i].data, profile[8])
+		if err != nil {
+			return result, err
+		}
+		result.curves[i] = curve
+		data := tags[4+i].data
+		if len(data) != 20 || string(data[:4]) != "XYZ " || binary.BigEndian.Uint32(data[4:8]) != 0 {
+			return result, FormatError("ICC colorant tag")
+		}
+		for row := range 3 {
+			for k := range 3 {
+				result.matrix[row][i] += iccDisplayMatrix[row][k] * iccFixed(data[8+4*k:])
+			}
+		}
+	}
+	return result, nil
+}
+
+// readICCCurve 读取恒等、幂函数、采样及参数曲线
+// 入参: ctx 上下文, data 标签数据, version ICC配置文件的主版本号
+// 返回: iccCurve 曲线, error 错误信息
+func readICCCurve(ctx context.Context, data []byte, version byte) (iccCurve, error) {
+	curve := iccCurve{param: [7]float64{1}}
+	if err := ctx.Err(); err != nil {
+		return curve, err
+	}
+	if len(data) < 12 || binary.BigEndian.Uint32(data[4:8]) != 0 {
+		return curve, FormatError("ICC tone curve tag")
+	}
+	switch string(data[:4]) {
+	case "curv":
+		count := uint64(binary.BigEndian.Uint32(data[8:12]))
+		if 12+count*2 != uint64(len(data)) {
+			return curve, FormatError("ICC sampled curve length")
+		}
+		if count == 1 {
+			curve.param[0] = float64(binary.BigEndian.Uint16(data[12:14])) / 256
+		} else if count > 1 {
+			curve.table = data[12:]
+			for i := 2; i < len(curve.table); i += 2 {
+				if i&8191 == 0 {
+					if err := ctx.Err(); err != nil {
+						return curve, err
+					}
+				}
+				if binary.BigEndian.Uint16(curve.table[i:]) < binary.BigEndian.Uint16(curve.table[i-2:]) {
+					return curve, FormatError("ICC tone curve is not increasing")
+				}
+			}
+		}
+	case "para":
+		if version != 4 {
+			return curve, FormatError("ICC parametric curve requires version 4")
+		}
+		curve.kind = binary.BigEndian.Uint16(data[8:10])
+		if curve.kind > 4 {
+			return curve, UnsupportedError("ICC parametric curve function")
+		}
+		count := [...]int{1, 3, 4, 5, 7}
+		if binary.BigEndian.Uint16(data[10:12]) != 0 || len(data) != 12+4*count[curve.kind] {
+			return curve, FormatError("ICC parametric curve length")
+		}
+		for i := range count[curve.kind] {
+			curve.param[i] = iccFixed(data[12+4*i:])
+		}
+	default:
+		return curve, UnsupportedError("ICC tone curve type")
+	}
+	if err := curve.validate(); err != nil {
+		return curve, err
+	}
+	return curve, nil
+}
+
+// iccFixed 读取ICC有符号15.16定点数
+// 入参: data 定点数数据
+// 返回: float64 数值
+func iccFixed(data []byte) float64 {
+	return float64(int32(binary.BigEndian.Uint32(data))) / 65536
+}
+
+// validate 检查曲线参数定义域及单调性
+// 返回: error 错误信息
+func (c iccCurve) validate() error {
+	g, a, b, slope, d, e, f := c.param[0], c.param[1], c.param[2], c.param[3], c.param[4], c.param[5], c.param[6]
+	if g <= 0 {
+		return FormatError("ICC tone curve gamma")
+	}
+	if c.kind == 1 || c.kind == 2 {
+		if a <= 0 {
+			return FormatError("ICC tone curve scale")
+		}
+	}
+	if c.kind == 3 || c.kind == 4 {
+		if a < 0 || slope < 0 || (d <= 1 && a*max(0, d)+b < 0) {
+			return FormatError("ICC tone curve domain")
+		}
+		if c.kind == 3 {
+			e, f = 0, 0
+		}
+		if d > 0 && d <= 1 && math.Pow(a*d+b, g)+e+1.0/65536 < slope*d+f {
+			return FormatError("ICC tone curve is not increasing")
+		}
+	}
+	return nil
+}
+
+// value 将设备值转换为归一化线性强度
+// 入参: x 归一化设备值
+// 返回: float64 线性强度
+func (c iccCurve) value(x float64) float64 {
+	x = max(0, min(1, x))
+	if len(c.table) > 0 {
+		position := x * float64(len(c.table)/2-1)
+		index := min(int(position), len(c.table)/2-2)
+		lo := float64(binary.BigEndian.Uint16(c.table[2*index:]))
+		hi := float64(binary.BigEndian.Uint16(c.table[2*index+2:]))
+		return (lo + (hi-lo)*(position-float64(index))) / 65535
+	}
+	g, a, b, slope, d, e, f := c.param[0], c.param[1], c.param[2], c.param[3], c.param[4], c.param[5], c.param[6]
+	var value float64
+	switch c.kind {
+	case 0:
+		value = math.Pow(x, g)
+	case 1, 2:
+		if x >= -b/a {
+			value = math.Pow(max(0, a*x+b), g)
+		}
+		if c.kind == 2 {
+			value += slope
+		}
+	case 3, 4:
+		if x >= d {
+			value = math.Pow(max(0, a*x+b), g)
+			if c.kind == 4 {
+				value += e
+			}
+		} else {
+			value = slope * x
+			if c.kind == 4 {
+				value += f
+			}
+		}
+	}
+	return max(0, min(1, value))
+}
+
+// convertLinear 将归一化设备值经输入TRC与矩阵转换为线性sRGB强度
+// 入参: values 归一化设备值
+// 返回: [3]float64 线性sRGB强度
+func (t *iccTransform) convertLinear(values [3]float64) [3]float64 {
+	for i := range t.count {
+		if len(t.input[i]) == 0 {
+			values[i] = t.curves[i].value(values[i])
+		} else {
+			position := max(0, min(1, values[i])) * float64(len(t.input[i])-1)
+			index := min(int(position), len(t.input[i])-2)
+			values[i] = t.input[i][index] + (t.input[i][index+1]-t.input[i][index])*(position-float64(index))
+		}
+	}
+	if t.count == 1 {
+		return [3]float64{values[0], values[0], values[0]}
+	}
+	var output [3]float64
+	for row := range output {
+		output[row] = t.matrix[row][0]*values[0] + t.matrix[row][1]*values[1] + t.matrix[row][2]*values[2]
+	}
+	return output
+}
+
+// convertQuant 将归一化设备值直接转换为量化后的sRGB整数样本，消除逐像素math.Pow并保持0 LSB误差
+// 入参: values 归一化设备值, scale 量化满量程（支持含预乘透明度的缩放）
+// 返回: [3]int64 量化sRGB值
+func (t *iccTransform) convertQuant(values [3]float64, scale float64) [3]int64 {
+	linear := t.convertLinear(values)
+	if t.count == 1 {
+		q := srgbTransferQuant(linear[0], scale)
+		return [3]int64{q, q, q}
+	}
+	return [3]int64{
+		srgbTransferQuant(linear[0], scale),
+		srgbTransferQuant(linear[1], scale),
+		srgbTransferQuant(linear[2], scale),
+	}
+}
+
+// prepare 为1至12位精度通道预建输入TRC整数查表，内存或像素数不足时仍逐值计算
+// 入参: ctx 上下文, info 图像信息, channels 颜色通道, pixels 输出像素总数, budget 可用字节数
+// 返回: error 错误信息
+func (t *iccTransform) prepare(ctx context.Context, info Info, channels [3]int, pixels, budget uint64) error {
+	for i := range t.count {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		precision := channelSpec(info, channels[i]).Precision
+		if precision > 12 || len(t.input[i]) != 0 {
+			continue
+		}
+		count := 1 << precision
+		if precision > 8 && pixels < uint64(count) {
+			continue
+		}
+		memory := uint64(count) * 8
+		if memory > budget {
+			continue
+		}
+		budget -= memory
+		table := make([]float64, count)
+		inv := 1.0 / float64(count-1)
+		for j := range table {
+			table[j] = t.curves[i].value(float64(j) * inv)
+		}
+		t.input[i] = table
+	}
+	return ctx.Err()
+}
+
+// srgbTransfer 将线性强度转换为精确sRGB编码值，限制在零到一之间
+// 入参: value 线性强度
+// 返回: float64 编码值
+func srgbTransfer(value float64) float64 {
+	if value <= 0 {
+		return 0
+	}
+	if value >= 1 {
+		return 1
+	}
+	if value <= srgbLinearCut {
+		return 12.92 * value
+	}
+	return 1.055*math.Pow(value, 1/2.4) - 0.055
+}
+
+// srgbTransferLUT 通过三段高精度线性插值计算sRGB传递函数近似值
+// 入参: value 位于(srgbLinearCut, 1)区间内的线性强度
+// 返回: float64 近似编码值
+func srgbTransferLUT(value float64) float64 {
+	if value < srgbSeg1End {
+		pos := (value - srgbLinearCut) * srgbSeg1Scale
+		idx := int(pos)
+		lo := srgbTables.seg1[idx]
+		return lo + (srgbTables.seg1[idx+1]-lo)*(pos-float64(idx))
+	}
+	if value < srgbSeg2End {
+		pos := (value - srgbSeg1End) * srgbSeg2Scale
+		idx := int(pos)
+		lo := srgbTables.seg2[idx]
+		return lo + (srgbTables.seg2[idx+1]-lo)*(pos-float64(idx))
+	}
+	pos := (value - srgbSeg2End) * srgbSeg3Scale
+	idx := int(pos)
+	lo := srgbTables.seg3[idx]
+	return lo + (srgbTables.seg3[idx+1]-lo)*(pos-float64(idx))
+}
+
+// srgbTransferQuant 使用分段查表加安全边界回退将线性强度量化到目标范围，与精确math.Pow保持0 LSB误差
+// 入参: value 线性强度, scale 目标满量程
+// 返回: int64 量化整数值
+func srgbTransferQuant(value, scale float64) int64 {
+	if value <= 0 || scale <= 0 {
+		return 0
+	}
+	if value >= 1 {
+		return int64(math.Floor(scale + 0.5))
+	}
+	if value <= srgbLinearCut {
+		return int64(math.Floor(12.92*value*scale + 0.5))
+	}
+	scaled := srgbTransferLUT(value) * scale
+	q := math.Floor(scaled + 0.5)
+	diff := scaled - q
+	safe := 0.5 - srgbLUTErrBound*scale
+	if diff < safe && diff > -safe {
+		return int64(q)
+	}
+	return int64(math.Floor((1.055*math.Pow(value, 1/2.4)-0.055)*scale + 0.5))
+}
+
+// makeICCDisplayMatrix 通过Bradford色适应计算D50白点下XYZ到线性sRGB的转换矩阵
+// 返回: [3][3]float64 XYZ到线性sRGB的转换矩阵
+func makeICCDisplayMatrix() [3][3]float64 {
+	primaries := [3][3]float64{{0.64 / 0.33, 0.30 / 0.60, 0.15 / 0.06}, {1, 1, 1}, {0.03 / 0.33, 0.10 / 0.60, 0.79 / 0.06}}
+	d65 := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
+	d50 := [3]float64{0.9642, 1, 0.8249}
+	inverse := invertICCMatrix(primaries)
+	for col := range 3 {
+		var scale float64
+		for k := range 3 {
+			scale += inverse[col][k] * d65[k]
+		}
+		for row := range 3 {
+			primaries[row][col] *= scale
+		}
+	}
+	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
+	inverse = invertICCMatrix(bradford)
+	for row := range 3 {
+		var source, target float64
+		for k := range 3 {
+			source += bradford[row][k] * d50[k]
+			target += bradford[row][k] * d65[k]
+		}
+		for k := range 3 {
+			bradford[row][k] *= target / source
+		}
+	}
+	return multiplyICCMatrix(invertICCMatrix(primaries), multiplyICCMatrix(inverse, bradford))
+}
+
+// multiplyICCMatrix 计算三阶矩阵乘积
+// 入参: a 左矩阵, b 右矩阵
+// 返回: [3][3]float64 乘积
+func multiplyICCMatrix(a, b [3][3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			for k := range 3 {
+				result[row][col] += a[row][k] * b[k][col]
+			}
+		}
+	}
+	return result
+}
+
+// invertICCMatrix 求可逆三阶矩阵的逆矩阵
+// 入参: m 可逆矩阵
+// 返回: [3][3]float64 逆矩阵
+func invertICCMatrix(m [3][3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			result[col][row] = m[(row+1)%3][(col+1)%3]*m[(row+2)%3][(col+2)%3] - m[(row+1)%3][(col+2)%3]*m[(row+2)%3][(col+1)%3]
+		}
+	}
+	determinant := m[0][0]*result[0][0] + m[0][1]*result[1][0] + m[0][2]*result[2][0]
+	for row := range 3 {
+		for col := range 3 {
+			result[row][col] /= determinant
+		}
+	}
+	return result
 }

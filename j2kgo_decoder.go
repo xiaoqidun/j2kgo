@@ -22,33 +22,62 @@ import (
 	"image"
 	"io"
 	"math"
+	"math/bits"
 	"sync"
 )
+
+// blockSigMask64 用于单次检测8个码块系数标志字节的显著位
+const blockSigMask64 uint64 = 0x0101010101010101
+
+// Decoder 保存输入、解码索引与可复用小波工作池，输入流由调用方关闭
+// 使用后不可复制；关闭解码器前，调用方须保持输入内容可读且不变
+// 同一解码器的并发及重入调用共用内部内存预算
+type Decoder struct {
+	mu              sync.Mutex
+	source          *inputSource
+	index           *streamIndex
+	info            Info
+	options         DecodeOptions
+	cache           []tileCache
+	wavelet         *waveletPool
+	heldMemory      uint64
+	losslessChecked bool
+	losslessValue   bool
+	closed          bool
+}
+
+// packetByteReader 按连续切片零拷贝或瓦片分段缓冲流式读取数据包头
+type packetByteReader struct {
+	ctx      context.Context
+	source   *inputSource
+	position int64
+	end      int64
+	bufStart int64
+	buf      []byte
+	data     []byte
+	start    int
+	count    int
+}
+
+// tileSamples 保存小波逆变换后的分量样本，尚未进行分量逆变换和直流偏移恢复
+type tileSamples struct {
+	bounds   image.Rectangle
+	int32s   []int32
+	integers []int64
+	floats   []float64
+	pooled   bool
+}
 
 // errTilePartEnd 表示当前瓦片分段已读完
 var errTilePartEnd = errors.New("end of tile-part")
 
-// Decoder 保存输入及解码索引，输入流由调用方关闭
-// 使用后不可复制；关闭解码器前，调用方须保持输入内容可读且不变
-// 同一解码器的并发及重入调用共用内部内存预算
-type Decoder struct {
-	mu         sync.Mutex
-	source     *inputSource
-	index      *streamIndex
-	info       Info
-	options    DecodeOptions
-	cache      []tileCache
-	heldMemory uint64
-	closed     bool
-}
+// halfExpTable 预计算0.5*2^k查找表，与math.Ldexp逐位等价
+var halfExpTable = makeHalfExpTable()
 
-// packetByteReader 按小块缓存数据包头，避免对文件逐字节读取
-type packetByteReader struct {
-	ctx           context.Context
-	source        *inputSource
-	position, end int64
-	buffer        [256]byte
-	start, count  int
+// init 向image包注册JP2和J2K解码器
+func init() {
+	image.RegisterFormat("jp2", "\x00\x00\x00\x0cjP  \r\n\x87\n", Decode, DecodeConfig)
+	image.RegisterFormat("j2k", "\xff\x4f\xff\x51", Decode, DecodeConfig)
 }
 
 // NewDecoder 检查码流并建立解码索引，不解码图像样本
@@ -101,6 +130,56 @@ func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	return &Decoder{source: source, index: index, info: index.info, options: options}, nil
 }
 
+// Decode 解码为标准图像，多分量裸码流需使用DecodeContext指定颜色空间
+// 入参: r 输入流
+// 返回: image.Image 图像, error 错误信息
+func Decode(r io.Reader) (image.Image, error) {
+	return DecodeContext(context.Background(), r, nil)
+}
+
+// DecodeContext 在资源限制内解码并转换为标准图像，不关闭调用方的输入流
+// 入参: ctx 上下文, r 输入流, opts 解码选项
+// 返回: image.Image 图像, error 错误信息
+func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	d, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	limits := d.options.Limits
+	info := d.info
+	info.Bounds = reduceBounds(info.Bounds, d.options.Reduce)
+	plan, err := makeDisplayPlan(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	memory, err := plan.memory(limits)
+	if err != nil {
+		return nil, err
+	}
+	workers := d.options.Workers
+	if memory >= d.options.Limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "display memory", Limit: d.options.Limits.MaxMemoryBytes, Required: memory + 1}
+	}
+	d.options.Limits.MaxMemoryBytes -= memory
+	raster, err := d.Decode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.Close(); err != nil {
+		return nil, err
+	}
+	live := rasterMetadataSize(raster.info) + uint64(len(info.ICCProfile))
+	for _, component := range raster.components {
+		live += uint64(len(component.data))
+	}
+	if _, err := checkTotal("display memory", live, memory, limits.MaxMemoryBytes); err != nil {
+		return nil, err
+	}
+	limits.MaxMemoryBytes -= live
+	return renderRasterImageWorkers(ctx, raster, plan, limits, workers)
+}
+
 // Info 返回完整分辨率的图像信息副本，解码器关闭后返回零值
 // 返回: Info 图像信息
 func (d *Decoder) Info() Info {
@@ -109,7 +188,18 @@ func (d *Decoder) Info() Info {
 	return cloneInfo(d.info)
 }
 
+// Reversible 以O(1)时间检查当前解码配置下码流头是否全部采用可逆5/3小波无量化且未降分辨率
+// 仅查主头与瓦片头参数，不解析数据包头，解码器关闭后返回false
+// 返回: bool 是否采用可逆无量化编码配置
+func (d *Decoder) Reversible() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.closed && d.info.Reversible && d.options.Reduce == 0
+}
+
 // Lossless 检查当前解码配置下图像是否采用可逆无量化且完整无截断的无损编码，仅解析包头不解码像素
+// 非可逆9/7、带量化或降分辨率配置以O(1)直接返回false，不解析数据包头
+// 首次校验产生的瓦片包索引在内存预算允许时保留供同解码器后续解码复用
 // 入参: ctx 上下文
 // 返回: bool 是否无损编码, error 错误信息
 func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
@@ -124,17 +214,64 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 	if !d.info.Reversible || d.options.Reduce > 0 {
 		return false, nil
 	}
+	if d.losslessChecked {
+		return d.losslessValue, nil
+	}
 	limits, err := d.decodeLimits()
 	if err != nil {
 		return false, err
 	}
+	canCache := len(d.cache) == 0 && len(d.index.tiles) <= 64
+	cacheBudget := min(uint64(8<<20), limits.MaxMemoryBytes/4)
+	var cached []tileCache
+	var cachedUsed uint64
+	if canCache && cacheBudget > uint64(len(d.index.tiles))*32 {
+		cached = make([]tileCache, 0, len(d.index.tiles))
+		cachedUsed = uint64(len(d.index.tiles)) * 32
+	} else {
+		canCache = false
+	}
+	lossless := true
 	for tile := range d.index.tiles {
-		prepared, err := d.prepareTile(ctx, tile, image.Rectangle{}, limits)
-		if err != nil {
-			return false, err
+		var prepared *tileDecoding
+		if existing := d.cachedTile(tile); existing != nil {
+			prepared = existing
+		} else {
+			region := image.Rectangle{}
+			tileLimits := limits
+			keep := false
+			if canCache && cachedUsed < cacheBudget {
+				region = reduceBounds(d.index.tileBounds(tile), d.options.Reduce)
+				tileLimits.MaxMemoryBytes = min(limits.MaxMemoryBytes-cachedUsed, cacheBudget-cachedUsed)
+				keep = true
+			}
+			prepared, err = d.prepareTile(ctx, tile, region, tileLimits)
+			if err != nil && keep {
+				var limitErr *LimitError
+				if errors.As(err, &limitErr) {
+					canCache = false
+					cached = nil
+					cachedUsed = 0
+					prepared, err = d.prepareTile(ctx, tile, image.Rectangle{}, limits)
+				}
+			}
+			if err != nil {
+				return false, err
+			}
+			if keep && canCache {
+				if cachedUsed+prepared.memory <= cacheBudget {
+					cached = append(cached, tileCache{index: tile, budget: prepared.memory, tile: prepared})
+					cachedUsed += prepared.memory
+				} else {
+					canCache = false
+					cached = nil
+					cachedUsed = 0
+				}
+			}
 		}
 		if prepared.truncated {
-			return false, nil
+			lossless = false
+			break
 		}
 		for _, layout := range prepared.layouts {
 			for _, resolution := range layout.resolutions {
@@ -142,24 +279,51 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 					for _, band := range precinct.bands {
 						for _, block := range band.blocks {
 							if block.passes > 0 && block.retainedPasses < 3*block.bitPlanes-2 {
-								return false, nil
+								lossless = false
+								break
 							}
 						}
+						if !lossless {
+							break
+						}
+					}
+					if !lossless {
+						break
 					}
 				}
+				if !lossless {
+					break
+				}
+			}
+			if !lossless {
+				break
 			}
 		}
+		if !lossless {
+			break
+		}
 	}
-	return true, ctx.Err()
+	if len(cached) > 0 && len(d.cache) == 0 {
+		d.cache = cached
+	}
+	d.losslessChecked = true
+	d.losslessValue = lossless
+	return lossless, ctx.Err()
 }
 
-// Close 释放解码索引与内部缓存，可重复调用，不关闭调用方输入流
+// Close 释放解码索引、工作池与内部缓存，可重复调用，不关闭调用方输入流
 // 返回: error 错误信息
 func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.wavelet != nil {
+		d.wavelet.close()
+		d.wavelet = nil
+	}
 	d.source, d.index, d.closed = nil, nil, true
-	d.cache = nil
+	d.clearTileCache()
+	d.losslessChecked = false
+	d.losslessValue = false
 	d.info = Info{}
 	return nil
 }
@@ -181,6 +345,72 @@ func (d *Decoder) DecodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.decodeRegion(ctx, bounds)
+}
+
+// ReadByte 读取包头字节，不越过瓦片分段
+// 返回: byte 字节, error 错误信息
+func (r *packetByteReader) ReadByte() (byte, error) {
+	if r.start < r.count {
+		value := r.data[r.start]
+		r.start++
+		r.position++
+		return value, nil
+	}
+	if err := r.fill(); err != nil {
+		return 0, err
+	}
+	value := r.data[0]
+	r.start = 1
+	r.position++
+	return value, nil
+}
+
+// Reduction 在宽高均满足目标尺寸的前提下，返回可用的最大缩减级数，不读取图像样本
+// 目标尺寸按参考网格计算；零值、超出原图的尺寸及调色板图像均返回零
+// 入参: size 目标尺寸，宽高须均为正数或均为零
+// 返回: int 分辨率缩减级数, error 参数或解码器状态错误
+func (d *Decoder) Reduction(size image.Point) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reduction(size)
+}
+
+// DecodeSize 按目标尺寸选择码流分辨率并解码原始分量，不进行像素重采样
+// 指定尺寸时仅覆盖本次解码的Reduce选项，零值沿用原选项
+// 入参: ctx 上下文, size 目标参考网格尺寸，宽高须均为正数或均为零
+// 返回: *Raster 原始分量图像，尺寸可能大于目标, error 错误信息
+func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reduce, err := d.reduction(size)
+	if err != nil {
+		return nil, err
+	}
+	if size == (image.Point{}) {
+		return d.decodeRegion(ctx, d.info.Bounds)
+	}
+	d.clearTileCache()
+	view := Decoder{source: d.source, index: d.index, info: d.info, options: d.options, wavelet: d.ensureWaveletPool(d.options.Workers), heldMemory: d.heldMemory}
+	view.options.Reduce = reduce
+	defer view.clearTileCache()
+	return view.decodeRegion(ctx, view.info.Bounds)
+}
+
+// ensureWaveletPool 惰性创建解码器复用的小波工作池，调用前须持有解码器锁
+// 入参: workers 请求并发上限
+// 返回: *waveletPool 小波工作池
+func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
+	n := resolveWorkers(workers)
+	if n <= 1 {
+		return nil
+	}
+	if d.wavelet == nil {
+		d.wavelet = newWaveletPool(n)
+	}
+	return d.wavelet
 }
 
 // decodeRegion 分配区域图像并解码所需瓦片，调用前须持有解码器锁
@@ -208,7 +438,7 @@ func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 	available := limits
 	if memory := d.tileCacheMemory(); memory != 0 {
 		if memory >= available.MaxMemoryBytes {
-			d.cache = nil
+			d.clearTileCache()
 		} else {
 			available.MaxMemoryBytes -= memory
 		}
@@ -216,7 +446,7 @@ func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 	result, err := newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, available)
 	var limitErr *LimitError
 	if err != nil && len(d.cache) != 0 && errors.As(err, &limitErr) {
-		d.cache = nil
+		d.clearTileCache()
 		result, err = newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, limits)
 	}
 	if err != nil {
@@ -337,17 +567,17 @@ func locateCodestream(ctx context.Context, source *inputSource, limits Limits) (
 	return inputRange{}, nil, FormatError("missing codestream box")
 }
 
-// decodeTile 解码一个瓦片并将重建样本写入原始分量
+// decodeTile 解码一个瓦片并将重建样本写入原始分量，复用解码器小波工作池
 // 入参: ctx 上下文, tile 瓦片索引, result 目标图像, limits 可用资源限制
 // 返回: error 错误信息
 func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster, limits Limits) error {
-	return d.decodeTileWorkers(ctx, tile, result, limits, d.options.Workers)
+	return d.decodeTileWorkers(ctx, tile, result, limits, d.options.Workers, d.ensureWaveletPool(d.options.Workers))
 }
 
-// decodeTileWorkers 按指定并发上限解码一个瓦片并将重建样本写入原始分量
-// 入参: ctx Context, tile 瓦片索引, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限
+// decodeTileWorkers 按指定并发上限和小波工作池解码一个瓦片并将重建样本写入原始分量
+// 入参: ctx Context, tile 瓦片索引, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raster, limits Limits, workers int) error {
+func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raster, limits Limits, workers int, pool *waveletPool) error {
 	prepared, err := d.prepareTile(ctx, tile, result.supportBounds(), limits)
 	if err != nil {
 		return err
@@ -356,7 +586,7 @@ func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raste
 		return &LimitError{Resource: "tile memory", Limit: limits.MaxMemoryBytes, Required: prepared.memory + 1}
 	}
 	limits.MaxMemoryBytes -= prepared.memory
-	return d.reconstructTileWorkers(ctx, prepared, result, limits, workers)
+	return d.reconstructTileWorkers(ctx, prepared, result, limits, workers, pool)
 }
 
 // prepareTile 建立可复用的瓦片解码索引，不分配整幅图像样本
@@ -399,17 +629,17 @@ func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectan
 	return &tileDecoding{params: params, layouts: layouts, memory: budget.used, truncated: truncated}, nil
 }
 
-// reconstructTile 根据瓦片索引重建目标分量，并执行分量逆变换
+// reconstructTile 根据瓦片索引重建目标分量并执行分量逆变换，复用解码器小波工作池
 // 入参: ctx 上下文, tile 瓦片解码状态, result 目标图像, limits 可用资源限制
 // 返回: error 错误信息
 func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits) error {
-	return d.reconstructTileWorkers(ctx, tile, result, limits, d.options.Workers)
+	return d.reconstructTileWorkers(ctx, tile, result, limits, d.options.Workers, d.ensureWaveletPool(d.options.Workers))
 }
 
-// reconstructTileWorkers 按指定并发上限重建目标分量并执行分量逆变换
-// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限
+// reconstructTileWorkers 按指定并发上限和小波工作池重建目标分量并执行分量逆变换
+// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits, workers int) error {
+func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
 	var err error
 	for first := 0; first < len(layouts); {
@@ -445,9 +675,9 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
 			area := layout.bounds.Intersect(window)
 			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers)
+				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers, pool)
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers)
+				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers, pool, tile.blockCache)
 			}
 			if err != nil {
 				releaseSamples()
@@ -478,7 +708,7 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 	return nil
 }
 
-// readTilePackets 顺序读取各瓦片分段的数据包并保留跨段状态
+// readTilePackets 顺序读取各瓦片分段的数据包，按分段复用流式缓冲和贡献切片
 // 入参: ctx 上下文, tile 瓦片索引, params 有效参数, layouts 分量分区, limits 资源限制, budget 累计预算
 // 返回: bool 是否发生数据包或码字尾部截断, error 错误信息
 func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tileParameters, layouts []componentLayout, limits Limits, budget *layoutBudget) (bool, error) {
@@ -492,6 +722,11 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 	if !ppm {
 		defer func() { budget.used -= uint64(cap(headers.ranges)) * 16 }()
 	}
+	partBuf := acquirePacketBuf()
+	defer releasePacketBuf(partBuf)
+	var parts []packetContribution
+	defer func() { budget.used -= uint64(cap(parts)) * 24 }()
+	var stream packetByteReader
 	sequence := 0
 	truncated := false
 	var lengths packetLengthReader
@@ -545,6 +780,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 			}
 		}
 		position, end := part.data.offset, part.data.offset+part.data.length
+		stream.reset(ctx, d.source, position, end, partBuf[:])
 		trailing := int64(-1)
 		for _, volume := range params.volumes[:volumeCount] {
 			volume.layerEnd = min(volume.layerEnd, params.defaults.layers)
@@ -576,7 +812,8 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 				start, missingSOP := position, int64(0)
 				var marker [6]byte
 				if last && packed && params.defaults.sop && end-position == 1 {
-					if _, err := d.source.readAt(ctx, marker[:1], position); err != nil {
+					stream.seek(position)
+					if err := stream.peek(marker[:1]); err != nil {
 						return err
 					}
 					if marker[0] == 255 {
@@ -584,7 +821,8 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 					}
 				}
 				if end-position >= 2 {
-					if _, err := d.source.readAt(ctx, marker[:2], position); err != nil {
+					stream.seek(position)
+					if err := stream.peek(marker[:2]); err != nil {
 						return err
 					}
 					if binary.BigEndian.Uint16(marker[:2]) == markerSOP {
@@ -596,7 +834,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 								return FormatError("incomplete SOP")
 							}
 							available := int(end - position)
-							if _, err := d.source.readAt(ctx, marker[:available], position); err != nil {
+							if err := stream.peek(marker[:available]); err != nil {
 								return err
 							}
 							if (available >= 3 && marker[2] != 0) || (available >= 4 && marker[3] != 4) || (available >= 5 && marker[4] != byte(sequence>>8)) {
@@ -612,7 +850,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 							}
 							missingSOP = int64(6 - available)
 						} else {
-							if _, err := d.source.readAt(ctx, marker[:], position); err != nil {
+							if err := stream.peek(marker[:]); err != nil {
 								return err
 							}
 							if binary.BigEndian.Uint16(marker[2:]) != 4 || int(binary.BigEndian.Uint16(marker[4:])) != sequence&65535 {
@@ -622,18 +860,20 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 						}
 					}
 				}
-				input := &packetByteReader{ctx: ctx, source: d.source, position: position, end: end}
-				var headerInput io.ByteReader = input
+				var r packetBits
 				if packed {
 					if err := headers.beginPacket(); err != nil {
 						return err
 					}
-					headerInput = headers
+					r.source = headers
+				} else {
+					stream.seek(position)
+					r.stream = &stream
 				}
-				r := packetBits{source: headerInput}
-				parts, err := readPacketHeader(ctx, &r, address.area.bands, address.layer, params.styles[address.component].style)
+				var err error
+				parts, err = readPacketHeader(ctx, &r, address.area.bands, address.layer, params.styles[address.component].style, parts)
 				if err != nil {
-					if last && packetHeaderTruncated(err, input, headers, packed) {
+					if last && packetHeaderTruncated(err, &stream, headers, packed) {
 						position = end
 						truncated = true
 						if err := checkPacketLengths(ctx, d.source, &plm, &lengths, part.plm != nil, position-start, -1, false); err != nil {
@@ -643,12 +883,15 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 					}
 					return err
 				}
-				defer releasePacketContributions(parts)
 				if params.defaults.eph {
 					for i := range 2 {
-						marker[i], err = headerInput.ReadByte()
+						if packed {
+							marker[i], err = headers.ReadByte()
+						} else {
+							marker[i], err = stream.ReadByte()
+						}
 						if err != nil {
-							if last && packetHeaderTruncated(err, input, headers, packed) {
+							if last && packetHeaderTruncated(err, &stream, headers, packed) {
 								position = end
 								truncated = true
 								if err := checkPacketLengths(ctx, d.source, &plm, &lengths, part.plm != nil, position-start, -1, false); err != nil {
@@ -664,7 +907,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 					}
 				}
 				if !packed {
-					position = input.position
+					position = stream.position
 				}
 				hasLengths := part.plm != nil || !lengths.empty()
 				declared := position - start + missingSOP
@@ -728,24 +971,75 @@ func packetHeaderTruncated(err error, input *packetByteReader, headers *packedHe
 	return input.position == input.end
 }
 
-// ReadByte 读取包头字节，不越过瓦片分段
-// 返回: byte 字节, error 错误信息
-func (r *packetByteReader) ReadByte() (byte, error) {
+// reset 重置流式包头读取器到指定区间，底层内存连续时直接零拷贝绑定切片
+// 入参: ctx Context, source 输入源, start 区间起点, end 区间终点, buf 可复用缓冲，可为nil
+func (r *packetByteReader) reset(ctx context.Context, source *inputSource, start, end int64, buf []byte) {
+	r.ctx, r.source, r.position, r.end, r.bufStart = ctx, source, start, end, start
+	if sub, ok := source.slice(start, end-start); ok {
+		r.data, r.buf, r.start, r.count = sub, nil, 0, len(sub)
+		return
+	}
+	r.buf, r.data, r.start, r.count = buf, nil, 0, 0
+}
+
+// seek 将读取位置移动到区间内指定偏移，命中当前缓冲窗口时直接更新索引
+// 入参: pos 目标偏移
+func (r *packetByteReader) seek(pos int64) {
+	if pos >= r.bufStart && pos <= r.bufStart+int64(r.count) {
+		r.position = pos
+		r.start = int(pos - r.bufStart)
+		return
+	}
+	r.position = pos
+	r.bufStart = pos
+	r.start = 0
+	r.count = 0
+}
+
+// fill 从当前位置填充流式读取缓冲，不越过瓦片分段末尾
+// 返回: error 错误信息
+func (r *packetByteReader) fill() error {
 	if r.position >= r.end {
-		return 0, io.EOF
+		return io.EOF
 	}
-	if r.start == r.count {
-		n := int(min(int64(len(r.buffer)), r.end-r.position))
-		read, err := r.source.readAt(r.ctx, r.buffer[:n], r.position)
-		if err != nil {
-			return 0, err
-		}
-		r.start, r.count = 0, read
+	if len(r.buf) == 0 {
+		r.buf = make([]byte, 256)
 	}
-	value := r.buffer[r.start]
-	r.start++
-	r.position++
-	return value, nil
+	n := int(min(int64(len(r.buf)), r.end-r.position))
+	read, err := r.source.readAt(r.ctx, r.buf[:n], r.position)
+	if err != nil {
+		return err
+	}
+	r.data = r.buf[:read]
+	r.bufStart = r.position
+	r.start = 0
+	r.count = read
+	return nil
+}
+
+// peek 在不推进读取位置的前提下查看后续字节，优先直接从当前缓冲拷贝
+// 入参: dst 目标字节缓冲
+// 返回: error 错误信息
+func (r *packetByteReader) peek(dst []byte) error {
+	n := len(dst)
+	if n == 0 {
+		return nil
+	}
+	if r.end-r.position < int64(n) {
+		return io.ErrUnexpectedEOF
+	}
+	if r.count-r.start >= n {
+		copy(dst, r.data[r.start:r.start+n])
+		return nil
+	}
+	if err := r.fill(); err != nil {
+		return err
+	}
+	if r.count-r.start < n {
+		return io.ErrUnexpectedEOF
+	}
+	copy(dst, r.data[r.start:r.start+n])
+	return nil
 }
 
 // storeTileSamplesWorkers 恢复直流偏移，将重建样本限制在有效值域内并按行条带安全并行写入目标分量
@@ -921,6 +1215,29 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 			return nil
 		})
 	}
+	if target.width == 2 {
+		return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			for dy := start; dy < end; dy++ {
+				if (dy-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				y := yMin + dy
+				srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+				dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
+				dstRow := target.data[dstOff : dstOff+width*2]
+				_ = dstRow[width*2-1]
+				for i, v := range srcRow {
+					if math.Float64bits(v)&float64ExpMask == float64ExpMask {
+						return FormatError("nonfinite reconstructed sample")
+					}
+					binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int64(math.Floor(max(fLo, min(fHi, v+fOff))+0.5))))
+				}
+			}
+			return nil
+		})
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -935,4 +1252,556 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 		}
 	}
 	return nil
+}
+
+// reduction 根据有效编码参数和分量网格选择缩减级数，调用前须持有解码器锁
+// 入参: size 目标参考网格尺寸
+// 返回: int 分辨率缩减级数, error 参数或解码器状态错误
+func (d *Decoder) reduction(size image.Point) (int, error) {
+	if d.closed || d.index == nil {
+		return 0, fmt.Errorf("decoder is closed")
+	}
+	if size.X < 0 || size.Y < 0 || (size.X == 0) != (size.Y == 0) {
+		return 0, fmt.Errorf("invalid target size")
+	}
+	if size == (image.Point{}) || len(d.info.Palette) != 0 {
+		return 0, nil
+	}
+	reduce := 0
+	for level := 1; level <= d.index.minLevels; level++ {
+		bounds := reduceBounds(d.info.Bounds, level)
+		if bounds.Dx() < size.X || bounds.Dy() < size.Y {
+			break
+		}
+		for _, component := range d.info.Components {
+			if componentBounds(bounds, component).Empty() {
+				return reduce, nil
+			}
+		}
+		reduce = level
+	}
+	return reduce, nil
+}
+
+// makeHalfExpTable 生成不可逆系数中点重建使用的2的幂查找表
+// 返回: [63]float64 查找表
+func makeHalfExpTable() [63]float64 {
+	var table [63]float64
+	for i := range table {
+		table[i] = math.Ldexp(0.5, i)
+	}
+	return table
+}
+
+// release 将池化借出的分量样本缓冲归还分桶池
+func (s *tileSamples) release() {
+	if !s.pooled {
+		return
+	}
+	s.pooled = false
+	if s.int32s != nil {
+		releaseInt32Slice(s.int32s)
+		s.int32s = nil
+	}
+	if s.integers != nil {
+		releaseInt64Slice(s.integers)
+		s.integers = nil
+	}
+	if s.floats != nil {
+		releaseFloat64Slice(s.floats)
+		s.floats = nil
+	}
+}
+
+// canUseInt32Wavelet 严格判断可逆5/3小波与后续RCT是否在int32范围内数学零溢出
+// 入参: layout 分量分区, precision 分量精度
+// 返回: bool 是否可安全使用int32缓冲
+func canUseInt32Wavelet(layout *componentLayout, precision uint8) bool {
+	if !layout.coding.reversible || precision > 16 || layout.coding.levels > 9 {
+		return false
+	}
+	maxPlanes := 0
+	for _, resolution := range layout.resolutions {
+		for _, precinct := range resolution.precincts {
+			for _, band := range precinct.bands {
+				for i := range band.blocks {
+					block := &band.blocks[i]
+					if len(block.segments) == 0 || block.segments[0].retained == 0 {
+						continue
+					}
+					planes := block.bitPlanes - int(layout.roi)
+					if planes > maxPlanes {
+						maxPlanes = planes
+					}
+				}
+			}
+		}
+	}
+	return maxPlanes+3*layout.coding.levels <= 28
+}
+
+// reconstructComponent 解码瓦片分量的各子带并复用小波工作池执行逆小波变换
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, useInt32 是否使用32位样本缓冲, limits 可用资源限制, workers 并发上限, pool 可复用小波工作池
+// 返回: tileSamples 分量样本, error 错误信息
+func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, useInt32 bool, limits Limits, workers int, pool *waveletPool) (tileSamples, error) {
+	if err := ctx.Err(); err != nil {
+		return tileSamples{}, err
+	}
+	limits = limits.normalized()
+	if precision < 1 || precision > 38 || (layout.coding.reversible && quant.kind != 0) {
+		return tileSamples{}, FormatError("component precision or quantization")
+	}
+	result := tileSamples{bounds: layout.bounds}
+	if layout.bounds.Empty() {
+		return result, nil
+	}
+	count, err := checkedProduct("samples", uint64(layout.bounds.Dx()), uint64(layout.bounds.Dy()), limits.MaxSamples)
+	if err != nil {
+		return tileSamples{}, err
+	}
+	elemBytes := uint64(8)
+	if layout.coding.reversible && useInt32 {
+		elemBytes = 4
+	}
+	memory, err := checkedProduct("wavelet memory", count, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
+	if err != nil {
+		return tileSamples{}, err
+	}
+	scratchSize := uint64(max(layout.bounds.Dx(), layout.bounds.Dy())) * 2
+	memory, err = checkTotal("wavelet memory", memory, scratchSize*elemBytes, limits.MaxMemoryBytes)
+	if err != nil {
+		return tileSamples{}, err
+	}
+	available := limits.MaxMemoryBytes - memory
+	result.pooled = true
+	if layout.coding.reversible {
+		if useInt32 {
+			result.int32s = acquireInt32Slice(int(count), true)
+		} else {
+			result.integers = acquireInt64Slice(int(count), true)
+		}
+	} else {
+		result.floats = acquireFloat64Slice(int(count), true)
+	}
+	if err := loadComponentBands(ctx, source, layout, quant, precision, result, available, workers); err != nil {
+		result.release()
+		return tileSamples{}, err
+	}
+	waveletBudget := available + scratchSize*elemBytes
+	waveletWorkers := resolveWorkers(workers)
+	if layout.coding.reversible {
+		if useInt32 {
+			err = transformWavelet53WithPool(ctx, pool, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+		} else {
+			err = transformWavelet53WithPool(ctx, pool, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+		}
+	} else {
+		err = transformWavelet97WithPool(ctx, pool, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+	}
+	if err != nil {
+		result.release()
+		return tileSamples{}, err
+	}
+	return result, nil
+}
+
+// loadComponentBands 单次收集平坦码块任务并通过无锁工作池并行解码写回系数缓冲
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, memory 可用内存, workers 并发上限
+// 返回: error 错误信息
+func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, memory uint64, workers int) error {
+	var work decodeWork
+	totalBlocks := 0
+	for _, resolution := range layout.resolutions {
+		for _, precinct := range resolution.precincts {
+			for _, band := range precinct.bands {
+				totalBlocks += len(band.blocks)
+			}
+		}
+	}
+	if totalBlocks == 0 {
+		return ctx.Err()
+	}
+	tasks := make([]blockTask, 0, totalBlocks)
+	for level, resolution := range layout.resolutions {
+		low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
+		for _, precinct := range resolution.precincts {
+			for _, band := range precinct.bands {
+				index := 0
+				if level > 0 {
+					index = 3*(level-1) + int(band.orientation)
+				}
+				step, err := quant.step(index, layout.coding.levels)
+				if err != nil {
+					return err
+				}
+				scale := quantizationScale(precision, band.orientation, step)
+				xOffset, yOffset := 0, 0
+				if band.orientation&1 != 0 {
+					xOffset = low.Dx()
+				}
+				if band.orientation&2 != 0 {
+					yOffset = low.Dy()
+				}
+				bandPrec := band.maxPlanes - int(layout.roi)
+				for i := range band.blocks {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					block := &band.blocks[i]
+					if len(block.segments) == 0 || block.segments[0].retained == 0 {
+						continue
+					}
+					need, err := work.add(source, block, memory)
+					if err != nil {
+						return err
+					}
+					tasks = append(tasks, blockTask{
+						block:       block,
+						bandBounds:  band.bounds,
+						xOffset:     xOffset,
+						yOffset:     yOffset,
+						orientation: band.orientation,
+						precision:   bandPrec,
+						scale:       scale,
+						memory:      need,
+					})
+				}
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	stride := layout.bounds.Dx()
+	reversible := layout.coding.reversible
+	style := layout.coding.style
+	roi := layout.roi
+	return work.runTasks(ctx, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
+		if err != nil {
+			return err
+		}
+		storeBlockCoefficients(decoded, task.block.bounds, task.bandBounds, task.xOffset, task.yOffset, stride, reversible, task.scale, result)
+		return wctx.Err()
+	})
+}
+
+// storeBlockCoefficients 按行位图与8字节显著位扫描将非零码块系数写回已清零的瓦片分量样本缓冲
+// 入参: decoded 已解码码块, blockBounds 码块边界, bandBounds 子带边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, stride 分量行跨度, reversible 是否可逆变换, scale 不可逆量化步长, result 目标样本缓冲
+func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Rectangle, xOffset, yOffset, stride int, reversible bool, scale float64, result tileSamples) {
+	if !decoded.hasSig {
+		return
+	}
+	bw, bh := blockBounds.Dx(), blockBounds.Dy()
+	if bw == 0 || bh == 0 {
+		return
+	}
+	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
+	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
+	flags, lowest := decoded.flags, decoded.lowest
+	rowWords := (bh + 63) >> 6
+	if reversible {
+		if result.int32s != nil {
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				for word := range rowWords {
+					mask := decoded.rowSig[word]
+					for mask != 0 {
+						bit := bits.TrailingZeros64(mask)
+						mask &= mask - 1
+						y := word<<6 + bit
+						if y >= bh {
+							break
+						}
+						srcRow := y * bw
+						fRow := flags[srcRow : srcRow+bw]
+						mRow := mag32[srcRow : srcRow+bw]
+						lRow := lowest[srcRow : srcRow+bw]
+						dstOff := (dstBaseY+y)*stride + dstBaseX
+						dstRow := result.int32s[dstOff : dstOff+bw]
+						_ = fRow[bw-1]
+						_ = mRow[bw-1]
+						_ = lRow[bw-1]
+						_ = dstRow[bw-1]
+						x := 0
+						for ; x+8 <= bw; x += 8 {
+							sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
+							for sig != 0 {
+								k := x + (bits.TrailingZeros64(sig) >> 3)
+								sig &= sig - 1
+								v := mRow[k]
+								if v == 0 {
+									continue
+								}
+								if low := lRow[k]; low > 0 {
+									v |= uint32(1) << (low - 1)
+								}
+								val := int32(v)
+								if fRow[k]&blockNegative != 0 {
+									val = -val
+								}
+								dstRow[k] = val
+							}
+						}
+						for ; x < bw; x++ {
+							flag := fRow[x]
+							if flag&blockSignificant == 0 {
+								continue
+							}
+							v := mRow[x]
+							if v == 0 {
+								continue
+							}
+							if low := lRow[x]; low > 0 {
+								v |= uint32(1) << (low - 1)
+							}
+							val := int32(v)
+							if flag&blockNegative != 0 {
+								val = -val
+							}
+							dstRow[x] = val
+						}
+					}
+				}
+				return
+			}
+			mag64 := decoded.magnitude
+			for word := range rowWords {
+				mask := decoded.rowSig[word]
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					y := word<<6 + bit
+					if y >= bh {
+						break
+					}
+					srcRow := y * bw
+					fRow := flags[srcRow : srcRow+bw]
+					mRow := mag64[srcRow : srcRow+bw]
+					lRow := lowest[srcRow : srcRow+bw]
+					dstOff := (dstBaseY+y)*stride + dstBaseX
+					dstRow := result.int32s[dstOff : dstOff+bw]
+					_ = fRow[bw-1]
+					_ = mRow[bw-1]
+					_ = lRow[bw-1]
+					_ = dstRow[bw-1]
+					for x, flag := range fRow {
+						if flag&blockSignificant == 0 {
+							continue
+						}
+						v := mRow[x]
+						if v == 0 {
+							continue
+						}
+						if low := lRow[x]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int32(v)
+						if flag&blockNegative != 0 {
+							val = -val
+						}
+						dstRow[x] = val
+					}
+				}
+			}
+			return
+		}
+		if decoded.use32 {
+			mag32 := decoded.mag32
+			for word := range rowWords {
+				mask := decoded.rowSig[word]
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					y := word<<6 + bit
+					if y >= bh {
+						break
+					}
+					srcRow := y * bw
+					fRow := flags[srcRow : srcRow+bw]
+					mRow := mag32[srcRow : srcRow+bw]
+					lRow := lowest[srcRow : srcRow+bw]
+					dstOff := (dstBaseY+y)*stride + dstBaseX
+					dstRow := result.integers[dstOff : dstOff+bw]
+					_ = fRow[bw-1]
+					_ = mRow[bw-1]
+					_ = lRow[bw-1]
+					_ = dstRow[bw-1]
+					x := 0
+					for ; x+8 <= bw; x += 8 {
+						sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
+						for sig != 0 {
+							k := x + (bits.TrailingZeros64(sig) >> 3)
+							sig &= sig - 1
+							v := uint64(mRow[k])
+							if v == 0 {
+								continue
+							}
+							if low := lRow[k]; low > 0 {
+								v |= uint64(1) << (low - 1)
+							}
+							val := int64(v)
+							if fRow[k]&blockNegative != 0 {
+								val = -val
+							}
+							dstRow[k] = val
+						}
+					}
+					for ; x < bw; x++ {
+						flag := fRow[x]
+						if flag&blockSignificant == 0 {
+							continue
+						}
+						v := uint64(mRow[x])
+						if v == 0 {
+							continue
+						}
+						if low := lRow[x]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int64(v)
+						if flag&blockNegative != 0 {
+							val = -val
+						}
+						dstRow[x] = val
+					}
+				}
+			}
+			return
+		}
+		mag64 := decoded.magnitude
+		for word := range rowWords {
+			mask := decoded.rowSig[word]
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				y := word<<6 + bit
+				if y >= bh {
+					break
+				}
+				srcRow := y * bw
+				fRow := flags[srcRow : srcRow+bw]
+				mRow := mag64[srcRow : srcRow+bw]
+				lRow := lowest[srcRow : srcRow+bw]
+				dstOff := (dstBaseY+y)*stride + dstBaseX
+				dstRow := result.integers[dstOff : dstOff+bw]
+				_ = fRow[bw-1]
+				_ = mRow[bw-1]
+				_ = lRow[bw-1]
+				_ = dstRow[bw-1]
+				for x, flag := range fRow {
+					if flag&blockSignificant == 0 {
+						continue
+					}
+					v := mRow[x]
+					if v == 0 {
+						continue
+					}
+					if low := lRow[x]; low > 0 {
+						v |= uint64(1) << (low - 1)
+					}
+					val := int64(v)
+					if flag&blockNegative != 0 {
+						val = -val
+					}
+					dstRow[x] = val
+				}
+			}
+		}
+		return
+	}
+	if decoded.use32 {
+		mag32 := decoded.mag32
+		for word := range rowWords {
+			mask := decoded.rowSig[word]
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				y := word<<6 + bit
+				if y >= bh {
+					break
+				}
+				srcRow := y * bw
+				fRow := flags[srcRow : srcRow+bw]
+				mRow := mag32[srcRow : srcRow+bw]
+				lRow := lowest[srcRow : srcRow+bw]
+				dstOff := (dstBaseY+y)*stride + dstBaseX
+				dstRow := result.floats[dstOff : dstOff+bw]
+				_ = fRow[bw-1]
+				_ = mRow[bw-1]
+				_ = lRow[bw-1]
+				_ = dstRow[bw-1]
+				x := 0
+				for ; x+8 <= bw; x += 8 {
+					sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
+					for sig != 0 {
+						k := x + (bits.TrailingZeros64(sig) >> 3)
+						sig &= sig - 1
+						v := mRow[k]
+						if v == 0 {
+							continue
+						}
+						val := (float64(v) + halfExpTable[lRow[k]]) * scale
+						if fRow[k]&blockNegative != 0 {
+							val = -val
+						}
+						dstRow[k] = val
+					}
+				}
+				for ; x < bw; x++ {
+					flag := fRow[x]
+					if flag&blockSignificant == 0 {
+						continue
+					}
+					v := mRow[x]
+					if v == 0 {
+						continue
+					}
+					val := (float64(v) + halfExpTable[lRow[x]]) * scale
+					if flag&blockNegative != 0 {
+						val = -val
+					}
+					dstRow[x] = val
+				}
+			}
+		}
+		return
+	}
+	mag64 := decoded.magnitude
+	for word := range rowWords {
+		mask := decoded.rowSig[word]
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			y := word<<6 + bit
+			if y >= bh {
+				break
+			}
+			srcRow := y * bw
+			fRow := flags[srcRow : srcRow+bw]
+			mRow := mag64[srcRow : srcRow+bw]
+			lRow := lowest[srcRow : srcRow+bw]
+			dstOff := (dstBaseY+y)*stride + dstBaseX
+			dstRow := result.floats[dstOff : dstOff+bw]
+			_ = fRow[bw-1]
+			_ = mRow[bw-1]
+			_ = lRow[bw-1]
+			_ = dstRow[bw-1]
+			for x, flag := range fRow {
+				if flag&blockSignificant == 0 {
+					continue
+				}
+				v := mRow[x]
+				if v == 0 {
+					continue
+				}
+				val := (float64(v) + halfExpTable[lRow[x]]) * scale
+				if flag&blockNegative != 0 {
+					val = -val
+				}
+				dstRow[x] = val
+			}
+		}
+	}
 }

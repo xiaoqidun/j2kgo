@@ -19,28 +19,6 @@ import (
 	"math/bits"
 )
 
-// mqEmptyData 空码段使用的虚拟填充字节
-var mqEmptyData = [2]byte{255, 255}
-
-// mqProbabilities T.800表C.2规定的47组概率与状态转移
-var mqProbabilities = [...]mqProbability{
-	{0x5601, 1, 1, true}, {0x3401, 2, 6, false}, {0x1801, 3, 9, false}, {0x0ac1, 4, 12, false},
-	{0x0521, 5, 29, false}, {0x0221, 38, 33, false}, {0x5601, 7, 6, true}, {0x5401, 8, 14, false},
-	{0x4801, 9, 14, false}, {0x3801, 10, 14, false}, {0x3001, 11, 17, false}, {0x2401, 12, 18, false},
-	{0x1c01, 13, 20, false}, {0x1601, 29, 21, false}, {0x5601, 15, 14, true}, {0x5401, 16, 14, false},
-	{0x5101, 17, 15, false}, {0x4801, 18, 16, false}, {0x3801, 19, 17, false}, {0x3401, 20, 18, false},
-	{0x3001, 21, 19, false}, {0x2801, 22, 19, false}, {0x2401, 23, 20, false}, {0x2201, 24, 21, false},
-	{0x1c01, 25, 22, false}, {0x1801, 26, 23, false}, {0x1601, 27, 24, false}, {0x1401, 28, 25, false},
-	{0x1201, 29, 26, false}, {0x1101, 30, 27, false}, {0x0ac1, 31, 28, false}, {0x09c1, 32, 29, false},
-	{0x08a1, 33, 30, false}, {0x0521, 34, 31, false}, {0x0441, 35, 32, false}, {0x02a1, 36, 33, false},
-	{0x0221, 37, 34, false}, {0x0141, 38, 35, false}, {0x0111, 39, 36, false}, {0x0085, 40, 37, false},
-	{0x0049, 41, 38, false}, {0x0025, 42, 39, false}, {0x0015, 43, 40, false}, {0x0009, 44, 41, false},
-	{0x0005, 45, 42, false}, {0x0001, 45, 43, false}, {0x5601, 46, 46, false},
-}
-
-// mqTransitions 合并概率状态与MPS位的预计算转移表
-var mqTransitions = makeMQTransitions()
-
 // mqProbability T.800表C.2的概率估计状态
 type mqProbability struct {
 	qe        uint32
@@ -76,6 +54,36 @@ type mqDecoder struct {
 	data     []byte
 	position int
 }
+
+// rawBits 读取算术编码旁路位流，允许码段末尾虚拟0xFF填充
+type rawBits struct {
+	data      []byte
+	position  int
+	current   byte
+	remaining uint8
+}
+
+// mqEmptyData 空码段使用的虚拟填充字节
+var mqEmptyData = [2]byte{255, 255}
+
+// mqProbabilities T.800表C.2规定的47组概率与状态转移
+var mqProbabilities = [...]mqProbability{
+	{0x5601, 1, 1, true}, {0x3401, 2, 6, false}, {0x1801, 3, 9, false}, {0x0ac1, 4, 12, false},
+	{0x0521, 5, 29, false}, {0x0221, 38, 33, false}, {0x5601, 7, 6, true}, {0x5401, 8, 14, false},
+	{0x4801, 9, 14, false}, {0x3801, 10, 14, false}, {0x3001, 11, 17, false}, {0x2401, 12, 18, false},
+	{0x1c01, 13, 20, false}, {0x1601, 29, 21, false}, {0x5601, 15, 14, true}, {0x5401, 16, 14, false},
+	{0x5101, 17, 15, false}, {0x4801, 18, 16, false}, {0x3801, 19, 17, false}, {0x3401, 20, 18, false},
+	{0x3001, 21, 19, false}, {0x2801, 22, 19, false}, {0x2401, 23, 20, false}, {0x2201, 24, 21, false},
+	{0x1c01, 25, 22, false}, {0x1801, 26, 23, false}, {0x1601, 27, 24, false}, {0x1401, 28, 25, false},
+	{0x1201, 29, 26, false}, {0x1101, 30, 27, false}, {0x0ac1, 31, 28, false}, {0x09c1, 32, 29, false},
+	{0x08a1, 33, 30, false}, {0x0521, 34, 31, false}, {0x0441, 35, 32, false}, {0x02a1, 36, 33, false},
+	{0x0221, 37, 34, false}, {0x0141, 38, 35, false}, {0x0111, 39, 36, false}, {0x0085, 40, 37, false},
+	{0x0049, 41, 38, false}, {0x0025, 42, 39, false}, {0x0015, 43, 40, false}, {0x0009, 44, 41, false},
+	{0x0005, 45, 42, false}, {0x0001, 45, 43, false}, {0x5601, 46, 46, false},
+}
+
+// mqTransitions 合并概率状态与MPS位的预计算转移表
+var mqTransitions = makeMQTransitions()
 
 // makeMQTransitions 预计算合并状态索引的转移表
 // 返回: [256]mqTransition 预计算转移表
@@ -374,4 +382,43 @@ func (d *mqDecoder) byteIn() {
 	}
 	d.c += 0xff00
 	d.ct = 8
+}
+
+// bit 读取一个旁路数据位
+// 返回: uint8 数据位, error 错误信息
+func (r *rawBits) bit() (uint8, error) {
+	if r.remaining == 0 {
+		stuffed := r.position > 0 && r.current == 255
+		if r.position < len(r.data) {
+			r.current = r.data[r.position]
+			if stuffed && r.current&128 != 0 {
+				return 0, FormatError("raw code-block stuffed bit")
+			}
+		} else {
+			r.current = 255
+		}
+		r.position++
+		r.remaining = 8
+		if stuffed {
+			r.remaining = 7
+		}
+	}
+	r.remaining--
+	return (r.current >> r.remaining) & 1, nil
+}
+
+// finishRaw 按码块终止方式补齐旁路位流
+// 入参: predictable 是否使用可预测终止
+func (w *packetWriter) finishRaw(predictable bool) {
+	if predictable && (w.used > 0 || (len(w.data) > 0 && w.data[len(w.data)-1] == 255)) {
+		capacity := uint8(8)
+		if len(w.data) > 0 && w.data[len(w.data)-1] == 255 {
+			capacity = 7
+		}
+		count := capacity - w.used
+		for i := uint8(0); i < count; i++ {
+			w.bit(i & 1)
+		}
+	}
+	w.align()
 }
