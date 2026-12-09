@@ -15,6 +15,7 @@
 package j2kgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -32,11 +33,14 @@ const inputChunkSize = 32 << 10
 
 // 小波与重建切片分桶池的2的幂移位边界、总桶数及包头缓冲大小
 const (
-	poolMinShift    = 10
-	poolMaxShift    = 25
-	poolMax64Shift  = 24
-	poolBuckets     = poolMaxShift - poolMinShift + 1
-	packetStreamBuf = 8192
+	poolMinShift        = 10
+	poolMaxShift        = 25
+	poolMax64Shift      = 24
+	poolBuckets         = poolMaxShift - poolMinShift + 1
+	bytePlaneMaxShift   = 24
+	bytePlaneBuckets    = bytePlaneMaxShift - poolMinShift + 1
+	blockTaskPoolMaxCap = 4096
+	packetStreamBuf     = 8192
 )
 
 // 并行解码的调度器和单个工作Goroutine预留内存，单位为字节
@@ -44,6 +48,24 @@ const (
 	decodePoolMemory   = 1024
 	decodeWorkerMemory = 256
 )
+
+// 分桶切片池、工作缓冲池与字节读取器零拷贝提取互斥锁
+var (
+	int32SlicePools   [poolBuckets]sync.Pool
+	int64SlicePools   [poolBuckets]sync.Pool
+	float64SlicePools [poolBuckets]sync.Pool
+	bytePlanePools    [bytePlaneBuckets]sync.Pool
+	blockScratchPool  sync.Pool
+	blockTaskPool     sync.Pool
+	packetBufPool     sync.Pool
+	bytesReaderMu     sync.Mutex
+	emptyBytes        = []byte{}
+)
+
+// sliceCapture 捕获bytes.Reader.WriteTo零拷贝传入的底层只读切片
+type sliceCapture struct {
+	data []byte
+}
 
 // inputSource 提供随机读取，支持内存切片零拷贝与顺序分块缓存
 type inputSource struct {
@@ -130,14 +152,15 @@ type decodeWork struct {
 	blockSize int
 }
 
-// 分桶切片池与工作缓冲池，复用高频临时内存以降低GC压力
-var (
-	int32SlicePools   [poolBuckets]sync.Pool
-	int64SlicePools   [poolBuckets]sync.Pool
-	float64SlicePools [poolBuckets]sync.Pool
-	blockScratchPool  sync.Pool
-	packetBufPool     sync.Pool
-)
+// Write 记录bytes.Reader.WriteTo传入的只读底层切片，不复制字节
+// 入参: p 输入切片
+// 返回: int 字节数, error 错误信息
+func (c *sliceCapture) Write(p []byte) (int, error) {
+	if c.data == nil {
+		c.data = p
+	}
+	return len(p), nil
+}
 
 // ReadAt 使用绑定的上下文读取指定位置的数据
 // 入参: data 目标缓冲, offset 相对输入起点的字节偏移
@@ -184,9 +207,92 @@ func (s *inputSource) memory() uint64 {
 	return used
 }
 
+// newBytesInputSource 基于只读字节切片创建零拷贝输入源
+// 入参: ctx Context, data 输入字节切片, limits 资源限制
+// 返回: *inputSource 输入源, error 错误信息
+func newBytesInputSource(ctx context.Context, data []byte, limits Limits) (*inputSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limits = limits.normalized()
+	if uint64(len(data)) > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(len(data))}
+	}
+	view := emptyBytes
+	if len(data) > 0 {
+		view = data[:len(data):len(data)]
+	}
+	return &inputSource{data: view, size: int64(len(data))}, nil
+}
+
+// newReaderAtInputSource 基于随机读取接口创建输入源，自动识别*bytes.Reader与Bytes接口走零拷贝快路
+// 入参: ctx Context, r 随机读取输入流, size 输入字节长度, limits 资源限制
+// 返回: *inputSource 输入源, error 错误信息
+func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limits Limits) (*inputSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil reader")
+	}
+	if size < 0 {
+		return nil, FormatError("input extent")
+	}
+	limits = limits.normalized()
+	if uint64(size) > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
+	}
+	if raw, ok := r.(interface{ Bytes() []byte }); ok {
+		b := raw.Bytes()
+		if int64(len(b)) >= size {
+			view := emptyBytes
+			if size > 0 {
+				view = b[:size:size]
+			}
+			return &inputSource{data: view, size: size}, nil
+		}
+	}
+	if br, ok := r.(*bytes.Reader); ok {
+		if sub, ok := bytesReaderSlice(br, 0, size); ok {
+			return &inputSource{data: sub, size: size}, nil
+		}
+	}
+	return &inputSource{r: r, size: size}, nil
+}
+
+// bytesReaderSlice 零拷贝提取*bytes.Reader底层只读子切片并恢复原读取偏移
+// 入参: br 字节读取器, offset 起始偏移, length 字节长度
+// 返回: []byte 只读子切片, bool 是否提取成功
+func bytesReaderSlice(br *bytes.Reader, offset, length int64) ([]byte, bool) {
+	if offset < 0 || length < 0 || offset > br.Size() || length > br.Size()-offset {
+		return nil, false
+	}
+	if length == 0 {
+		return emptyBytes, true
+	}
+	bytesReaderMu.Lock()
+	defer bytesReaderMu.Unlock()
+	pos, err := br.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, false
+	}
+	if pos != offset {
+		if _, err := br.Seek(offset, io.SeekStart); err != nil {
+			return nil, false
+		}
+	}
+	var capture sliceCapture
+	_, writeErr := br.WriteTo(&capture)
+	_, _ = br.Seek(pos, io.SeekStart)
+	if writeErr != nil || int64(len(capture.data)) < length {
+		return nil, false
+	}
+	return capture.data[:length:length], true
+}
+
 // newInputSource 创建输入源，不关闭调用方的输入流
 // 输入支持随机读取且能确定长度时直接使用，查询后恢复读取位置；否则缓存顺序输入
-// 入参: ctx 上下文, r 输入流, limits 资源限制
+// 入参: ctx Context, r 输入流, limits 资源限制
 // 返回: *inputSource 输入源, error 错误信息
 func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
@@ -196,6 +302,24 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		return nil, fmt.Errorf("nil reader")
 	}
 	limits = limits.normalized()
+	if br, ok := r.(*bytes.Reader); ok {
+		base, err := br.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		end := br.Size()
+		if base < 0 || end < base {
+			return nil, FormatError("input extent")
+		}
+		size := end - base
+		if uint64(size) > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
+		}
+		if sub, ok := bytesReaderSlice(br, base, size); ok {
+			return &inputSource{data: sub, size: size}, nil
+		}
+		return &inputSource{r: br, base: base, size: size}, nil
+	}
 	if random, ok := r.(interface {
 		io.ReaderAt
 		io.Seeker
@@ -224,7 +348,11 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		if raw, ok := r.(interface{ Bytes() []byte }); ok {
 			b := raw.Bytes()
 			if int64(len(b)) == end {
-				return &inputSource{data: b[base:end:end], size: end - base}, nil
+				view := emptyBytes
+				if end > base {
+					view = b[base:end:end]
+				}
+				return &inputSource{data: view, size: end - base}, nil
 			}
 		}
 		return &inputSource{r: random, base: base, size: end - base}, nil
@@ -1095,6 +1223,65 @@ func releaseFloat64Slice(s []float64) {
 	idx := bits.Len(uint(c-1)) - poolMinShift
 	full := s[:c]
 	float64SlicePools[idx].Put(&full)
+}
+
+// acquireBytePlane 从有界字节平面池借用指定长度的字节切片，超单块上限直接分配
+// 入参: n 字节数, zero 是否清零
+// 返回: []byte 字节切片
+func acquireBytePlane(n int, zero bool) []byte {
+	if n <= 0 {
+		return nil
+	}
+	idx, capSize := poolBucketIndex(n, bytePlaneMaxShift)
+	if idx >= 0 {
+		if raw := bytePlanePools[idx].Get(); raw != nil {
+			s := (*raw.(*[]byte))[:n]
+			if zero {
+				clear(s)
+			}
+			return s
+		}
+		return make([]byte, n, capSize)
+	}
+	return make([]byte, n)
+}
+
+// releaseBytePlane 将符合有界容量范围的字节平面切片归还池中，防止大内存常驻
+// 入参: s 字节切片
+func releaseBytePlane(s []byte) {
+	c := cap(s)
+	if c < 1<<poolMinShift || c > 1<<bytePlaneMaxShift || c&(c-1) != 0 {
+		return
+	}
+	idx := bits.Len(uint(c-1)) - poolMinShift
+	full := s[:c]
+	bytePlanePools[idx].Put(&full)
+}
+
+// acquireBlockTasks 从有界任务切片池借用指定容量的码块任务切片
+// 入参: n 所需容量
+// 返回: []blockTask 长度为零的任务切片
+func acquireBlockTasks(n int) []blockTask {
+	if raw := blockTaskPool.Get(); raw != nil {
+		s := *raw.(*[]blockTask)
+		if cap(s) >= n {
+			return s[:0]
+		}
+	}
+	return make([]blockTask, 0, n)
+}
+
+// releaseBlockTasks 清除指针引用后将符合容量上限的码块任务切片归还池中
+// 入参: s 任务切片
+func releaseBlockTasks(s []blockTask) {
+	c := cap(s)
+	if c == 0 || c > blockTaskPoolMaxCap {
+		return
+	}
+	full := s[:c]
+	clear(full)
+	full = full[:0]
+	blockTaskPool.Put(&full)
 }
 
 // acquireWaveletWork 从有界分桶池借用小波临时工作缓冲

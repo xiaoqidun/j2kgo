@@ -296,6 +296,7 @@ type Raster struct {
 	info       Info
 	components []Component
 	extent     image.Rectangle
+	pooled     bool
 }
 
 // Component 按精度紧凑存储原始样本，坐标位于分量网格
@@ -641,9 +642,16 @@ func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, e
 }
 
 // newRasterExtent 为目标区域和显示所需的相邻样本分配内存，并调整配准偏移
-// 入参: ctx 上下文, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, limits 资源限制
+// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, limits 资源限制
 // 返回: *Raster 原始图像, error 错误信息
 func newRasterExtent(ctx context.Context, info Info, extent image.Rectangle, reduce int, limits Limits) (*Raster, error) {
+	return newRasterExtentPooled(ctx, info, extent, reduce, limits, false)
+}
+
+// newRasterExtentPooled 按是否池化选项为目标区域与显示邻域分配分量平面缓冲
+// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, limits 资源限制, pooled 是否从有界平面池借用缓冲
+// 返回: *Raster 原始图像, error 错误信息
+func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangle, reduce int, limits Limits, pooled bool) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -658,7 +666,7 @@ func newRasterExtent(ctx context.Context, info Info, extent image.Rectangle, red
 	if !info.Bounds.In(extent) || extent.Min.X < 0 || extent.Min.Y < 0 || uint64(extent.Max.X) > 0xffffffff || uint64(extent.Max.Y) > 0xffffffff || reduce < 0 || reduce > 32 {
 		return nil, FormatError("raster extent or reduction")
 	}
-	r := &Raster{components: make([]Component, len(info.Components)), extent: extent}
+	r := &Raster{components: make([]Component, len(info.Components)), extent: extent, pooled: pooled}
 	var err error
 	r.info, err = cloneInfoContext(ctx, info)
 	if err != nil {
@@ -694,15 +702,36 @@ func newRasterExtent(ctx context.Context, info Info, extent image.Rectangle, red
 	}
 	for i := range r.components {
 		if err := ctx.Err(); err != nil {
+			r.release()
 			return nil, err
 		}
 		c := &r.components[i]
-		c.data = make([]byte, c.storage.Dx()*c.storage.Dy()*c.width)
+		size := c.storage.Dx() * c.storage.Dy() * c.width
+		if pooled {
+			c.data = acquireBytePlane(size, true)
+		} else {
+			c.data = make([]byte, size)
+		}
 	}
 	if err := ctx.Err(); err != nil {
+		r.release()
 		return nil, err
 	}
 	return r, nil
+}
+
+// release 将池化借用的内部临时平面缓冲归还至有界字节平面池
+func (r *Raster) release() {
+	if r == nil || !r.pooled {
+		return
+	}
+	r.pooled = false
+	for i := range r.components {
+		if r.components[i].data != nil {
+			releaseBytePlane(r.components[i].data)
+			r.components[i].data = nil
+		}
+	}
 }
 
 // rasterMetadataSize 估算图像及分量元数据所需的内存上限

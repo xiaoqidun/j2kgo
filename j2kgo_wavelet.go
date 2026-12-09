@@ -109,7 +109,7 @@ func (p *waveletPool) capacity() int {
 	return len(p.ch) + 1
 }
 
-// dispatch 在当前阶段分发区间给持久化工作Goroutine并等待全部完成
+// dispatch 在当前阶段分发区间给持久化工作Goroutine，出错时取消其余分支并等待全部完成
 // 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
 // 返回: error 错误信息
 func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
@@ -147,6 +147,46 @@ func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(c
 	}
 	p.wg.Wait()
 	p.cancel = nil
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return p.firstErr
+}
+
+// dispatchPure 在无内部业务错误的纯计算阶段分发区间，避免每阶段分配派生Context
+// 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
+// 返回: error 错误信息
+func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
+	if active <= 1 || count <= 1 || p == nil {
+		return fn(ctx, 0, 0, count)
+	}
+	n := min(active, count, len(p.ch)+1)
+	p.firstErr = nil
+	p.cancel = nil
+	base, rem := count/n, count%n
+	first := base
+	if rem > 0 {
+		first++
+	}
+	pos := first
+	p.wg.Add(n - 1)
+	for id := 1; id < n; id++ {
+		size := base
+		if id < rem {
+			size++
+		}
+		start, end := pos, pos+size
+		pos = end
+		p.ch[id-1] <- waveletPhaseTask{ctx: ctx, fn: fn, start: start, end: end}
+	}
+	if err := fn(ctx, 0, 0, first); err != nil {
+		p.mu.Lock()
+		if p.firstErr == nil {
+			p.firstErr = err
+		}
+		p.mu.Unlock()
+	}
+	p.wg.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -695,8 +735,8 @@ func transformWavelet97WithPool(ctx context.Context, pool *waveletPool, data []f
 	if err != nil || nWorkers == 0 {
 		return err
 	}
-	workBuf := acquireWaveletWork[float64](nWorkers * perWorker)
-	defer releaseWaveletWork(workBuf)
+	workBuf := acquireFloat64Slice(nWorkers*perWorker, false)
+	defer releaseFloat64Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
 		pool = newWaveletPool(nWorkers)
 		defer pool.close()
@@ -745,7 +785,7 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	active := min(workers, max(1, h/4))
 	originX := bounds.Min.X
 	if inverse {
-		return pool.dispatch(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			scratch := workBuf[id*perWorker : id*perWorker+w]
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
@@ -764,7 +804,7 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 			return wctx.Err()
 		})
 	}
-	return pool.dispatch(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+	return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 		scratch := workBuf[id*perWorker : id*perWorker+w]
 		for y := start; y < end; y++ {
 			if (y-start)&31 == 0 {
@@ -817,7 +857,7 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	odd := 1 - even
 	lowCount := (h + 1 - even) / 2
 	if inverse {
-		return pool.dispatch(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*colStride]
 			cs := colStride
 			for blk := start; blk < end; blk++ {
@@ -881,7 +921,7 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 			return wctx.Err()
 		})
 	}
-	return pool.dispatch(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 		block := workBuf[id*perWorker : id*perWorker+strip*colStride]
 		cs := colStride
 		for blk := start; blk < end; blk++ {
@@ -959,7 +999,7 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 	even := originX & 1
 	odd := 1 - even
 	if inverse {
-		return pool.dispatch(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			scratch := workBuf[id*perWorker : id*perWorker+w]
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
@@ -979,7 +1019,7 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 			return wctx.Err()
 		})
 	}
-	return pool.dispatch(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+	return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 		scratch := workBuf[id*perWorker : id*perWorker+w]
 		for y := start; y < end; y++ {
 			if (y-start)&31 == 0 {
@@ -1033,7 +1073,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 	odd := 1 - even
 	lowCount := (h + 1 - even) / 2
 	if inverse {
-		return pool.dispatch(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*colStride]
 			cs := colStride
 			for blk := start; blk < end; blk++ {
@@ -1101,7 +1141,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 			return wctx.Err()
 		})
 	}
-	return pool.dispatch(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 		block := workBuf[id*perWorker : id*perWorker+strip*colStride]
 		cs := colStride
 		for blk := start; blk < end; blk++ {
@@ -1230,23 +1270,60 @@ func runStripeWorkers(ctx context.Context, workers, count, minPerWorker int, fn 
 	return firstErr
 }
 
+// runStripeWorkersWithPool 优先复用持久化小波工作池按条带并行执行，无池时按需临时并行
+// 入参: ctx Context, pool 持久化工作池，可为nil, workers 并发上限, count 条带总数, minPerWorker 单Goroutine最小条带数, pure 是否无业务错误纯计算, fn 区间处理函数
+// 返回: error 错误信息
+func runStripeWorkersWithPool(ctx context.Context, pool *waveletPool, workers, count, minPerWorker int, pure bool, fn func(context.Context, int, int) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if count <= 0 {
+		return nil
+	}
+	n := resolveWorkers(workers)
+	if minPerWorker > 0 {
+		n = min(n, count/minPerWorker)
+	}
+	if n <= 1 || count <= 1 {
+		return fn(ctx, 0, count)
+	}
+	if pool != nil {
+		if pure {
+			return pool.dispatchPure(ctx, n, count, func(wctx context.Context, _, start, end int) error {
+				return fn(wctx, start, end)
+			})
+		}
+		return pool.dispatch(ctx, n, count, func(wctx context.Context, _, start, end int) error {
+			return fn(wctx, start, end)
+		})
+	}
+	return runStripeWorkers(ctx, workers, count, minPerWorker, fn)
+}
+
 // applyColorTransform 按样本类型和并发上限执行前三分量的RCT或ICT色彩变换
 // 入参: ctx Context, samples 三分量瓦片样本, reversible 是否可逆变换, inverse 是否逆变换, workers 并发上限
 // 返回: error 错误信息
 func applyColorTransform(ctx context.Context, samples [3]tileSamples, reversible, inverse bool, workers int) error {
-	if reversible {
-		if samples[0].int32s != nil {
-			return transformRCT(ctx, [3][]int32{samples[0].int32s, samples[1].int32s, samples[2].int32s}, inverse, workers)
-		}
-		return transformRCT(ctx, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, inverse, workers)
-	}
-	return transformICT(ctx, [3][]float64{samples[0].floats, samples[1].floats, samples[2].floats}, inverse, workers)
+	return applyColorTransformWithPool(ctx, nil, samples, reversible, inverse, workers)
 }
 
-// transformRCT 对前三个等尺寸分量执行T.800附录G的可逆变换，按条带安全并行
-// 入参: ctx Context, planes 分量样本, inverse 是否逆变换, workers 并发上限
+// applyColorTransformWithPool 复用持久化工作池执行前三分量的RCT或ICT色彩变换
+// 入参: ctx Context, pool 持久化工作池，可为nil, samples 三分量瓦片样本, reversible 是否可逆变换, inverse 是否逆变换, workers 并发上限
 // 返回: error 错误信息
-func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse bool, workers int) error {
+func applyColorTransformWithPool(ctx context.Context, pool *waveletPool, samples [3]tileSamples, reversible, inverse bool, workers int) error {
+	if reversible {
+		if samples[0].int32s != nil {
+			return transformRCT(ctx, pool, [3][]int32{samples[0].int32s, samples[1].int32s, samples[2].int32s}, inverse, workers)
+		}
+		return transformRCT(ctx, pool, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, inverse, workers)
+	}
+	return transformICT(ctx, pool, [3][]float64{samples[0].floats, samples[1].floats, samples[2].floats}, inverse, workers)
+}
+
+// transformRCT 对前三个等尺寸分量执行T.800附录G的可逆变换，复用工作池按条带安全并行
+// 入参: ctx Context, pool 持久化工作池，可为nil, planes 分量样本, inverse 是否逆变换, workers 并发上限
+// 返回: error 错误信息
+func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, planes [3][]T, inverse bool, workers int) error {
 	total := len(planes[0])
 	if total != len(planes[1]) || total != len(planes[2]) {
 		return FormatError("component transform dimensions")
@@ -1260,7 +1337,7 @@ func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse b
 	p0, p1, p2 := planes[0], planes[1], planes[2]
 	if _, is32 := any(p0).([]int32); is32 {
 		if inverse {
-			return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+			return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 				for base := start; base < end; base += colorChunkSamples {
 					if err := wctx.Err(); err != nil {
 						return err
@@ -1279,7 +1356,7 @@ func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse b
 				return nil
 			})
 		}
-		return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 			for base := start; base < end; base += colorChunkSamples {
 				if err := wctx.Err(); err != nil {
 					return err
@@ -1298,7 +1375,7 @@ func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse b
 		})
 	}
 	if inverse {
-		return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
 			for base := start; base < end; base += colorChunkSamples {
 				if err := wctx.Err(); err != nil {
 					return err
@@ -1320,7 +1397,7 @@ func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse b
 			return nil
 		})
 	}
-	return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+	return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
 		for base := start; base < end; base += colorChunkSamples {
 			if err := wctx.Err(); err != nil {
 				return err
@@ -1342,10 +1419,10 @@ func transformRCT[T int32 | int64](ctx context.Context, planes [3][]T, inverse b
 	})
 }
 
-// transformICT 对前三个等尺寸分量执行T.800附录G的不可逆变换，按条带安全并行
-// 入参: ctx Context, planes 分量样本, inverse 是否逆变换, workers 并发上限
+// transformICT 对前三个等尺寸分量执行T.800附录G的不可逆变换，复用工作池按条带安全并行
+// 入参: ctx Context, pool 持久化工作池，可为nil, planes 分量样本, inverse 是否逆变换, workers 并发上限
 // 返回: error 错误信息
-func transformICT(ctx context.Context, planes [3][]float64, inverse bool, workers int) error {
+func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, inverse bool, workers int) error {
 	total := len(planes[0])
 	if total != len(planes[1]) || total != len(planes[2]) {
 		return FormatError("component transform dimensions")
@@ -1358,7 +1435,7 @@ func transformICT(ctx context.Context, planes [3][]float64, inverse bool, worker
 	}
 	p0, p1, p2 := planes[0], planes[1], planes[2]
 	if inverse {
-		return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
 			for base := start; base < end; base += colorChunkSamples {
 				if err := wctx.Err(); err != nil {
 					return err
@@ -1382,7 +1459,7 @@ func transformICT(ctx context.Context, planes [3][]float64, inverse bool, worker
 			return nil
 		})
 	}
-	return runStripeWorkers(ctx, workers, total, colorParallelSamples/2, func(wctx context.Context, start, end int) error {
+	return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
 		for base := start; base < end; base += colorChunkSamples {
 			if err := wctx.Err(); err != nil {
 				return err

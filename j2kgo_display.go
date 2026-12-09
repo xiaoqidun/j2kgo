@@ -54,6 +54,18 @@ const (
 	srgbLUTErrBound = 8e-8
 )
 
+// iccDisplayMatrix D50白点下XYZ到线性sRGB的转换矩阵
+var iccDisplayMatrix = makeICCDisplayMatrix()
+
+// srgbTables 预计算的sRGB高精度分段查找表
+var srgbTables = makeSRGBTransferTables()
+
+// sycc8Tables 预计算的8位sYCC到sRGB查表
+var sycc8Tables = makeSYCC8Tables()
+
+// scale8Tables 预计算的1至8位通道缩放查找表
+var scale8Tables = makeScale8Tables()
+
 // displayPlan 保存显示网格、通道顺序、预计算偏移及输出颜色模型
 type displayPlan struct {
 	grid          image.Rectangle
@@ -81,6 +93,15 @@ type srgbTransferTables struct {
 	seg3 [srgbSeg3Steps + 1]float64
 }
 
+// sycc8LookupTables 保存8位sYCC到sRGB转换的5张预计算查表
+type sycc8LookupTables struct {
+	y   [256]float64
+	cbG [256]float64
+	cbB [256]float64
+	crR [256]float64
+	crG [256]float64
+}
+
 // iccTransform 保存JP2受限ICC的曲线与合成矩阵
 type iccTransform struct {
 	count  int
@@ -101,12 +122,6 @@ type iccTag struct {
 	name string
 	data []byte
 }
-
-// iccDisplayMatrix D50白点下XYZ到线性sRGB的转换矩阵
-var iccDisplayMatrix = makeICCDisplayMatrix()
-
-// srgbTables 预计算的sRGB高精度分段查找表
-var srgbTables = makeSRGBTransferTables()
 
 // Image 将原始分量转换为标准图像，输出原点为零，不修改原图
 // 显示通道最高支持16位精度，更高精度须通过Component读取原始样本
@@ -238,7 +253,7 @@ func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
 	if plan.wide {
 		plan.model, plan.bytesPerPixel = color.NRGBA64Model, 8
 	}
-	if plan.premultiplied {
+	if plan.premultiplied || plan.alpha < 0 {
 		plan.model = color.RGBAModel
 		if plan.wide {
 			plan.model = color.RGBA64Model
@@ -283,6 +298,13 @@ func renderRasterImage(ctx context.Context, raster *Raster, plan displayPlan, li
 // 入参: ctx Context, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限
 // 返回: image.Image 显示图像, error 错误信息
 func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayPlan, limits Limits, workers int) (image.Image, error) {
+	return renderRasterImageWithPool(ctx, raster, plan, limits, workers, nil)
+}
+
+// renderRasterImageWithPool 复用持久化工作池按显示参数生成独立图像，并限制内存用量
+// 入参: ctx Context, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限, pool 持久化工作池，可为nil
+// 返回: image.Image 显示图像, error 错误信息
+func renderRasterImageWithPool(ctx context.Context, raster *Raster, plan displayPlan, limits Limits, workers int, pool *waveletPool) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -304,25 +326,25 @@ func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayP
 		}
 	}
 	m, data := displayImage(plan)
-	if ok, err := renderFast8(ctx, data, raster, plan, workers); ok || err != nil {
+	if ok, err := renderFast8(ctx, data, raster, plan, extraBudget, workers, pool); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
-	if ok, err := renderFast16(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
+	if ok, err := renderFast16(ctx, data, raster, plan, extraBudget, workers, pool); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
-	if ok, err := renderFastSYCC(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
+	if ok, err := renderFastSYCC(ctx, data, raster, plan, extraBudget, workers, pool); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
-	if ok, err := renderFastICC(ctx, data, raster, plan, extraBudget, workers); ok || err != nil {
+	if ok, err := renderFastICC(ctx, data, raster, plan, extraBudget, workers, pool); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +352,7 @@ func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayP
 	}
 	w, h := plan.grid.Dx(), plan.grid.Dy()
 	minRows := max(16, colorParallelSamples/max(1, w))
-	if err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+	if err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, false, func(wctx context.Context, start, end int) error {
 		for y := start; y < end; y++ {
 			gy := (y + plan.grid.Min.Y) * plan.step
 			rowOff := y * w * plan.bytesPerPixel
@@ -447,35 +469,104 @@ func readRowOffsetSample(row []byte, width, col int, precision uint8, signed boo
 	return (int64(u<<shift) >> shift) + (int64(1) << (precision - 1))
 }
 
-// renderFast8 对无调色板、无子采样、无颜色变换的无符号8位图像执行按行条带安全并行渲染
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, workers 并发上限
+// makeScale8Tables 预构建1至8位无符号样本到8位满量程的查找表组
+// 返回: [9][256]byte 缩放查找表组
+func makeScale8Tables() [9][256]byte {
+	var tables [9][256]byte
+	for prec := 1; prec <= 8; prec++ {
+		if prec == 8 {
+			for v := range 256 {
+				tables[prec][v] = byte(v)
+			}
+			continue
+		}
+		scale := int64(1)<<prec - 1
+		for v := range 256 {
+			tables[prec][v] = byte((min(int64(v), scale)*255 + scale/2) / scale)
+		}
+	}
+	return tables
+}
+
+// syccQuant8 将sYCC转换后的归一化浮点值裁剪到[0,1]并四舍五入量化为8位无符号整数
+// 入参: v 归一化通道值
+// 返回: uint32 8位量化值
+func syccQuant8(v float64) uint32 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	return uint32(v*255 + 0.5)
+}
+
+// syccQuant16 将sYCC转换后的归一化浮点值裁剪到[0,1]并四舍五入量化为16位无符号整数
+// 入参: v 归一化通道值
+// 返回: uint16 16位量化值
+func syccQuant16(v float64) uint16 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 65535
+	}
+	return uint16(v*65535 + 0.5)
+}
+
+// makeSYCC8Tables 预构建8位sYCC到sRGB转换所需的5张256项只读查找表
+// 返回: sycc8LookupTables 8位sYCC查表
+func makeSYCC8Tables() sycc8LookupTables {
+	var t sycc8LookupTables
+	const off = float64(128) / float64(255)
+	for i := range 256 {
+		t.y[i] = float64(i) / 255.0
+		cb := float64(i)/255.0 - off
+		cr := float64(i)/255.0 - off
+		t.cbG[i] = -syccCbG * cb
+		t.cbB[i] = syccCbB * cb
+		t.crR[i] = syccCrR * cr
+		t.crG[i] = -syccCrG * cr
+	}
+	return t
+}
+
+// renderFast8 对无调色板、无颜色变换的无符号8位及以下图像执行零接口装箱直写Pix并行渲染
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
-func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, workers int) (bool, error) {
-	if plan.wide || plan.icc != nil || plan.space == ColorSYCC || plan.step != 1 || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
+func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
+	if plan.wide || plan.icc != nil || plan.space == ColorSYCC || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
 		return false, nil
-	}
-	for i := range plan.count {
-		c := &raster.components[plan.colors[i]]
-		if c.info.Precision != 8 || c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
-			return false, nil
-		}
-	}
-	if plan.alpha >= 0 {
-		c := &raster.components[plan.alpha]
-		if c.info.Precision != 8 || c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
-			return false, nil
-		}
 	}
 	w, h := plan.grid.Dx(), plan.grid.Dy()
 	if w == 0 || h == 0 {
 		return true, ctx.Err()
 	}
-	gx, gy := plan.grid.Min.X, plan.grid.Min.Y
+	direct := plan.step == 1
+	if direct {
+		for i := range plan.count {
+			c := &raster.components[plan.colors[i]]
+			if c.info.Precision != 8 || c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
+				direct = false
+				break
+			}
+		}
+		if direct && plan.alpha >= 0 {
+			c := &raster.components[plan.alpha]
+			if c.info.Precision != 8 || c.info.XStep != 1 || c.info.YStep != 1 || c.info.XOffset != 0 || c.info.YOffset != 0 || !plan.grid.In(c.storage) {
+				direct = false
+			}
+		}
+	}
 	minRows := max(16, colorParallelSamples/max(1, w))
+	if !direct {
+		return renderFast8General(ctx, dst, raster, plan, budget, workers, pool, minRows)
+	}
+	gx, gy := plan.grid.Min.X, plan.grid.Min.Y
 	if plan.count == 1 && plan.alpha < 0 {
 		c0 := &raster.components[plan.colors[0]]
 		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				for x0 := 0; x0 < w; x0 += 4096 {
 					if err := wctx.Err(); err != nil {
@@ -494,7 +585,7 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 		c0, ca := &raster.components[plan.colors[0]], &raster.components[plan.alpha]
 		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
 		sa, ba := ca.storage.Dx(), (gy-ca.storage.Min.Y)*ca.storage.Dx()+gx-ca.storage.Min.X
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				for x0 := 0; x0 < w; x0 += 4096 {
 					if err := wctx.Err(); err != nil {
@@ -505,9 +596,16 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 					aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
 					out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
 					_ = out[n*4-1]
+					_ = gRow[n-1]
 					_ = aRow[n-1]
-					for x, g := range gRow {
-						binary.LittleEndian.PutUint32(out[x*4:], uint32(g)*0x00010101|uint32(aRow[x])<<24)
+					x := 0
+					for ; x+2 <= n; x += 2 {
+						p0 := uint64(gRow[x])*0x00010101 | uint64(aRow[x])<<24
+						p1 := uint64(gRow[x+1])*0x00010101 | uint64(aRow[x+1])<<24
+						binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+					}
+					if x < n {
+						binary.LittleEndian.PutUint32(out[x*4:], uint32(gRow[x])*0x00010101|uint32(aRow[x])<<24)
 					}
 				}
 			}
@@ -520,7 +618,7 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 	s1, b1 := c1.storage.Dx(), (gy-c1.storage.Min.Y)*c1.storage.Dx()+gx-c1.storage.Min.X
 	s2, b2 := c2.storage.Dx(), (gy-c2.storage.Min.Y)*c2.storage.Dx()+gx-c2.storage.Min.X
 	if plan.alpha < 0 {
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				for x0 := 0; x0 < w; x0 += 4096 {
 					if err := wctx.Err(); err != nil {
@@ -532,10 +630,20 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 					bRow := c2.data[b2+y*s2+x0 : b2+y*s2+x0+n]
 					out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
 					_ = out[n*4-1]
+					_ = rRow[n-1]
 					_ = gRow[n-1]
 					_ = bRow[n-1]
-					for x, rv := range rRow {
-						binary.LittleEndian.PutUint32(out[x*4:], uint32(rv)|uint32(gRow[x])<<8|uint32(bRow[x])<<16|0xff000000)
+					x := 0
+					for ; x+4 <= n; x += 4 {
+						p0 := uint64(rRow[x]) | uint64(gRow[x])<<8 | uint64(bRow[x])<<16 | 0xff000000
+						p1 := uint64(rRow[x+1]) | uint64(gRow[x+1])<<8 | uint64(bRow[x+1])<<16 | 0xff000000
+						p2 := uint64(rRow[x+2]) | uint64(gRow[x+2])<<8 | uint64(bRow[x+2])<<16 | 0xff000000
+						p3 := uint64(rRow[x+3]) | uint64(gRow[x+3])<<8 | uint64(bRow[x+3])<<16 | 0xff000000
+						binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+						binary.LittleEndian.PutUint64(out[x*4+8:], p2|p3<<32)
+					}
+					for ; x < n; x++ {
+						binary.LittleEndian.PutUint32(out[x*4:], uint32(rRow[x])|uint32(gRow[x])<<8|uint32(bRow[x])<<16|0xff000000)
 					}
 				}
 			}
@@ -545,7 +653,7 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 	}
 	ca := &raster.components[plan.alpha]
 	sa, ba := ca.storage.Dx(), (gy-ca.storage.Min.Y)*ca.storage.Dx()+gx-ca.storage.Min.X
-	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+	err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 		for y := start; y < end; y++ {
 			for x0 := 0; x0 < w; x0 += 4096 {
 				if err := wctx.Err(); err != nil {
@@ -558,11 +666,21 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 				aRow := ca.data[ba+y*sa+x0 : ba+y*sa+x0+n]
 				out := dst[(y*w+x0)*4 : (y*w+x0+n)*4]
 				_ = out[n*4-1]
+				_ = rRow[n-1]
 				_ = gRow[n-1]
 				_ = bRow[n-1]
 				_ = aRow[n-1]
-				for x, rv := range rRow {
-					binary.LittleEndian.PutUint32(out[x*4:], uint32(rv)|uint32(gRow[x])<<8|uint32(bRow[x])<<16|uint32(aRow[x])<<24)
+				x := 0
+				for ; x+4 <= n; x += 4 {
+					p0 := uint64(rRow[x]) | uint64(gRow[x])<<8 | uint64(bRow[x])<<16 | uint64(aRow[x])<<24
+					p1 := uint64(rRow[x+1]) | uint64(gRow[x+1])<<8 | uint64(bRow[x+1])<<16 | uint64(aRow[x+1])<<24
+					p2 := uint64(rRow[x+2]) | uint64(gRow[x+2])<<8 | uint64(bRow[x+2])<<16 | uint64(aRow[x+2])<<24
+					p3 := uint64(rRow[x+3]) | uint64(gRow[x+3])<<8 | uint64(bRow[x+3])<<16 | uint64(aRow[x+3])<<24
+					binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+					binary.LittleEndian.PutUint64(out[x*4+8:], p2|p3<<32)
+				}
+				for ; x < n; x++ {
+					binary.LittleEndian.PutUint32(out[x*4:], uint32(rRow[x])|uint32(gRow[x])<<8|uint32(bRow[x])<<16|uint32(aRow[x])<<24)
 				}
 			}
 		}
@@ -571,10 +689,103 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 	return true, err
 }
 
-// renderFast16 对无调色板、无子采样、无颜色变换的高色深图像执行按行分片并行渲染
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// renderFast8General 对含子采样、配准偏移或低精度通道的8位RGB与RGBA图像执行紧凑直写Pix并行渲染
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池, minRows 单Goroutine最小行数
 // 返回: bool 是否命中快路径, error 错误信息
-func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+func renderFast8General(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool, minRows int) (bool, error) {
+	if plan.count != 3 {
+		return false, nil
+	}
+	w, h := plan.grid.Dx(), plan.grid.Dy()
+	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
+	x0Map, ok := buildComponentXMap(c0, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	x1Map, ok := buildComponentXMap(c1, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	x2Map, ok := buildComponentXMap(c2, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	lut0 := &scale8Tables[plan.precisions[0]]
+	lut1 := &scale8Tables[plan.precisions[1]]
+	lut2 := &scale8Tables[plan.precisions[2]]
+	rowBytes0, rowBytes1, rowBytes2 := c0.storage.Dx(), c1.storage.Dx(), c2.storage.Dx()
+	if plan.alpha < 0 {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				gy := (y + plan.grid.Min.Y) * plan.step
+				off0, off1, off2 := componentRowOffset(c0, gy), componentRowOffset(c1, gy), componentRowOffset(c2, gy)
+				row0 := c0.data[off0 : off0+rowBytes0]
+				row1 := c1.data[off1 : off1+rowBytes1]
+				row2 := c2.data[off2 : off2+rowBytes2]
+				out := dst[y*w*4 : (y+1)*w*4]
+				_ = out[w*4-1]
+				_ = x0Map[w-1]
+				_ = x1Map[w-1]
+				_ = x2Map[w-1]
+				for x := range w {
+					rv := uint32(lut0[row0[x0Map[x]]])
+					gv := uint32(lut1[row1[x1Map[x]]])
+					bv := uint32(lut2[row2[x2Map[x]]])
+					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|0xff000000)
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	ca := &raster.components[plan.alpha]
+	xaMap, ok := buildComponentXMap(ca, plan.grid, plan.step, &budget)
+	if !ok {
+		return false, nil
+	}
+	lutA := &scale8Tables[plan.alphaPrec]
+	rowBytesA := ca.storage.Dx()
+	err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
+		for y := start; y < end; y++ {
+			if (y-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			gy := (y + plan.grid.Min.Y) * plan.step
+			off0, off1, off2, offA := componentRowOffset(c0, gy), componentRowOffset(c1, gy), componentRowOffset(c2, gy), componentRowOffset(ca, gy)
+			row0 := c0.data[off0 : off0+rowBytes0]
+			row1 := c1.data[off1 : off1+rowBytes1]
+			row2 := c2.data[off2 : off2+rowBytes2]
+			rowA := ca.data[offA : offA+rowBytesA]
+			out := dst[y*w*4 : (y+1)*w*4]
+			_ = out[w*4-1]
+			_ = x0Map[w-1]
+			_ = x1Map[w-1]
+			_ = x2Map[w-1]
+			_ = xaMap[w-1]
+			for x := range w {
+				rv := uint32(lut0[row0[x0Map[x]]])
+				gv := uint32(lut1[row1[x1Map[x]]])
+				bv := uint32(lut2[row2[x2Map[x]]])
+				av := uint32(lutA[rowA[xaMap[x]]])
+				binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|av<<24)
+			}
+		}
+		return nil
+	})
+	return true, err
+}
+
+// renderFast16 对无调色板、无子采样、无颜色变换的高色深图像执行按行分片并行渲染
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
+// 返回: bool 是否命中快路径, error 错误信息
+func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if !plan.wide || plan.icc != nil || plan.space == ColorSYCC || plan.step != 1 || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
 		return false, nil
 	}
@@ -610,7 +821,7 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 		b0 := ((gy-c0.storage.Min.Y)*s0 + gx - c0.storage.Min.X) * w0
 		rowStride := s0 * w0
 		lut0 := luts[0]
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -649,7 +860,7 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 		b0 := ((gy-c0.storage.Min.Y)*c0.storage.Dx() + gx - c0.storage.Min.X) * w0
 		ba := ((gy-ca.storage.Min.Y)*ca.storage.Dx() + gx - ca.storage.Min.X) * wa
 		lut0 := luts[0]
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -683,7 +894,7 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 	b2 := ((gy-c2.storage.Min.Y)*c2.storage.Dx() + gx - c2.storage.Min.X) * w2
 	lut0, lut1, lut2 := luts[0], luts[1], luts[2]
 	if plan.alpha < 0 {
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -738,7 +949,7 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 	pa, wa := ca.info.Precision, ca.width
 	sa := ca.storage.Dx() * wa
 	ba := ((gy-ca.storage.Min.Y)*ca.storage.Dx() + gx - ca.storage.Min.X) * wa
-	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+	err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 		for y := start; y < end; y++ {
 			if (y-start)&31 == 0 {
 				if err := wctx.Err(); err != nil {
@@ -765,9 +976,9 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 }
 
 // renderFastSYCC 对无调色板非预乘sYCC图像执行按行特化并行渲染，外提配准索引及色度偏移
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
-func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if plan.space != ColorSYCC || plan.icc != nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
 		return false, nil
 	}
@@ -778,22 +989,98 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 	c0, c1, c2 := &raster.components[plan.colors[0]], &raster.components[plan.colors[1]], &raster.components[plan.colors[2]]
 	cbOff, crOff := plan.cbOffset, plan.crOffset
 	minRows := max(16, colorParallelSamples/max(1, w))
-	if !plan.wide && plan.alpha < 0 && plan.step == 1 &&
+	directAlpha8 := plan.alpha < 0
+	var caDirect *Component
+	if plan.alpha >= 0 {
+		caDirect = &raster.components[plan.alpha]
+		directAlpha8 = !plan.wide && plan.step == 1 && caDirect.info.Precision == 8 && caDirect.info.XStep == 1 && caDirect.info.YStep == 1 && caDirect.info.XOffset == 0 && caDirect.info.YOffset == 0 && plan.grid.In(caDirect.storage)
+	}
+	if !plan.wide && directAlpha8 && plan.step == 1 &&
+		c0.info.Precision == 8 && c1.info.Precision == 8 && c2.info.Precision == 8 &&
+		c0.info.XStep == 1 && c0.info.YStep == 1 && c0.info.XOffset == 0 && c0.info.YOffset == 0 &&
+		c1.info.XStep == 1 && c1.info.YStep == 1 && c1.info.XOffset == 0 && c1.info.YOffset == 0 &&
+		c2.info.XStep == 1 && c2.info.YStep == 1 && c2.info.XOffset == 0 && c2.info.YOffset == 0 &&
+		plan.grid.In(c0.storage) && plan.grid.In(c1.storage) && plan.grid.In(c2.storage) {
+		yTab, cbGTab, cbBTab, crRTab, crGTab := &sycc8Tables.y, &sycc8Tables.cbG, &sycc8Tables.cbB, &sycc8Tables.crR, &sycc8Tables.crG
+		gx, gy := plan.grid.Min.X, plan.grid.Min.Y
+		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
+		s1, b1 := c1.storage.Dx(), (gy-c1.storage.Min.Y)*c1.storage.Dx()+gx-c1.storage.Min.X
+		s2, b2 := c2.storage.Dx(), (gy-c2.storage.Min.Y)*c2.storage.Dx()+gx-c2.storage.Min.X
+		if caDirect == nil {
+			err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					yRow := c0.data[b0+y*s0 : b0+y*s0+w]
+					cbRow := c1.data[b1+y*s1 : b1+y*s1+w]
+					crRow := c2.data[b2+y*s2 : b2+y*s2+w]
+					out := dst[y*w*4 : (y+1)*w*4]
+					_ = out[w*4-1]
+					_ = yRow[w-1]
+					_ = cbRow[w-1]
+					_ = crRow[w-1]
+					x := 0
+					for ; x+2 <= w; x += 2 {
+						y0, cb0, cr0 := yTab[yRow[x]], cbRow[x], crRow[x]
+						p0 := uint64(syccQuant8(y0+crRTab[cr0])) | uint64(syccQuant8(y0+cbGTab[cb0]+crGTab[cr0]))<<8 | uint64(syccQuant8(y0+cbBTab[cb0]))<<16 | 0xff000000
+						y1, cb1, cr1 := yTab[yRow[x+1]], cbRow[x+1], crRow[x+1]
+						p1 := uint64(syccQuant8(y1+crRTab[cr1])) | uint64(syccQuant8(y1+cbGTab[cb1]+crGTab[cr1]))<<8 | uint64(syccQuant8(y1+cbBTab[cb1]))<<16 | 0xff000000
+						binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+					}
+					if x < w {
+						yv, cbv, crv := yTab[yRow[x]], cbRow[x], crRow[x]
+						binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|0xff000000)
+					}
+				}
+				return nil
+			})
+			return true, err
+		}
+		sa, ba := caDirect.storage.Dx(), (gy-caDirect.storage.Min.Y)*caDirect.storage.Dx()+gx-caDirect.storage.Min.X
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				yRow := c0.data[b0+y*s0 : b0+y*s0+w]
+				cbRow := c1.data[b1+y*s1 : b1+y*s1+w]
+				crRow := c2.data[b2+y*s2 : b2+y*s2+w]
+				aRow := caDirect.data[ba+y*sa : ba+y*sa+w]
+				out := dst[y*w*4 : (y+1)*w*4]
+				_ = out[w*4-1]
+				_ = yRow[w-1]
+				_ = cbRow[w-1]
+				_ = crRow[w-1]
+				_ = aRow[w-1]
+				x := 0
+				for ; x+2 <= w; x += 2 {
+					y0, cb0, cr0 := yTab[yRow[x]], cbRow[x], crRow[x]
+					p0 := uint64(syccQuant8(y0+crRTab[cr0])) | uint64(syccQuant8(y0+cbGTab[cb0]+crGTab[cr0]))<<8 | uint64(syccQuant8(y0+cbBTab[cb0]))<<16 | uint64(aRow[x])<<24
+					y1, cb1, cr1 := yTab[yRow[x+1]], cbRow[x+1], crRow[x+1]
+					p1 := uint64(syccQuant8(y1+crRTab[cr1])) | uint64(syccQuant8(y1+cbGTab[cb1]+crGTab[cr1]))<<8 | uint64(syccQuant8(y1+cbBTab[cb1]))<<16 | uint64(aRow[x+1])<<24
+					binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+				}
+				if x < w {
+					yv, cbv, crv := yTab[yRow[x]], cbRow[x], crRow[x]
+					binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|uint32(aRow[x])<<24)
+				}
+			}
+			return nil
+		})
+		return true, err
+	}
+	if !plan.wide && directAlpha8 && plan.step == 1 &&
 		c0.info.Precision == 8 && c1.info.Precision == 8 && c2.info.Precision == 8 &&
 		c0.info.XStep == 1 && c0.info.YStep == 1 && c0.info.XOffset == 0 && c0.info.YOffset == 0 &&
 		c1.info.XStep == 2 && c2.info.XStep == 2 && c1.info.YStep == c2.info.YStep && (c1.info.YStep == 1 || c1.info.YStep == 2) &&
 		c1.info.XOffset == 0 && c1.info.YOffset == 0 && c2.info.XOffset == 0 && c2.info.YOffset == 0 &&
 		plan.grid.In(c0.storage) {
-		var yTab, cbGTab, cbBTab, crRTab, crGTab [256]float64
-		for i := range 256 {
-			yTab[i] = float64(i) / 255.0
-			cb := float64(i)/255.0 - cbOff
-			cr := float64(i)/255.0 - crOff
-			cbGTab[i] = -syccCbG * cb
-			cbBTab[i] = syccCbB * cb
-			crRTab[i] = syccCrR * cr
-			crGTab[i] = -syccCrG * cr
-		}
+		yTab, cbGTab, cbBTab, crRTab, crGTab := &sycc8Tables.y, &sycc8Tables.cbG, &sycc8Tables.cbB, &sycc8Tables.crR, &sycc8Tables.crG
 		gx, gy := plan.grid.Min.X, plan.grid.Min.Y
 		yShift := uint(c1.info.YStep - 1)
 		s0, b0 := c0.storage.Dx(), (gy-c0.storage.Min.Y)*c0.storage.Dx()+gx-c0.storage.Min.X
@@ -802,7 +1089,11 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 		minY1, maxY1 := c1.storage.Min.Y, c1.storage.Max.Y-1
 		minX2, maxX2 := c2.storage.Min.X, c2.storage.Max.X-1
 		minY2, maxY2 := c2.storage.Min.Y, c2.storage.Max.Y-1
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		var sa, ba int
+		if caDirect != nil {
+			sa, ba = caDirect.storage.Dx(), (gy-caDirect.storage.Min.Y)*caDirect.storage.Dx()+gx-caDirect.storage.Min.X
+		}
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -818,16 +1109,45 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 				out := dst[y*w*4 : (y+1)*w*4]
 				_ = out[w*4-1]
 				_ = yRow[w-1]
+				if caDirect == nil {
+					x := 0
+					if gx&1 != 0 {
+						cx := gx >> 1
+						cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+						crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+						yv := yTab[yRow[0]]
+						binary.LittleEndian.PutUint32(out[0:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|0xff000000)
+						x = 1
+					}
+					for ; x+1 < w; x += 2 {
+						cx := (gx + x) >> 1
+						cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+						crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+						rD, g1D, g2D, bD := crRTab[crv], cbGTab[cbv], crGTab[crv], cbBTab[cbv]
+						y0 := yTab[yRow[x]]
+						p0 := uint64(syccQuant8(y0+rD)) | uint64(syccQuant8(y0+g1D+g2D))<<8 | uint64(syccQuant8(y0+bD))<<16 | 0xff000000
+						y1 := yTab[yRow[x+1]]
+						p1 := uint64(syccQuant8(y1+rD)) | uint64(syccQuant8(y1+g1D+g2D))<<8 | uint64(syccQuant8(y1+bD))<<16 | 0xff000000
+						binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+					}
+					if x < w {
+						cx := (gx + x) >> 1
+						cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
+						crv := crRow[max(minX2, min(maxX2, cx))-minX2]
+						yv := yTab[yRow[x]]
+						binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|0xff000000)
+					}
+					continue
+				}
+				aRow := caDirect.data[ba+y*sa : ba+y*sa+w]
+				_ = aRow[w-1]
 				x := 0
 				if gx&1 != 0 {
 					cx := gx >> 1
 					cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
 					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
 					yv := yTab[yRow[0]]
-					rv := uint32(math.Floor(max(0, min(1, yv+crRTab[crv]))*255 + 0.5))
-					gv := uint32(math.Floor(max(0, min(1, yv+cbGTab[cbv]+crGTab[crv]))*255 + 0.5))
-					bv := uint32(math.Floor(max(0, min(1, yv+cbBTab[cbv]))*255 + 0.5))
-					binary.LittleEndian.PutUint32(out[0:], rv|gv<<8|bv<<16|0xff000000)
+					binary.LittleEndian.PutUint32(out[0:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|uint32(aRow[0])<<24)
 					x = 1
 				}
 				for ; x+1 < w; x += 2 {
@@ -836,25 +1156,17 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
 					rD, g1D, g2D, bD := crRTab[crv], cbGTab[cbv], crGTab[crv], cbBTab[cbv]
 					y0 := yTab[yRow[x]]
-					r0 := uint32(math.Floor(max(0, min(1, y0+rD))*255 + 0.5))
-					g0 := uint32(math.Floor(max(0, min(1, y0+g1D+g2D))*255 + 0.5))
-					b0v := uint32(math.Floor(max(0, min(1, y0+bD))*255 + 0.5))
-					binary.LittleEndian.PutUint32(out[x*4:], r0|g0<<8|b0v<<16|0xff000000)
+					p0 := uint64(syccQuant8(y0+rD)) | uint64(syccQuant8(y0+g1D+g2D))<<8 | uint64(syccQuant8(y0+bD))<<16 | uint64(aRow[x])<<24
 					y1 := yTab[yRow[x+1]]
-					r1 := uint32(math.Floor(max(0, min(1, y1+rD))*255 + 0.5))
-					g1 := uint32(math.Floor(max(0, min(1, y1+g1D+g2D))*255 + 0.5))
-					b1v := uint32(math.Floor(max(0, min(1, y1+bD))*255 + 0.5))
-					binary.LittleEndian.PutUint32(out[(x+1)*4:], r1|g1<<8|b1v<<16|0xff000000)
+					p1 := uint64(syccQuant8(y1+rD)) | uint64(syccQuant8(y1+g1D+g2D))<<8 | uint64(syccQuant8(y1+bD))<<16 | uint64(aRow[x+1])<<24
+					binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
 				}
 				if x < w {
 					cx := (gx + x) >> 1
 					cbv := cbRow[max(minX1, min(maxX1, cx))-minX1]
 					crv := crRow[max(minX2, min(maxX2, cx))-minX2]
 					yv := yTab[yRow[x]]
-					rv := uint32(math.Floor(max(0, min(1, yv+crRTab[crv]))*255 + 0.5))
-					gv := uint32(math.Floor(max(0, min(1, yv+cbGTab[cbv]+crGTab[crv]))*255 + 0.5))
-					bv := uint32(math.Floor(max(0, min(1, yv+cbBTab[cbv]))*255 + 0.5))
-					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|0xff000000)
+					binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|uint32(aRow[x])<<24)
 				}
 			}
 			return nil
@@ -886,21 +1198,22 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 			alphaLUT16 = makeScale16LUT(plan.alphaPrec, &budget)
 		}
 	}
+	all8 := !plan.wide && c0.info.Precision == 8 && c1.info.Precision == 8 && c2.info.Precision == 8
+	yTab, cbGTab, cbBTab, crRTab, crGTab := &sycc8Tables.y, &sycc8Tables.cbG, &sycc8Tables.cbB, &sycc8Tables.crR, &sycc8Tables.crG
+	var alphaLUT8 *[256]byte
+	if !plan.wide && ca != nil {
+		alphaLUT8 = &scale8Tables[plan.alphaPrec]
+	}
 	inv0 := 1.0 / float64(int64(1)<<plan.precisions[0]-1)
 	inv1 := 1.0 / float64(int64(1)<<plan.precisions[1]-1)
 	inv2 := 1.0 / float64(int64(1)<<plan.precisions[2]-1)
 	w0, w1, w2 := c0.width, c1.width, c2.width
-	maxF := float64(255)
-	if plan.wide {
-		maxF = 65535
-	}
-	alphaScale := int64(1)<<plan.alphaPrec - 1
 	rowBytes0, rowBytes1, rowBytes2 := c0.storage.Dx()*w0, c1.storage.Dx()*w1, c2.storage.Dx()*w2
 	var rowBytesA int
 	if ca != nil {
 		rowBytesA = ca.storage.Dx() * ca.width
 	}
-	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+	err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 		for y := start; y < end; y++ {
 			if (y-start)&31 == 0 {
 				if err := wctx.Err(); err != nil {
@@ -924,21 +1237,35 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 			_ = x0Map[w-1]
 			_ = x1Map[w-1]
 			_ = x2Map[w-1]
+			if all8 {
+				if ca == nil {
+					for x := range w {
+						yv := yTab[row0[x0Map[x]]]
+						cbv, crv := row1[x1Map[x]], row2[x2Map[x]]
+						binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|0xff000000)
+					}
+					continue
+				}
+				_ = xaMap[w-1]
+				for x := range w {
+					yv := yTab[row0[x0Map[x]]]
+					cbv, crv := row1[x1Map[x]], row2[x2Map[x]]
+					av := uint32(alphaLUT8[rowA[xaMap[x]]])
+					binary.LittleEndian.PutUint32(out[x*4:], syccQuant8(yv+crRTab[crv])|syccQuant8(yv+cbGTab[cbv]+crGTab[crv])<<8|syccQuant8(yv+cbBTab[cbv])<<16|av<<24)
+				}
+				continue
+			}
 			if !plan.wide {
 				for x := range w {
 					yv := float64(readRowUnsignedSample(row0, w0, x0Map[x])) * inv0
 					cb := float64(readRowUnsignedSample(row1, w1, x1Map[x]))*inv1 - cbOff
 					cr := float64(readRowUnsignedSample(row2, w2, x2Map[x]))*inv2 - crOff
-					rv := uint32(math.Floor(max(0, min(1, yv+syccCrR*cr))*maxF + 0.5))
-					gv := uint32(math.Floor(max(0, min(1, yv-syccCbG*cb-syccCrG*cr))*maxF + 0.5))
-					bv := uint32(math.Floor(max(0, min(1, yv+syccCbB*cb))*maxF + 0.5))
+					rv := syccQuant8(yv + syccCrR*cr)
+					gv := syccQuant8(yv - syccCbG*cb - syccCrG*cr)
+					bv := syccQuant8(yv + syccCbB*cb)
 					av := uint32(255)
 					if ca != nil {
-						a := int64(readRowUnsignedSample(rowA, ca.width, xaMap[x]))
-						if alphaScale != 255 {
-							a = (a*255 + alphaScale/2) / alphaScale
-						}
-						av = uint32(a)
+						av = uint32(alphaLUT8[rowA[xaMap[x]]])
 					}
 					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|av<<24)
 				}
@@ -948,9 +1275,9 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 				yv := float64(readRowUnsignedSample(row0, w0, x0Map[x])) * inv0
 				cb := float64(readRowUnsignedSample(row1, w1, x1Map[x]))*inv1 - cbOff
 				cr := float64(readRowUnsignedSample(row2, w2, x2Map[x]))*inv2 - crOff
-				rv := uint16(math.Floor(max(0, min(1, yv+syccCrR*cr))*maxF + 0.5))
-				gv := uint16(math.Floor(max(0, min(1, yv-syccCbG*cb-syccCrG*cr))*maxF + 0.5))
-				bv := uint16(math.Floor(max(0, min(1, yv+syccCbB*cb))*maxF + 0.5))
+				rv := syccQuant16(yv + syccCrR*cr)
+				gv := syccQuant16(yv - syccCbG*cb - syccCrG*cr)
+				bv := syccQuant16(yv + syccCbB*cb)
 				av := uint16(65535)
 				if ca != nil {
 					av = scaleSample16(readRowUnsignedSample(rowA, ca.width, xaMap[x]), plan.alphaPrec, alphaLUT16)
@@ -968,9 +1295,9 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 }
 
 // renderFastICC 对无调色板非预乘受限ICC图像执行按行特化并行渲染，使用输入整数查表与分段sRGB查表消除逐像素math.Pow
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限
+// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
-func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int) (bool, error) {
+func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if plan.icc == nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
 		return false, nil
 	}
@@ -1025,7 +1352,7 @@ func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan display
 			rowBytesA = ca.storage.Dx() * ca.width
 			xShiftA = plan.grid.Min.X - ca.storage.Min.X
 		}
-		err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+		err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1133,7 +1460,7 @@ func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan display
 		xShiftA = plan.grid.Min.X - ca.storage.Min.X
 	}
 	fastDirectAll := direct0 && direct1 && direct2 && !s0 && !s1 && !s2 && len(lut0) > 0 && len(lut1) > 0 && len(lut2) > 0 && ca == nil
-	err := runStripeWorkers(ctx, workers, h, minRows, func(wctx context.Context, start, end int) error {
+	err := runStripeWorkersWithPool(ctx, pool, workers, h, minRows, true, func(wctx context.Context, start, end int) error {
 		for y := start; y < end; y++ {
 			if (y-start)&31 == 0 {
 				if err := wctx.Err(); err != nil {
@@ -1573,10 +1900,13 @@ func (d *Decoder) decodeTilesParallel(ctx context.Context, tiles []int, result *
 	var limitFallback bool
 	var panicValue any
 	var panicked bool
+	pools := d.ensureTilePools(tileWorkers, innerWorkers)
 	var wg sync.WaitGroup
-	workerLoop := func() {
-		localPool := newWaveletPool(innerWorkers)
-		defer localPool.close()
+	workerLoop := func(workerID int) {
+		var localPool *waveletPool
+		if pools != nil {
+			localPool = pools[workerID]
+		}
 		finished := false
 		defer func() {
 			if !finished {
@@ -1625,13 +1955,13 @@ func (d *Decoder) decodeTilesParallel(ctx context.Context, tiles []int, result *
 		finished = true
 	}
 	wg.Add(tileWorkers - 1)
-	for range tileWorkers - 1 {
-		go func() {
+	for id := 1; id < tileWorkers; id++ {
+		go func(workerID int) {
 			defer wg.Done()
-			workerLoop()
-		}()
+			workerLoop(workerID)
+		}(id)
 	}
-	workerLoop()
+	workerLoop(0)
 	wg.Wait()
 	if panicked {
 		panic(panicValue)

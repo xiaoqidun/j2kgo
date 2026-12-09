@@ -29,6 +29,12 @@ import (
 // blockSigMask64 用于单次检测8个码块系数标志字节的显著位
 const blockSigMask64 uint64 = 0x0101010101010101
 
+// errTilePartEnd 表示当前瓦片分段已读完
+var errTilePartEnd = errors.New("end of tile-part")
+
+// halfExpTable 预计算0.5*2^k查找表，与math.Ldexp逐位等价
+var halfExpTable = makeHalfExpTable()
+
 // Decoder 保存输入、解码索引与可复用小波工作池，输入流由调用方关闭
 // 使用后不可复制；关闭解码器前，调用方须保持输入内容可读且不变
 // 同一解码器的并发及重入调用共用内部内存预算
@@ -40,6 +46,7 @@ type Decoder struct {
 	options         DecodeOptions
 	cache           []tileCache
 	wavelet         *waveletPool
+	tilePools       []*waveletPool
 	heldMemory      uint64
 	losslessChecked bool
 	losslessValue   bool
@@ -68,12 +75,6 @@ type tileSamples struct {
 	pooled   bool
 }
 
-// errTilePartEnd 表示当前瓦片分段已读完
-var errTilePartEnd = errors.New("end of tile-part")
-
-// halfExpTable 预计算0.5*2^k查找表，与math.Ldexp逐位等价
-var halfExpTable = makeHalfExpTable()
-
 // init 向image包注册JP2和J2K解码器
 func init() {
 	image.RegisterFormat("jp2", "\x00\x00\x00\x0cjP  \r\n\x87\n", Decode, DecodeConfig)
@@ -81,8 +82,8 @@ func init() {
 }
 
 // NewDecoder 检查码流并建立解码索引，不解码图像样本
-// Warning仅在建立索引时使用，不由解码器保留
-// 入参: ctx 上下文, r 输入流, opts 解码选项
+// 输入为*bytes.Reader或提供Bytes方法时自动走零拷贝直读快路；Warning仅在建立索引时使用，不由解码器保留
+// 入参: ctx Context, r 输入流, opts 解码选项
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder, error) {
 	options, err := decodeOptions(opts)
@@ -93,41 +94,39 @@ func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	if err != nil {
 		return nil, err
 	}
-	limits := options.Limits
-	if source.memory() >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "decoder memory", Limit: limits.MaxMemoryBytes, Required: source.memory() + 1}
-	}
-	limits.MaxMemoryBytes -= source.memory()
-	extent, header, err := locateCodestream(ctx, source, limits)
+	return newDecoderFromSource(ctx, source, options)
+}
+
+// NewDecoderAt 基于随机读取接口检查码流并建立解码索引，不解码图像样本
+// 输入为*bytes.Reader或提供Bytes方法时自动走零拷贝直读快路；Warning仅在建立索引时使用，不由解码器保留
+// 入参: ctx Context, r 随机读取输入流, size 输入字节长度, opts 解码选项
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOptions) (*Decoder, error) {
+	options, err := decodeOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	if header != nil {
-		used := uint64(len(header.bits)) + colorMetadataSize(Info{ICCProfile: header.icc, Channels: header.channels, Mapping: header.mapping, Palette: header.palette})
-		if used >= limits.MaxMemoryBytes {
-			return nil, &LimitError{Resource: "header memory", Limit: limits.MaxMemoryBytes, Required: used + 1}
-		}
-		limits.MaxMemoryBytes -= used
-	}
-	index, err := readCodestream(ctx, source, extent, limits, options.Warning)
+	source, err := newReaderAtInputSource(ctx, r, size, options.Limits)
 	if err != nil {
 		return nil, err
 	}
-	if header != nil {
-		index.info, err = header.apply(index.info)
-		if err != nil {
-			return nil, err
-		}
-	}
-	index.info, err = decodingColor(index.info, options.ColorSpace)
+	return newDecoderFromSource(ctx, source, options)
+}
+
+// NewDecoderBytes 基于只读字节切片零拷贝检查码流并建立解码索引，不解码图像样本
+// 关闭解码器前，调用方须保持data内容不变；Warning仅在建立索引时使用，不由解码器保留
+// 入参: ctx Context, data 输入字节切片, opts 解码选项
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Decoder, error) {
+	options, err := decodeOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	if options.Reduce > index.minLevels {
-		return nil, FormatError("requested resolution reduction exceeds decomposition levels")
+	source, err := newBytesInputSource(ctx, data, options.Limits)
+	if err != nil {
+		return nil, err
 	}
-	options.Warning = nil
-	return &Decoder{source: source, index: index, info: index.info, options: options}, nil
+	return newDecoderFromSource(ctx, source, options)
 }
 
 // Decode 解码为标准图像，多分量裸码流需使用DecodeContext指定颜色空间
@@ -138,7 +137,7 @@ func Decode(r io.Reader) (image.Image, error) {
 }
 
 // DecodeContext 在资源限制内解码并转换为标准图像，不关闭调用方的输入流
-// 入参: ctx 上下文, r 输入流, opts 解码选项
+// 入参: ctx Context, r 输入流, opts 解码选项
 // 返回: image.Image 图像, error 错误信息
 func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
 	d, err := NewDecoder(ctx, r, opts)
@@ -162,13 +161,15 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, &LimitError{Resource: "display memory", Limit: d.options.Limits.MaxMemoryBytes, Required: memory + 1}
 	}
 	d.options.Limits.MaxMemoryBytes -= memory
-	raster, err := d.Decode(ctx)
+	d.mu.Lock()
+	raster, err := d.decodeRegionPooled(ctx, d.info.Bounds, true)
+	pool := d.wavelet
+	d.releaseIndex()
+	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if err := d.Close(); err != nil {
-		return nil, err
-	}
+	defer raster.release()
 	live := rasterMetadataSize(raster.info) + uint64(len(info.ICCProfile))
 	for _, component := range raster.components {
 		live += uint64(len(component.data))
@@ -177,7 +178,7 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, err
 	}
 	limits.MaxMemoryBytes -= live
-	return renderRasterImageWorkers(ctx, raster, plan, limits, workers)
+	return renderRasterImageWithPool(ctx, raster, plan, limits, workers, pool)
 }
 
 // Info 返回完整分辨率的图像信息副本，解码器关闭后返回零值
@@ -316,12 +317,18 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for _, pool := range d.tilePools {
+		if pool != nil && pool != d.wavelet {
+			pool.close()
+		}
+	}
+	d.tilePools = nil
 	if d.wavelet != nil {
 		d.wavelet.close()
 		d.wavelet = nil
 	}
-	d.source, d.index, d.closed = nil, nil, true
-	d.clearTileCache()
+	d.releaseIndex()
+	d.closed = true
 	d.losslessChecked = false
 	d.losslessValue = false
 	d.info = Info{}
@@ -377,7 +384,7 @@ func (d *Decoder) Reduction(size image.Point) (int, error) {
 
 // DecodeSize 按目标尺寸选择码流分辨率并解码原始分量，不进行像素重采样
 // 指定尺寸时仅覆盖本次解码的Reduce选项，零值沿用原选项
-// 入参: ctx 上下文, size 目标参考网格尺寸，宽高须均为正数或均为零
+// 入参: ctx Context, size 目标参考网格尺寸，宽高须均为正数或均为零
 // 返回: *Raster 原始分量图像，尺寸可能大于目标, error 错误信息
 func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, error) {
 	d.mu.Lock()
@@ -393,13 +400,63 @@ func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, er
 		return d.decodeRegion(ctx, d.info.Bounds)
 	}
 	d.clearTileCache()
-	view := Decoder{source: d.source, index: d.index, info: d.info, options: d.options, wavelet: d.ensureWaveletPool(d.options.Workers), heldMemory: d.heldMemory}
-	view.options.Reduce = reduce
-	defer view.clearTileCache()
-	return view.decodeRegion(ctx, view.info.Bounds)
+	oldReduce := d.options.Reduce
+	d.options.Reduce = reduce
+	defer func() {
+		d.clearTileCache()
+		d.options.Reduce = oldReduce
+	}()
+	return d.decodeRegion(ctx, d.info.Bounds)
 }
 
-// ensureWaveletPool 惰性创建解码器复用的小波工作池，调用前须持有解码器锁
+// newDecoderFromSource 基于已校验输入源解析容器头与码流索引并构建解码器
+// 入参: ctx Context, source 输入源, options 解码选项
+// 返回: *Decoder 解码器, error 错误信息
+func newDecoderFromSource(ctx context.Context, source *inputSource, options DecodeOptions) (*Decoder, error) {
+	limits := options.Limits
+	if source.memory() >= limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "decoder memory", Limit: limits.MaxMemoryBytes, Required: source.memory() + 1}
+	}
+	limits.MaxMemoryBytes -= source.memory()
+	extent, header, err := locateCodestream(ctx, source, limits)
+	if err != nil {
+		return nil, err
+	}
+	if header != nil {
+		used := uint64(len(header.bits)) + colorMetadataSize(Info{ICCProfile: header.icc, Channels: header.channels, Mapping: header.mapping, Palette: header.palette})
+		if used >= limits.MaxMemoryBytes {
+			return nil, &LimitError{Resource: "header memory", Limit: limits.MaxMemoryBytes, Required: used + 1}
+		}
+		limits.MaxMemoryBytes -= used
+	}
+	index, err := readCodestream(ctx, source, extent, limits, options.Warning)
+	if err != nil {
+		return nil, err
+	}
+	if header != nil {
+		index.info, err = header.apply(index.info)
+		if err != nil {
+			return nil, err
+		}
+	}
+	index.info, err = decodingColor(index.info, options.ColorSpace)
+	if err != nil {
+		return nil, err
+	}
+	if options.Reduce > index.minLevels {
+		return nil, FormatError("requested resolution reduction exceeds decomposition levels")
+	}
+	options.Warning = nil
+	return &Decoder{source: source, index: index, info: index.info, options: options}, nil
+}
+
+// releaseIndex 释放输入源、码流索引与瓦片缓存，保留持久化工作池供后续阶段复用
+func (d *Decoder) releaseIndex() {
+	d.source, d.index = nil, nil
+	d.clearTileCache()
+}
+
+// ensureWaveletPool 惰性创建或扩容解码器复用的小波工作池，调用前须持有解码器锁
 // 入参: workers 请求并发上限
 // 返回: *waveletPool 小波工作池
 func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
@@ -407,16 +464,55 @@ func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
 	if n <= 1 {
 		return nil
 	}
+	if d.wavelet != nil && d.wavelet.capacity() < n {
+		if len(d.tilePools) > 0 && d.tilePools[0] == d.wavelet {
+			d.tilePools[0] = nil
+		}
+		d.wavelet.close()
+		d.wavelet = nil
+	}
 	if d.wavelet == nil {
 		d.wavelet = newWaveletPool(n)
 	}
 	return d.wavelet
 }
 
-// decodeRegion 分配区域图像并解码所需瓦片，调用前须持有解码器锁
-// 入参: ctx 上下文, bounds 完整分辨率下的参考网格区域
+// ensureTilePools 为多瓦片并发解码提供持久化小波工作池数组，首槽复用解码器主池，调用前须持有解码器锁
+// 入参: tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发数
+// 返回: []*waveletPool 持久化工作池切片
+func (d *Decoder) ensureTilePools(tileWorkers, innerWorkers int) []*waveletPool {
+	if tileWorkers <= 0 || innerWorkers <= 1 {
+		return nil
+	}
+	if len(d.tilePools) < tileWorkers {
+		grown := make([]*waveletPool, tileWorkers)
+		copy(grown, d.tilePools)
+		d.tilePools = grown
+	}
+	d.tilePools[0] = d.ensureWaveletPool(innerWorkers)
+	for i := 1; i < tileWorkers; i++ {
+		if d.tilePools[i] != nil && d.tilePools[i].capacity() < innerWorkers {
+			d.tilePools[i].close()
+			d.tilePools[i] = nil
+		}
+		if d.tilePools[i] == nil {
+			d.tilePools[i] = newWaveletPool(innerWorkers)
+		}
+	}
+	return d.tilePools[:tileWorkers]
+}
+
+// decodeRegion 分配独立区域图像并解码所需瓦片，调用前须持有解码器锁
+// 入参: ctx Context, bounds 完整分辨率下的参考网格区域
 // 返回: *Raster 区域图像, error 错误信息
 func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Raster, error) {
+	return d.decodeRegionPooled(ctx, bounds, false)
+}
+
+// decodeRegionPooled 按是否池化选项分配区域图像并解码所需瓦片，调用前须持有解码器锁
+// 入参: ctx Context, bounds 完整分辨率下的参考网格区域, pooled 是否使用有界平面池
+// 返回: *Raster 区域图像, error 错误信息
+func (d *Decoder) decodeRegionPooled(ctx context.Context, bounds image.Rectangle, pooled bool) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -443,11 +539,11 @@ func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 			available.MaxMemoryBytes -= memory
 		}
 	}
-	result, err := newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, available)
+	result, err := newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, available, pooled)
 	var limitErr *LimitError
 	if err != nil && len(d.cache) != 0 && errors.As(err, &limitErr) {
 		d.clearTileCache()
-		result, err = newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, limits)
+		result, err = newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, limits, pooled)
 	}
 	if err != nil {
 		return nil, err
@@ -457,10 +553,12 @@ func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 	}
 	live += rasterMetadataSize(info)
 	if live >= d.options.Limits.MaxMemoryBytes {
+		result.release()
 		return nil, &LimitError{Resource: "decoder memory", Limit: d.options.Limits.MaxMemoryBytes, Required: live + 1}
 	}
 	limits.MaxMemoryBytes = d.options.Limits.MaxMemoryBytes - live
 	if err := d.decodeSupportingTiles(ctx, result, limits, -1); err != nil {
+		result.release()
 		return nil, err
 	}
 	return result, nil
@@ -659,25 +757,24 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			window = window.Union(result.components[first+c].storage)
 		}
 		useInt32 := params.styles[first].reversible
+		var compLayouts [3]componentLayout
 		for c := range count {
 			layout := layouts[first+c]
 			layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
 			layout.coding.levels -= d.options.Reduce
 			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
-			if !canUseInt32Wavelet(&layout, d.info.Components[first+c].Precision) {
+			compLayouts[c] = layout
+			if useInt32 && !canUseInt32Wavelet(&compLayouts[c], d.info.Components[first+c].Precision) {
 				useInt32 = false
 			}
 		}
 		for c := range count {
-			layout := layouts[first+c]
-			layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
-			layout.coding.levels -= d.options.Reduce
-			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
+			layout := &compLayouts[c]
 			area := layout.bounds.Intersect(window)
 			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers, pool)
+				samples[c], err = reconstructComponent(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers, pool)
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, &layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers, pool, tile.blockCache)
+				samples[c], err = reconstructRegion(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers, pool, tile.blockCache)
 			}
 			if err != nil {
 				releaseSamples()
@@ -691,13 +788,13 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			remaining.MaxMemoryBytes -= used
 		}
 		if count == 3 {
-			if err := applyColorTransform(ctx, samples, params.styles[0].reversible, true, workers); err != nil {
+			if err := applyColorTransformWithPool(ctx, pool, samples, params.styles[0].reversible, true, workers); err != nil {
 				releaseSamples()
 				return err
 			}
 		}
 		for c := range count {
-			if err := storeTileSamplesWorkers(ctx, &result.components[first+c], samples[c], workers); err != nil {
+			if err := storeTileSamplesWorkers(ctx, pool, &result.components[first+c], samples[c], workers); err != nil {
 				releaseSamples()
 				return err
 			}
@@ -1042,10 +1139,10 @@ func (r *packetByteReader) peek(dst []byte) error {
 	return nil
 }
 
-// storeTileSamplesWorkers 恢复直流偏移，将重建样本限制在有效值域内并按行条带安全并行写入目标分量
-// 入参: ctx Context, target 目标分量, source 重建样本, workers 并发上限
+// storeTileSamplesWorkers 恢复直流偏移，将重建样本限制在有效值域内并复用工作池按行条带安全并行写入目标分量
+// 入参: ctx Context, pool 持久化工作池，可为nil, target 目标分量, source 重建样本, workers 并发上限
 // 返回: error 错误信息
-func storeTileSamplesWorkers(ctx context.Context, target *Component, source tileSamples, workers int) error {
+func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Component, source tileSamples, workers int) error {
 	bounds := source.bounds.Intersect(target.storage)
 	if bounds.Empty() {
 		return nil
@@ -1066,7 +1163,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 	if source.int32s != nil {
 		lo32, hi32, off32 := int32(loAdj), int32(hiAdj), int32(offset)
 		if target.width == 1 {
-			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 				for dy := start; dy < end; dy++ {
 					if (dy-start)&31 == 0 {
 						if err := wctx.Err(); err != nil {
@@ -1090,7 +1187,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 			})
 		}
 		if target.width == 2 {
-			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 				for dy := start; dy < end; dy++ {
 					if (dy-start)&31 == 0 {
 						if err := wctx.Err(); err != nil {
@@ -1132,7 +1229,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 	}
 	if source.integers != nil {
 		if target.width == 1 {
-			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 				for dy := start; dy < end; dy++ {
 					if (dy-start)&31 == 0 {
 						if err := wctx.Err(); err != nil {
@@ -1156,7 +1253,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 			})
 		}
 		if target.width == 2 {
-			return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 				for dy := start; dy < end; dy++ {
 					if (dy-start)&31 == 0 {
 						if err := wctx.Err(); err != nil {
@@ -1194,7 +1291,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 	}
 	fLo, fHi, fOff := float64(lo), float64(hi), float64(offset)
 	if target.width == 1 {
-		return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, false, func(wctx context.Context, start, end int) error {
 			for dy := start; dy < end; dy++ {
 				if (dy-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1216,7 +1313,7 @@ func storeTileSamplesWorkers(ctx context.Context, target *Component, source tile
 		})
 	}
 	if target.width == 2 {
-		return runStripeWorkers(ctx, workers, height, minRows, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, false, func(wctx context.Context, start, end int) error {
 			for dy := start; dy < end; dy++ {
 				if (dy-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1421,7 +1518,8 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 	if totalBlocks == 0 {
 		return ctx.Err()
 	}
-	tasks := make([]blockTask, 0, totalBlocks)
+	tasks := acquireBlockTasks(totalBlocks)
+	defer func() { releaseBlockTasks(tasks) }()
 	for level, resolution := range layout.resolutions {
 		low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
 		for _, precinct := range resolution.precincts {
