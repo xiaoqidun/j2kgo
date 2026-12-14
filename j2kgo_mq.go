@@ -15,53 +15,10 @@
 package j2kgo
 
 import (
+	"encoding/binary"
 	"io"
 	"math/bits"
 )
-
-// mqProbability T.800表C.2的概率估计状态
-type mqProbability struct {
-	qe        uint32
-	mps       uint8
-	lps       uint8
-	switchMPS bool
-}
-
-// mqTransition 概率估计值、左移值和后继合并状态
-type mqTransition struct {
-	qe      uint32
-	qe16    uint32
-	nmps    uint8
-	nlps    uint8
-	qeShift uint8
-}
-
-// mqEncoder MQ算术编码寄存器及上下文
-type mqEncoder struct {
-	a, c    uint32
-	ct      uint8
-	ctInit  uint8
-	bitsOut int
-	states  [19]uint8
-	data    []byte
-}
-
-// mqDecoder MQ算术解码寄存器及上下文
-type mqDecoder struct {
-	a, c     uint32
-	ct       uint8
-	states   [19]uint8
-	data     []byte
-	position int
-}
-
-// rawBits 读取算术编码旁路位流，允许码段末尾虚拟0xFF填充
-type rawBits struct {
-	data      []byte
-	position  int
-	current   byte
-	remaining uint8
-}
 
 // mqEmptyData 空码段使用的虚拟填充字节
 var mqEmptyData = [2]byte{255, 255}
@@ -85,6 +42,51 @@ var mqProbabilities = [...]mqProbability{
 // mqTransitions 合并概率状态与MPS位的预计算转移表
 var mqTransitions = makeMQTransitions()
 
+// mqProbability T.800表C.2的概率估计状态
+type mqProbability struct {
+	qe        uint32
+	mps       uint8
+	lps       uint8
+	switchMPS bool
+}
+
+// mqTransition 概率估计值、左移值和后继合并状态
+type mqTransition struct {
+	qe48    uint64
+	qe      uint32
+	nmps    uint8
+	nlps    uint8
+	qeShift uint8
+}
+
+// mqEncoder MQ算术编码寄存器及上下文
+type mqEncoder struct {
+	a, c    uint32
+	ct      uint8
+	ctInit  uint8
+	bitsOut int
+	states  [19]uint8
+	data    []byte
+}
+
+// mqDecoder MQ算术解码寄存器及上下文
+type mqDecoder struct {
+	c        uint64
+	a        uint32
+	ct       uint32
+	states   [19]uint8
+	data     []byte
+	position int
+}
+
+// rawBits 读取算术编码旁路位流，允许码段末尾虚拟0xFF填充
+type rawBits struct {
+	data      []byte
+	position  int
+	current   byte
+	remaining uint8
+}
+
 // makeMQTransitions 预计算合并状态索引的转移表
 // 返回: [256]mqTransition 预计算转移表
 func makeMQTransitions() [256]mqTransition {
@@ -95,7 +97,7 @@ func makeMQTransitions() [256]mqTransition {
 			if p.switchMPS {
 				nlps ^= 1
 			}
-			table[uint8(i)<<1|mps] = mqTransition{qe: p.qe, qe16: p.qe << 16, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
+			table[uint8(i)<<1|mps] = mqTransition{qe48: uint64(p.qe) << 48, qe: p.qe, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
 		}
 	}
 	return table
@@ -124,7 +126,7 @@ func newMQDecoder(data []byte) (mqDecoder, error) {
 	if len(data) == 0 {
 		return mqDecoder{}, io.ErrUnexpectedEOF
 	}
-	d := mqDecoder{a: 0x8000, c: uint32(data[0]) << 16, states: initialMQStates(), data: data}
+	d := mqDecoder{c: uint64(data[0]) << 48, a: 0x8000, states: initialMQStates(), data: data}
 	d.byteIn()
 	d.c <<= 7
 	d.ct -= 7
@@ -182,21 +184,6 @@ func (e *mqEncoder) encodeSlowReg(context int, value, st uint8, t *mqTransition,
 // 返回: int 累计移位次数
 func (e *mqEncoder) shifts() int {
 	return e.bitsOut + int(e.ctInit) - int(e.ct)
-}
-
-// renormalize 基于有效位宽批量归一化编码区间并输出完整字节
-func (e *mqEncoder) renormalize() {
-	if e.a >= 0x8000 {
-		return
-	}
-	n := 16 - bits.Len32(e.a)
-	if n < int(e.ct) {
-		e.a <<= n
-		e.c <<= n
-		e.ct -= uint8(n)
-		return
-	}
-	e.renormalizeBits(n)
 }
 
 // renormalizeBits 处理跨字节边界的批量编码区间归一化与字节输出
@@ -279,23 +266,23 @@ func (d *mqDecoder) decode(context int) uint8 {
 	st := d.states[context]
 	t := &mqTransitions[st]
 	a := d.a - t.qe
-	if d.c >= t.qe16 && a >= 0x8000 {
+	if d.c >= t.qe48 && a >= 0x8000 {
 		d.a = a
-		d.c -= t.qe16
+		d.c -= t.qe48
 		return st & 1
 	}
 	var value uint8
-	value, d.a, d.c = d.decodeSlowReg(context, st, t, a, d.c)
+	value, d.a, d.c, d.ct = d.decodeSlowReg(context, st, t, a, d.c, d.ct)
 	return value
 }
 
-// decodeSlowReg 通过寄存器参数和返回值处理状态转移与批量归一化，减少内存写回
-// 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器
-// 返回: uint8 二值符号, uint32 更新后的区间长度, uint32 更新后的码寄存器
-func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a, c uint32) (uint8, uint32, uint32) {
+// decodeSlowReg 通过寄存器参数和返回值处理状态转移、批量归一化及4字节无0xFF SWAR快速补字节
+// 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前64位码寄存器, ct 剩余有效位数
+// 返回: uint8 二值符号, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
+func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a uint32, c uint64, ct uint32) (uint8, uint32, uint64, uint32) {
 	value := st & 1
-	var n int
-	if c < t.qe16 {
+	var n uint32
+	if c < t.qe48 {
 		if a < t.qe {
 			d.states[context] = t.nmps
 		} else {
@@ -303,42 +290,35 @@ func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a, c u
 			d.states[context] = t.nlps
 		}
 		a = t.qe
-		n = int(t.qeShift)
+		n = uint32(t.qeShift)
 	} else {
-		c -= t.qe16
+		c -= t.qe48
 		if a < t.qe {
 			value ^= 1
 			d.states[context] = t.nlps
 		} else {
 			d.states[context] = t.nmps
 		}
-		n = 16 - bits.Len32(a)
+		n = uint32(16 - bits.Len32(a))
 	}
-	if n <= int(d.ct) {
-		d.ct -= uint8(n)
-		return value, a << n, c << n
+	if n <= ct {
+		return value, a << n, c << n, ct - n
 	}
-	d.a, d.c = a, c
-	d.renormalizeBits(n)
-	return value, d.a, d.c
+	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
+		w := binary.BigEndian.Uint32(d.data[d.position+1:])
+		if (^w-0x01010101)&w&0x80808080 == 0 {
+			c |= uint64(w) << (16 - ct)
+			ct += 32
+			d.position += 4
+			return value, a << n, c << n, ct - n
+		}
+	}
+	d.a, d.c, d.ct = a, c, ct
+	d.renormalizeBits(int(n))
+	return value, d.a, d.c, d.ct
 }
 
-// renormalize 基于有效位宽批量归一化解码区间并补充输入字节
-func (d *mqDecoder) renormalize() {
-	if d.a >= 0x8000 {
-		return
-	}
-	n := 16 - bits.Len32(d.a)
-	if n <= int(d.ct) {
-		d.a <<= n
-		d.c <<= n
-		d.ct -= uint8(n)
-		return
-	}
-	d.renormalizeBits(n)
-}
-
-// renormalizeBits 处理跨字节边界的批量解码区间归一化与字节补充
+// renormalizeBits 处理跨字节边界的批量解码区间归一化与逐字节补充
 // 入参: n 待左移位数
 func (d *mqDecoder) renormalizeBits(n int) {
 	d.a <<= n
@@ -348,7 +328,7 @@ func (d *mqDecoder) renormalizeBits(n int) {
 		}
 		s := min(n, int(d.ct))
 		d.c <<= s
-		d.ct -= uint8(s)
+		d.ct -= uint32(s)
 		n -= s
 		if n == 0 {
 			return
@@ -356,31 +336,31 @@ func (d *mqDecoder) renormalizeBits(n int) {
 	}
 }
 
-// byteIn 按标记边界规则读取字节，码段之外使用虚拟0xFF填充
+// byteIn 按标记边界规则读取字节到64位码寄存器低位，码段之外使用虚拟0xFF填充
 func (d *mqDecoder) byteIn() {
 	if d.position+1 < len(d.data) {
 		current := d.data[d.position]
 		next := d.data[d.position+1]
 		if current != 255 {
 			d.position++
-			d.c += uint32(next) << 8
+			d.c += uint64(next) << 40
 			d.ct = 8
 			return
 		}
 		if next > 0x8f {
-			d.c += 0xff00
+			d.c += uint64(0xff) << 40
 			d.ct = 8
 			return
 		}
 		d.position++
-		d.c += uint32(next) << 9
+		d.c += uint64(next) << 41
 		d.ct = 7
 		return
 	}
 	if d.position < len(d.data) && d.data[d.position] != 255 {
 		d.position++
 	}
-	d.c += 0xff00
+	d.c += uint64(0xff) << 40
 	d.ct = 8
 }
 

@@ -26,9 +26,6 @@ import (
 	"sync"
 )
 
-// blockSigMask64 用于单次检测8个码块系数标志字节的显著位
-const blockSigMask64 uint64 = 0x0101010101010101
-
 // errTilePartEnd 表示当前瓦片分段已读完
 var errTilePartEnd = errors.New("end of tile-part")
 
@@ -70,6 +67,7 @@ type packetByteReader struct {
 type tileSamples struct {
 	bounds   image.Rectangle
 	int32s   []int32
+	float32s []float32
 	integers []int64
 	floats   []float64
 	pooled   bool
@@ -161,11 +159,27 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, &LimitError{Resource: "display memory", Limit: d.options.Limits.MaxMemoryBytes, Required: memory + 1}
 	}
 	d.options.Limits.MaxMemoryBytes -= memory
-	d.mu.Lock()
-	raster, err := d.decodeRegionPooled(ctx, d.info.Bounds, true)
-	pool := d.wavelet
-	d.releaseIndex()
-	d.mu.Unlock()
+	if canDirectDisplay(info, plan) {
+		m, err := func() (image.Image, error) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			m, err := d.decodeDirectDisplay(ctx, plan)
+			d.releaseIndex()
+			return m, err
+		}()
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	raster, pool, err := func() (*Raster, *waveletPool, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		raster, err := d.decodeRegionPooled(ctx, d.info.Bounds, true)
+		pool := d.wavelet
+		d.releaseIndex()
+		return raster, pool, err
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +770,8 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 		for c := 1; c < count; c++ {
 			window = window.Union(result.components[first+c].storage)
 		}
-		useInt32 := params.styles[first].reversible
+		use32 := params.styles[first].reversible
+		useFloat32 := !params.styles[first].reversible
 		var compLayouts [3]componentLayout
 		for c := range count {
 			layout := layouts[first+c]
@@ -764,23 +779,27 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			layout.coding.levels -= d.options.Reduce
 			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
 			compLayouts[c] = layout
-			if useInt32 && !canUseInt32Wavelet(&compLayouts[c], d.info.Components[first+c].Precision) {
-				useInt32 = false
+			if use32 && !canUseInt32Wavelet(&compLayouts[c], d.info.Components[first+c].Precision) {
+				use32 = false
+			}
+			if useFloat32 && d.info.Components[first+c].Precision > 12 {
+				useFloat32 = false
 			}
 		}
+		useCompact := use32 || useFloat32
 		for c := range count {
 			layout := &compLayouts[c]
 			area := layout.bounds.Intersect(window)
 			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, remaining, workers, pool)
+				samples[c], err = reconstructComponent(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useCompact, remaining, workers, pool)
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useInt32, area, remaining, workers, pool, tile.blockCache)
+				samples[c], err = reconstructRegion(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useCompact, area, remaining, workers, pool, tile.blockCache)
 			}
 			if err != nil {
 				releaseSamples()
 				return err
 			}
-			used := uint64(len(samples[c].int32s))*4 + uint64(len(samples[c].integers)+len(samples[c].floats))*8
+			used := uint64(len(samples[c].int32s)+len(samples[c].float32s))*4 + uint64(len(samples[c].integers)+len(samples[c].floats))*8
 			if used >= remaining.MaxMemoryBytes {
 				releaseSamples()
 				return &LimitError{Resource: "tile samples", Limit: remaining.MaxMemoryBytes, Required: used + 1}
@@ -1289,9 +1308,107 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 		}
 		return nil
 	}
+	if source.float32s != nil {
+		fLo, fHi, fOff := float32(lo), float32(hi), float32(offset)
+		bias32 := int32(-lo)
+		fBias := float32(bias32)
+		if target.width == 1 {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					y := yMin + dy
+					srcRow := source.float32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
+					_ = dstRow[width-1]
+					if bias32 == 0 {
+						for i, v := range srcRow {
+							val := v + fOff
+							if val < 0 {
+								val = 0
+							} else if val > fHi {
+								val = fHi
+							}
+							dstRow[i] = byte(int32(val + 0.5))
+						}
+						continue
+					}
+					for i, v := range srcRow {
+						val := v + fOff
+						if val < fLo {
+							val = fLo
+						} else if val > fHi {
+							val = fHi
+						}
+						dstRow[i] = byte(int32(val+fBias+0.5) - bias32)
+					}
+				}
+				return nil
+			})
+		}
+		if target.width == 2 {
+			return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+				for dy := start; dy < end; dy++ {
+					if (dy-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					y := yMin + dy
+					srcRow := source.float32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+					dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
+					dstRow := target.data[dstOff : dstOff+width*2]
+					_ = dstRow[width*2-1]
+					if bias32 == 0 {
+						for i, v := range srcRow {
+							val := v + fOff
+							if val < 0 {
+								val = 0
+							} else if val > fHi {
+								val = fHi
+							}
+							binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int32(val+0.5)))
+						}
+						continue
+					}
+					for i, v := range srcRow {
+						val := v + fOff
+						if val < fLo {
+							val = fLo
+						} else if val > fHi {
+							val = fHi
+						}
+						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int32(val+fBias+0.5)-bias32))
+					}
+				}
+				return nil
+			})
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			srcRow := source.float32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
+			for i, v := range srcRow {
+				val := v + fOff
+				if val < fLo {
+					val = fLo
+				} else if val > fHi {
+					val = fHi
+				}
+				target.setSample(bounds.Min.X+i, y, int64(int32(val+fBias+0.5)-bias32))
+			}
+		}
+		return nil
+	}
 	fLo, fHi, fOff := float64(lo), float64(hi), float64(offset)
+	bias64 := -lo
+	fBias := float64(bias64)
 	if target.width == 1 {
-		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, false, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 			for dy := start; dy < end; dy++ {
 				if (dy-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1302,18 +1419,33 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 				srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 				dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
 				_ = dstRow[width-1]
-				for i, v := range srcRow {
-					if math.Float64bits(v)&float64ExpMask == float64ExpMask {
-						return FormatError("nonfinite reconstructed sample")
+				if bias64 == 0 {
+					for i, v := range srcRow {
+						val := v + fOff
+						if val < 0 {
+							val = 0
+						} else if val > fHi {
+							val = fHi
+						}
+						dstRow[i] = byte(int64(val + 0.5))
 					}
-					dstRow[i] = byte(int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5)))
+					continue
+				}
+				for i, v := range srcRow {
+					val := v + fOff
+					if val < fLo {
+						val = fLo
+					} else if val > fHi {
+						val = fHi
+					}
+					dstRow[i] = byte(int64(val+fBias+0.5) - bias64)
 				}
 			}
 			return nil
 		})
 	}
 	if target.width == 2 {
-		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, false, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
 			for dy := start; dy < end; dy++ {
 				if (dy-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1325,11 +1457,26 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 				dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
 				dstRow := target.data[dstOff : dstOff+width*2]
 				_ = dstRow[width*2-1]
-				for i, v := range srcRow {
-					if math.Float64bits(v)&float64ExpMask == float64ExpMask {
-						return FormatError("nonfinite reconstructed sample")
+				if bias64 == 0 {
+					for i, v := range srcRow {
+						val := v + fOff
+						if val < 0 {
+							val = 0
+						} else if val > fHi {
+							val = fHi
+						}
+						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int64(val+0.5)))
 					}
-					binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int64(math.Floor(max(fLo, min(fHi, v+fOff))+0.5))))
+					continue
+				}
+				for i, v := range srcRow {
+					val := v + fOff
+					if val < fLo {
+						val = fLo
+					} else if val > fHi {
+						val = fHi
+					}
+					binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int64(val+fBias+0.5)-bias64))
 				}
 			}
 			return nil
@@ -1341,11 +1488,13 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 		}
 		srcRow := source.floats[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 		for i, v := range srcRow {
-			if math.Float64bits(v)&float64ExpMask == float64ExpMask {
-				return FormatError("nonfinite reconstructed sample")
+			val := v + fOff
+			if val < fLo {
+				val = fLo
+			} else if val > fHi {
+				val = fHi
 			}
-			value := int64(math.Floor(max(fLo, min(fHi, v+fOff)) + 0.5))
-			target.setSample(bounds.Min.X+i, y, value)
+			target.setSample(bounds.Min.X+i, y, int64(val+fBias+0.5)-bias64)
 		}
 	}
 	return nil
@@ -1400,6 +1549,10 @@ func (s *tileSamples) release() {
 		releaseInt32Slice(s.int32s)
 		s.int32s = nil
 	}
+	if s.float32s != nil {
+		releaseFloat32Slice(s.float32s)
+		s.float32s = nil
+	}
 	if s.integers != nil {
 		releaseInt64Slice(s.integers)
 		s.integers = nil
@@ -1438,9 +1591,9 @@ func canUseInt32Wavelet(layout *componentLayout, precision uint8) bool {
 }
 
 // reconstructComponent 解码瓦片分量的各子带并复用小波工作池执行逆小波变换
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, useInt32 是否使用32位样本缓冲, limits 可用资源限制, workers 并发上限, pool 可复用小波工作池
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, use32 是否使用32位样本缓冲, limits 可用资源限制, workers 并发上限, pool 可复用小波工作池
 // 返回: tileSamples 分量样本, error 错误信息
-func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, useInt32 bool, limits Limits, workers int, pool *waveletPool) (tileSamples, error) {
+func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, use32 bool, limits Limits, workers int, pool *waveletPool) (tileSamples, error) {
 	if err := ctx.Err(); err != nil {
 		return tileSamples{}, err
 	}
@@ -1457,7 +1610,7 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 		return tileSamples{}, err
 	}
 	elemBytes := uint64(8)
-	if layout.coding.reversible && useInt32 {
+	if use32 {
 		elemBytes = 4
 	}
 	memory, err := checkedProduct("wavelet memory", count, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
@@ -1472,26 +1625,30 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	available := limits.MaxMemoryBytes - memory
 	result.pooled = true
 	if layout.coding.reversible {
-		if useInt32 {
+		if use32 {
 			result.int32s = acquireInt32Slice(int(count), true)
 		} else {
 			result.integers = acquireInt64Slice(int(count), true)
 		}
+	} else if use32 {
+		result.float32s = acquireFloat32Slice(int(count), true)
 	} else {
 		result.floats = acquireFloat64Slice(int(count), true)
 	}
-	if err := loadComponentBands(ctx, source, layout, quant, precision, result, available, workers); err != nil {
+	if err := loadComponentBands(ctx, source, layout, quant, precision, result, available, workers, pool); err != nil {
 		result.release()
 		return tileSamples{}, err
 	}
 	waveletBudget := available + scratchSize*elemBytes
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
-		if useInt32 {
+		if use32 {
 			err = transformWavelet53WithPool(ctx, pool, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 		} else {
 			err = transformWavelet53WithPool(ctx, pool, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 		}
+	} else if use32 {
+		err = transformWavelet97F32WithPool(ctx, pool, result.float32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, waveletBudget, waveletWorkers)
 	} else {
 		err = transformWavelet97WithPool(ctx, pool, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
 	}
@@ -1502,10 +1659,10 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	return result, nil
 }
 
-// loadComponentBands 单次收集平坦码块任务并通过无锁工作池并行解码写回系数缓冲
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, memory 可用内存, workers 并发上限
+// loadComponentBands 单次收集平坦码块任务并复用持久化工作池并行解码写回系数缓冲
+// 入参: ctx Context, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, memory 可用内存, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: error 错误信息
-func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, memory uint64, workers int) error {
+func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, memory uint64, workers int, pool *waveletPool) error {
 	var work decodeWork
 	totalBlocks := 0
 	for _, resolution := range layout.resolutions {
@@ -1542,8 +1699,10 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 				}
 				bandPrec := band.maxPlanes - int(layout.roi)
 				for i := range band.blocks {
-					if err := ctx.Err(); err != nil {
-						return err
+					if i&63 == 63 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
 					}
 					block := &band.blocks[i]
 					if len(block.segments) == 0 || block.segments[0].retained == 0 {
@@ -1574,18 +1733,18 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 	reversible := layout.coding.reversible
 	style := layout.coding.style
 	roi := layout.roi
-	return work.runTasks(ctx, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
 		storeBlockCoefficients(decoded, task.block.bounds, task.bandBounds, task.xOffset, task.yOffset, stride, reversible, task.scale, result)
-		return wctx.Err()
+		return nil
 	})
 }
 
-// storeBlockCoefficients 按行位图与8字节显著位扫描将非零码块系数写回已清零的瓦片分量样本缓冲
+// storeBlockCoefficients 按行位图与4像素状态字聚合跳过零系数，将非零码块系数写回已清零的瓦片分量样本缓冲
 // 入参: decoded 已解码码块, blockBounds 码块边界, bandBounds 子带边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, stride 分量行跨度, reversible 是否可逆变换, scale 不可逆量化步长, result 目标样本缓冲
 func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Rectangle, xOffset, yOffset, stride int, reversible bool, scale float64, result tileSamples) {
 	if !decoded.hasSig {
@@ -1597,7 +1756,8 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 	}
 	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
 	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
-	flags, lowest := decoded.flags, decoded.lowest
+	states, lowest := decoded.states, decoded.lowest
+	stateStride := decoded.stateStride
 	rowWords := (bh + 63) >> 6
 	if reversible {
 		if result.int32s != nil {
@@ -1613,21 +1773,26 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							break
 						}
 						srcRow := y * bw
-						fRow := flags[srcRow : srcRow+bw]
+						sOff := (y+1)*stateStride + 1
+						sRow := states[sOff : sOff+bw]
 						mRow := mag32[srcRow : srcRow+bw]
 						lRow := lowest[srcRow : srcRow+bw]
 						dstOff := (dstBaseY+y)*stride + dstBaseX
 						dstRow := result.int32s[dstOff : dstOff+bw]
-						_ = fRow[bw-1]
+						_ = sRow[bw-1]
 						_ = mRow[bw-1]
 						_ = lRow[bw-1]
 						_ = dstRow[bw-1]
 						x := 0
-						for ; x+8 <= bw; x += 8 {
-							sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
-							for sig != 0 {
-								k := x + (bits.TrailingZeros64(sig) >> 3)
-								sig &= sig - 1
+						for ; x+4 <= bw; x += 4 {
+							if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+								continue
+							}
+							for k := x; k < x+4; k++ {
+								st := sRow[k]
+								if st&t1Sig == 0 {
+									continue
+								}
 								v := mRow[k]
 								if v == 0 {
 									continue
@@ -1636,15 +1801,15 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 									v |= uint32(1) << (low - 1)
 								}
 								val := int32(v)
-								if fRow[k]&blockNegative != 0 {
+								if st&t1Neg != 0 {
 									val = -val
 								}
 								dstRow[k] = val
 							}
 						}
 						for ; x < bw; x++ {
-							flag := fRow[x]
-							if flag&blockSignificant == 0 {
+							st := sRow[x]
+							if st&t1Sig == 0 {
 								continue
 							}
 							v := mRow[x]
@@ -1655,7 +1820,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 								v |= uint32(1) << (low - 1)
 							}
 							val := int32(v)
-							if flag&blockNegative != 0 {
+							if st&t1Neg != 0 {
 								val = -val
 							}
 							dstRow[x] = val
@@ -1675,17 +1840,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						break
 					}
 					srcRow := y * bw
-					fRow := flags[srcRow : srcRow+bw]
+					sOff := (y+1)*stateStride + 1
+					sRow := states[sOff : sOff+bw]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstOff := (dstBaseY+y)*stride + dstBaseX
 					dstRow := result.int32s[dstOff : dstOff+bw]
-					_ = fRow[bw-1]
+					_ = sRow[bw-1]
 					_ = mRow[bw-1]
 					_ = lRow[bw-1]
 					_ = dstRow[bw-1]
-					for x, flag := range fRow {
-						if flag&blockSignificant == 0 {
+					for x, st := range sRow {
+						if st&t1Sig == 0 {
 							continue
 						}
 						v := mRow[x]
@@ -1696,7 +1862,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							v |= uint64(1) << (low - 1)
 						}
 						val := int32(v)
-						if flag&blockNegative != 0 {
+						if st&t1Neg != 0 {
 							val = -val
 						}
 						dstRow[x] = val
@@ -1717,21 +1883,26 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						break
 					}
 					srcRow := y * bw
-					fRow := flags[srcRow : srcRow+bw]
+					sOff := (y+1)*stateStride + 1
+					sRow := states[sOff : sOff+bw]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstOff := (dstBaseY+y)*stride + dstBaseX
 					dstRow := result.integers[dstOff : dstOff+bw]
-					_ = fRow[bw-1]
+					_ = sRow[bw-1]
 					_ = mRow[bw-1]
 					_ = lRow[bw-1]
 					_ = dstRow[bw-1]
 					x := 0
-					for ; x+8 <= bw; x += 8 {
-						sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
-						for sig != 0 {
-							k := x + (bits.TrailingZeros64(sig) >> 3)
-							sig &= sig - 1
+					for ; x+4 <= bw; x += 4 {
+						if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+							continue
+						}
+						for k := x; k < x+4; k++ {
+							st := sRow[k]
+							if st&t1Sig == 0 {
+								continue
+							}
 							v := uint64(mRow[k])
 							if v == 0 {
 								continue
@@ -1740,15 +1911,15 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 								v |= uint64(1) << (low - 1)
 							}
 							val := int64(v)
-							if fRow[k]&blockNegative != 0 {
+							if st&t1Neg != 0 {
 								val = -val
 							}
 							dstRow[k] = val
 						}
 					}
 					for ; x < bw; x++ {
-						flag := fRow[x]
-						if flag&blockSignificant == 0 {
+						st := sRow[x]
+						if st&t1Sig == 0 {
 							continue
 						}
 						v := uint64(mRow[x])
@@ -1759,7 +1930,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							v |= uint64(1) << (low - 1)
 						}
 						val := int64(v)
-						if flag&blockNegative != 0 {
+						if st&t1Neg != 0 {
 							val = -val
 						}
 						dstRow[x] = val
@@ -1779,17 +1950,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					break
 				}
 				srcRow := y * bw
-				fRow := flags[srcRow : srcRow+bw]
+				sOff := (y+1)*stateStride + 1
+				sRow := states[sOff : sOff+bw]
 				mRow := mag64[srcRow : srcRow+bw]
 				lRow := lowest[srcRow : srcRow+bw]
 				dstOff := (dstBaseY+y)*stride + dstBaseX
 				dstRow := result.integers[dstOff : dstOff+bw]
-				_ = fRow[bw-1]
+				_ = sRow[bw-1]
 				_ = mRow[bw-1]
 				_ = lRow[bw-1]
 				_ = dstRow[bw-1]
-				for x, flag := range fRow {
-					if flag&blockSignificant == 0 {
+				for x, st := range sRow {
+					if st&t1Sig == 0 {
 						continue
 					}
 					v := mRow[x]
@@ -1800,7 +1972,109 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						v |= uint64(1) << (low - 1)
 					}
 					val := int64(v)
-					if flag&blockNegative != 0 {
+					if st&t1Neg != 0 {
+						val = -val
+					}
+					dstRow[x] = val
+				}
+			}
+		}
+		return
+	}
+	if result.float32s != nil {
+		if decoded.use32 {
+			mag32 := decoded.mag32
+			for word := range rowWords {
+				mask := decoded.rowSig[word]
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					y := word<<6 + bit
+					if y >= bh {
+						break
+					}
+					srcRow := y * bw
+					sOff := (y+1)*stateStride + 1
+					sRow := states[sOff : sOff+bw]
+					mRow := mag32[srcRow : srcRow+bw]
+					lRow := lowest[srcRow : srcRow+bw]
+					dstOff := (dstBaseY+y)*stride + dstBaseX
+					dstRow := result.float32s[dstOff : dstOff+bw]
+					_ = sRow[bw-1]
+					_ = mRow[bw-1]
+					_ = lRow[bw-1]
+					_ = dstRow[bw-1]
+					x := 0
+					for ; x+4 <= bw; x += 4 {
+						if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+							continue
+						}
+						for k := x; k < x+4; k++ {
+							st := sRow[k]
+							if st&t1Sig == 0 {
+								continue
+							}
+							v := mRow[k]
+							if v == 0 {
+								continue
+							}
+							val := float32((float64(v) + halfExpTable[lRow[k]]) * scale)
+							if st&t1Neg != 0 {
+								val = -val
+							}
+							dstRow[k] = val
+						}
+					}
+					for ; x < bw; x++ {
+						st := sRow[x]
+						if st&t1Sig == 0 {
+							continue
+						}
+						v := mRow[x]
+						if v == 0 {
+							continue
+						}
+						val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
+						if st&t1Neg != 0 {
+							val = -val
+						}
+						dstRow[x] = val
+					}
+				}
+			}
+			return
+		}
+		mag64 := decoded.magnitude
+		for word := range rowWords {
+			mask := decoded.rowSig[word]
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				y := word<<6 + bit
+				if y >= bh {
+					break
+				}
+				srcRow := y * bw
+				sOff := (y+1)*stateStride + 1
+				sRow := states[sOff : sOff+bw]
+				mRow := mag64[srcRow : srcRow+bw]
+				lRow := lowest[srcRow : srcRow+bw]
+				dstOff := (dstBaseY+y)*stride + dstBaseX
+				dstRow := result.float32s[dstOff : dstOff+bw]
+				_ = sRow[bw-1]
+				_ = mRow[bw-1]
+				_ = lRow[bw-1]
+				_ = dstRow[bw-1]
+				for x, st := range sRow {
+					if st&t1Sig == 0 {
+						continue
+					}
+					v := mRow[x]
+					if v == 0 {
+						continue
+					}
+					val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
+					if st&t1Neg != 0 {
 						val = -val
 					}
 					dstRow[x] = val
@@ -1821,35 +2095,40 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					break
 				}
 				srcRow := y * bw
-				fRow := flags[srcRow : srcRow+bw]
+				sOff := (y+1)*stateStride + 1
+				sRow := states[sOff : sOff+bw]
 				mRow := mag32[srcRow : srcRow+bw]
 				lRow := lowest[srcRow : srcRow+bw]
 				dstOff := (dstBaseY+y)*stride + dstBaseX
 				dstRow := result.floats[dstOff : dstOff+bw]
-				_ = fRow[bw-1]
+				_ = sRow[bw-1]
 				_ = mRow[bw-1]
 				_ = lRow[bw-1]
 				_ = dstRow[bw-1]
 				x := 0
-				for ; x+8 <= bw; x += 8 {
-					sig := binary.LittleEndian.Uint64(fRow[x:]) & blockSigMask64
-					for sig != 0 {
-						k := x + (bits.TrailingZeros64(sig) >> 3)
-						sig &= sig - 1
+				for ; x+4 <= bw; x += 4 {
+					if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+						continue
+					}
+					for k := x; k < x+4; k++ {
+						st := sRow[k]
+						if st&t1Sig == 0 {
+							continue
+						}
 						v := mRow[k]
 						if v == 0 {
 							continue
 						}
 						val := (float64(v) + halfExpTable[lRow[k]]) * scale
-						if fRow[k]&blockNegative != 0 {
+						if st&t1Neg != 0 {
 							val = -val
 						}
 						dstRow[k] = val
 					}
 				}
 				for ; x < bw; x++ {
-					flag := fRow[x]
-					if flag&blockSignificant == 0 {
+					st := sRow[x]
+					if st&t1Sig == 0 {
 						continue
 					}
 					v := mRow[x]
@@ -1857,7 +2136,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						continue
 					}
 					val := (float64(v) + halfExpTable[lRow[x]]) * scale
-					if flag&blockNegative != 0 {
+					if st&t1Neg != 0 {
 						val = -val
 					}
 					dstRow[x] = val
@@ -1877,17 +2156,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 				break
 			}
 			srcRow := y * bw
-			fRow := flags[srcRow : srcRow+bw]
+			sOff := (y+1)*stateStride + 1
+			sRow := states[sOff : sOff+bw]
 			mRow := mag64[srcRow : srcRow+bw]
 			lRow := lowest[srcRow : srcRow+bw]
 			dstOff := (dstBaseY+y)*stride + dstBaseX
 			dstRow := result.floats[dstOff : dstOff+bw]
-			_ = fRow[bw-1]
+			_ = sRow[bw-1]
 			_ = mRow[bw-1]
 			_ = lRow[bw-1]
 			_ = dstRow[bw-1]
-			for x, flag := range fRow {
-				if flag&blockSignificant == 0 {
+			for x, st := range sRow {
+				if st&t1Sig == 0 {
 					continue
 				}
 				v := mRow[x]
@@ -1895,7 +2175,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					continue
 				}
 				val := (float64(v) + halfExpTable[lRow[x]]) * scale
-				if flag&blockNegative != 0 {
+				if st&t1Neg != 0 {
 					val = -val
 				}
 				dstRow[x] = val

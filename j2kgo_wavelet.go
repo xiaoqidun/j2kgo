@@ -31,9 +31,9 @@ const (
 	invLiftScale = 1.0 / liftScale
 )
 
-// 小波垂直列分块宽度及启用并行的最小样本数
+// 小波垂直列分块最大宽度及启用并行的最小样本数
 const (
-	waveletColStrip        = 8
+	waveletColStrip        = 64
 	waveletParallelSamples = 16384
 )
 
@@ -46,7 +46,7 @@ const (
 
 // waveletSample 小波变换样本类型
 type waveletSample interface {
-	int32 | int64 | float64
+	int32 | int64 | float32 | float64
 }
 
 // waveletPhaseTask 描述持久化小波工作Goroutine单阶段执行的上下文与区间
@@ -57,24 +57,30 @@ type waveletPhaseTask struct {
 	end   int
 }
 
-// waveletPool 复用单一持久化工作Goroutine组跨瓦片与分量执行多级小波变换
+// waveletPool 复用单一持久化工作Goroutine组跨瓦片与分量执行小波、颜色变换与T1码块任务
 type waveletPool struct {
-	ch       []chan waveletPhaseTask
-	wg       sync.WaitGroup
-	done     sync.WaitGroup
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	firstErr error
+	ch         []chan waveletPhaseTask
+	scratches  []*blockScratch
+	wg         sync.WaitGroup
+	done       sync.WaitGroup
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	firstErr   error
+	panicked   bool
+	panicValue any
 }
 
-// newWaveletPool 启动固定数量的持久化小波工作Goroutine，并发不足2时返回nil
+// newWaveletPool 启动固定数量的持久化工作Goroutine，并发不足2时返回nil
 // 入参: workers 总并发数（含调用Goroutine）
 // 返回: *waveletPool 持久化工作池
 func newWaveletPool(workers int) *waveletPool {
 	if workers <= 1 {
 		return nil
 	}
-	p := &waveletPool{ch: make([]chan waveletPhaseTask, workers-1)}
+	p := &waveletPool{
+		ch:        make([]chan waveletPhaseTask, workers-1),
+		scratches: make([]*blockScratch, workers),
+	}
 	for i := range p.ch {
 		ch := make(chan waveletPhaseTask, 1)
 		p.ch[i] = ch
@@ -83,21 +89,58 @@ func newWaveletPool(workers int) *waveletPool {
 		go func() {
 			defer p.done.Done()
 			for task := range ch {
-				if err := task.fn(task.ctx, id, task.start, task.end); err != nil {
-					p.mu.Lock()
-					if p.firstErr == nil {
-						p.firstErr = err
-						if p.cancel != nil {
-							p.cancel()
-						}
-					}
-					p.mu.Unlock()
-				}
-				p.wg.Done()
+				p.runWorkerTask(id, task)
 			}
 		}()
 	}
 	return p
+}
+
+// runWorkerTask 在后台工作Goroutine中执行单个阶段任务并安全捕获panic
+// 入参: id 工作槽编号, task 阶段任务
+func (p *waveletPool) runWorkerTask(id int, task waveletPhaseTask) {
+	finished := false
+	defer func() {
+		if !finished {
+			value := recover()
+			p.mu.Lock()
+			if !p.panicked {
+				p.panicked, p.panicValue = true, value
+				if p.cancel != nil {
+					p.cancel()
+				}
+			}
+			p.mu.Unlock()
+		}
+		p.wg.Done()
+	}()
+	if err := task.fn(task.ctx, id, task.start, task.end); err != nil {
+		p.mu.Lock()
+		if p.firstErr == nil {
+			p.firstErr = err
+			if p.cancel != nil {
+				p.cancel()
+			}
+		}
+		p.mu.Unlock()
+	}
+	finished = true
+}
+
+// scratchFor 返回指定工作槽专属的持久化码块工作缓冲，按需扩展内部码块容量
+// 入参: id 工作槽编号, blockSize 所需码块样本数
+// 返回: *blockScratch 工作复用缓冲
+func (p *waveletPool) scratchFor(id, blockSize int) *blockScratch {
+	s := p.scratches[id]
+	if s == nil {
+		s = acquireBlockScratch(blockSize)
+		p.scratches[id] = s
+		return s
+	}
+	if blockSize > 0 && blockSize <= 4096 && (s.block == nil || cap(s.block.mag32) < 4096) {
+		s.block = newBlockBuffer(4096)
+	}
+	return s
 }
 
 // capacity 返回工作池支持的总并发数（含调用Goroutine）
@@ -109,7 +152,7 @@ func (p *waveletPool) capacity() int {
 	return len(p.ch) + 1
 }
 
-// dispatch 在当前阶段分发区间给持久化工作Goroutine，出错时取消其余分支并等待全部完成
+// dispatch 在当前阶段分发区间给持久化工作Goroutine，出错或panic时取消其余分支并等待全部完成
 // 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
 // 返回: error 错误信息
 func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
@@ -120,6 +163,8 @@ func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(c
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p.firstErr = nil
+	p.panicked = false
+	p.panicValue = nil
 	p.cancel = cancel
 	base, rem := count/n, count%n
 	first := base
@@ -137,20 +182,53 @@ func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(c
 		pos = end
 		p.ch[id-1] <- waveletPhaseTask{ctx: child, fn: fn, start: start, end: end}
 	}
-	if err := fn(child, 0, 0, first); err != nil {
-		p.mu.Lock()
-		if p.firstErr == nil {
-			p.firstErr = err
-			cancel()
+	func() {
+		finished := false
+		defer func() {
+			if !finished {
+				value := recover()
+				p.mu.Lock()
+				if !p.panicked {
+					p.panicked, p.panicValue = true, value
+					cancel()
+				}
+				p.mu.Unlock()
+			}
+		}()
+		if err := fn(child, 0, 0, first); err != nil {
+			p.mu.Lock()
+			if p.firstErr == nil {
+				p.firstErr = err
+				cancel()
+			}
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
-	}
+		finished = true
+	}()
 	p.wg.Wait()
 	p.cancel = nil
+	if p.panicked {
+		val := p.panicValue
+		p.panicked = false
+		p.panicValue = nil
+		panic(val)
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return p.firstErr
+}
+
+// dispatchWorkers 唤醒指定数量的持久化工作Goroutine执行动态负载均衡任务，零Goroutine创建开销
+// 入参: ctx Context, active 参与并发数, fn 按工作槽编号执行的任务函数
+// 返回: error 错误信息
+func (p *waveletPool) dispatchWorkers(ctx context.Context, active int, fn func(context.Context, int) error) error {
+	if active <= 1 || p == nil {
+		return fn(ctx, 0)
+	}
+	return p.dispatch(ctx, active, active, func(wctx context.Context, id, _, _ int) error {
+		return fn(wctx, id)
+	})
 }
 
 // dispatchPure 在无内部业务错误的纯计算阶段分发区间，避免每阶段分配派生Context
@@ -162,6 +240,8 @@ func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn fu
 	}
 	n := min(active, count, len(p.ch)+1)
 	p.firstErr = nil
+	p.panicked = false
+	p.panicValue = nil
 	p.cancel = nil
 	base, rem := count/n, count%n
 	first := base
@@ -179,21 +259,41 @@ func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn fu
 		pos = end
 		p.ch[id-1] <- waveletPhaseTask{ctx: ctx, fn: fn, start: start, end: end}
 	}
-	if err := fn(ctx, 0, 0, first); err != nil {
-		p.mu.Lock()
-		if p.firstErr == nil {
-			p.firstErr = err
+	func() {
+		finished := false
+		defer func() {
+			if !finished {
+				value := recover()
+				p.mu.Lock()
+				if !p.panicked {
+					p.panicked, p.panicValue = true, value
+				}
+				p.mu.Unlock()
+			}
+		}()
+		if err := fn(ctx, 0, 0, first); err != nil {
+			p.mu.Lock()
+			if p.firstErr == nil {
+				p.firstErr = err
+			}
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
-	}
+		finished = true
+	}()
 	p.wg.Wait()
+	if p.panicked {
+		val := p.panicValue
+		p.panicked = false
+		p.panicValue = nil
+		panic(val)
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return p.firstErr
 }
 
-// close 关闭全部持久化工作Goroutine并等待其退出
+// close 关闭全部持久化工作Goroutine并归还所有工作槽缓冲
 func (p *waveletPool) close() {
 	if p == nil {
 		return
@@ -202,6 +302,12 @@ func (p *waveletPool) close() {
 		close(ch)
 	}
 	p.done.Wait()
+	for i, s := range p.scratches {
+		if s != nil {
+			releaseBlockScratch(s)
+			p.scratches[i] = nil
+		}
+	}
 }
 
 // wavelet53Inverse 执行单轴5/3融合提升逆变换，保留交错顺序
@@ -461,6 +567,506 @@ func lift97PairInto(dst, src []float64, parityFirst int, f1, f2 float64) {
 	}
 }
 
+// wavelet97InverseF32 执行单轴float32 9/7融合提升逆变换，显式禁止FMA保证跨架构一致
+// 入参: values 样本, origin 轴起点
+func wavelet97InverseF32(values []float32, origin int) {
+	n := len(values)
+	if n < 2 {
+		if n == 1 && origin&1 != 0 {
+			values[0] *= 0.5
+		}
+		return
+	}
+	even := origin & 1
+	_ = values[n-1]
+	if even == 0 {
+		for i := 0; i < n-1; i += 2 {
+			values[i] *= liftScale32
+			values[i+1] *= invLiftScale32
+		}
+		if n&1 != 0 {
+			values[n-1] *= liftScale32
+		}
+	} else {
+		for i := 0; i < n-1; i += 2 {
+			values[i] *= invLiftScale32
+			values[i+1] *= liftScale32
+		}
+		if n&1 != 0 {
+			values[n-1] *= invLiftScale32
+		}
+	}
+	lift97PairIntoF32(values, values, even, -liftDelta32, -liftGamma32)
+	lift97PairIntoF32(values, values, even, -liftBeta32, -liftAlpha32)
+}
+
+// lift97PairIntoF32 单遍融合连续两轮float32 9/7提升并写入目标缓冲，支持原位或异地输出
+// 入参: dst 输出缓冲, src 输入样本, parityFirst 首轮提升下标奇偶性, f1 首轮提升系数, f2 次轮提升系数
+func lift97PairIntoF32(dst, src []float32, parityFirst int, f1, f2 float32) {
+	last := len(src) - 1
+	_ = src[last]
+	_ = dst[last]
+	if parityFirst == 0 {
+		ePrev := src[0] + float32(f1*(src[1]+src[1]))
+		dst[0] = ePrev
+		for i := 2; i < last; i += 2 {
+			o := src[i-1]
+			eCur := src[i] + float32(f1*(o+src[i+1]))
+			dst[i] = eCur
+			dst[i-1] = o + float32(f2*(ePrev+eCur))
+			ePrev = eCur
+		}
+		if last&1 == 0 {
+			o := src[last-1]
+			eCur := src[last] + float32(f1*(o+o))
+			dst[last] = eCur
+			dst[last-1] = o + float32(f2*(ePrev+eCur))
+		} else {
+			dst[last] = src[last] + float32(f2*(ePrev+ePrev))
+		}
+		return
+	}
+	if last == 1 {
+		o0 := src[1] + float32(f1*(src[0]+src[0]))
+		dst[1] = o0
+		dst[0] = src[0] + float32(f2*(o0+o0))
+		return
+	}
+	oPrev := src[1] + float32(f1*(src[0]+src[2]))
+	dst[1] = oPrev
+	dst[0] = src[0] + float32(f2*(oPrev+oPrev))
+	for i := 3; i < last; i += 2 {
+		e := src[i-1]
+		oCur := src[i] + float32(f1*(e+src[i+1]))
+		dst[i] = oCur
+		dst[i-1] = e + float32(f2*(oPrev+oCur))
+		oPrev = oCur
+	}
+	if last&1 == 1 {
+		e := src[last-1]
+		oCur := src[last] + float32(f1*(e+e))
+		dst[last] = oCur
+		dst[last-1] = e + float32(f2*(oPrev+oCur))
+	} else {
+		dst[last] = src[last] + float32(f2*(oPrev+oPrev))
+	}
+}
+
+// waveletUnpackScale97F32 单遍完成float32 9/7逆变换的解交错与归一化缩放
+// 入参: dst 缩放后的交错输出缓冲, src 分区输入样本, origin 轴起点
+func waveletUnpackScale97F32(dst, src []float32, origin int) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	even := origin & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	lo, hi := src[:lowCount], src[lowCount:]
+	_ = dst[n-1]
+	if even == 0 {
+		if highCount > 0 {
+			_ = lo[highCount-1]
+			_ = hi[highCount-1]
+			for j := range highCount {
+				dst[2*j] = lo[j] * liftScale32
+				dst[2*j+1] = hi[j] * invLiftScale32
+			}
+		}
+		if lowCount > highCount {
+			dst[n-1] = lo[highCount] * liftScale32
+		}
+		return
+	}
+	if lowCount > 0 {
+		_ = lo[lowCount-1]
+		_ = hi[lowCount-1]
+		for j := range lowCount {
+			dst[2*j] = hi[j] * invLiftScale32
+			dst[2*j+1] = lo[j] * liftScale32
+		}
+	}
+	if highCount > lowCount {
+		dst[n-1] = hi[lowCount] * invLiftScale32
+	}
+}
+
+// liftCols53InverseI32 行主序原地执行int32垂直5/3单趟融合逆提升，通过SIMD按行向量化
+// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, originY 纵轴起点
+func liftCols53InverseI32(data []int32, stride, w, h, originY int) {
+	if w == 0 || h == 0 {
+		return
+	}
+	if h == 1 {
+		if originY&1 != 0 {
+			row := data[:w]
+			for x := range row {
+				row[x] >>= 1
+			}
+		}
+		return
+	}
+	last := h - 1
+	if originY&1 == 0 {
+		simdLift53InvPredictRowI32(data[:w], data[stride:stride+w], data[stride:stride+w])
+		for y := 2; y < last; y += 2 {
+			rPrev := data[(y-2)*stride : (y-2)*stride+w]
+			rOdd := data[(y-1)*stride : (y-1)*stride+w]
+			rCur := data[y*stride : y*stride+w]
+			rNext := data[(y+1)*stride : (y+1)*stride+w]
+			simdLift53InvPredictRowI32(rCur, rOdd, rNext)
+			simdLift53InvUpdateRowI32(rOdd, rPrev, rCur)
+		}
+		if last&1 == 0 {
+			rPrev := data[(last-2)*stride : (last-2)*stride+w]
+			rOdd := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift53InvPredictRowI32(rLast, rOdd, rOdd)
+			simdLift53InvUpdateRowI32(rOdd, rPrev, rLast)
+		} else {
+			rPrev := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift53InvUpdateRowI32(rLast, rPrev, rPrev)
+		}
+		return
+	}
+	if last == 1 {
+		r0 := data[:w]
+		r1 := data[stride : stride+w]
+		simdLift53InvPredictRowI32(r1, r0, r0)
+		simdLift53InvUpdateRowI32(r0, r1, r1)
+		return
+	}
+	r0 := data[:w]
+	r1 := data[stride : stride+w]
+	r2 := data[2*stride : 2*stride+w]
+	simdLift53InvPredictRowI32(r1, r0, r2)
+	simdLift53InvUpdateRowI32(r0, r1, r1)
+	for y := 3; y < last; y += 2 {
+		rPrev := data[(y-2)*stride : (y-2)*stride+w]
+		rEven := data[(y-1)*stride : (y-1)*stride+w]
+		rCur := data[y*stride : y*stride+w]
+		rNext := data[(y+1)*stride : (y+1)*stride+w]
+		simdLift53InvPredictRowI32(rCur, rEven, rNext)
+		simdLift53InvUpdateRowI32(rEven, rPrev, rCur)
+	}
+	if last&1 == 1 {
+		rPrev := data[(last-2)*stride : (last-2)*stride+w]
+		rEven := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift53InvPredictRowI32(rLast, rEven, rEven)
+		simdLift53InvUpdateRowI32(rEven, rPrev, rLast)
+	} else {
+		rPrev := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift53InvUpdateRowI32(rLast, rPrev, rPrev)
+	}
+}
+
+// liftCols53ForwardI32 行主序原地执行int32垂直5/3单趟融合正提升，通过SIMD按行向量化
+// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, originY 纵轴起点
+func liftCols53ForwardI32(data []int32, stride, w, h, originY int) {
+	if w == 0 || h == 0 {
+		return
+	}
+	if h == 1 {
+		if originY&1 != 0 {
+			row := data[:w]
+			for x := range row {
+				row[x] <<= 1
+			}
+		}
+		return
+	}
+	last := h - 1
+	if originY&1 != 0 {
+		simdLift53FwdPredictRowI32(data[:w], data[stride:stride+w], data[stride:stride+w])
+		for y := 2; y < last; y += 2 {
+			rPrev := data[(y-2)*stride : (y-2)*stride+w]
+			rOdd := data[(y-1)*stride : (y-1)*stride+w]
+			rCur := data[y*stride : y*stride+w]
+			rNext := data[(y+1)*stride : (y+1)*stride+w]
+			simdLift53FwdPredictRowI32(rCur, rOdd, rNext)
+			simdLift53FwdUpdateRowI32(rOdd, rPrev, rCur)
+		}
+		if last&1 == 0 {
+			rPrev := data[(last-2)*stride : (last-2)*stride+w]
+			rOdd := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift53FwdPredictRowI32(rLast, rOdd, rOdd)
+			simdLift53FwdUpdateRowI32(rOdd, rPrev, rLast)
+		} else {
+			rPrev := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift53FwdUpdateRowI32(rLast, rPrev, rPrev)
+		}
+		return
+	}
+	if last == 1 {
+		r0 := data[:w]
+		r1 := data[stride : stride+w]
+		simdLift53FwdPredictRowI32(r1, r0, r0)
+		simdLift53FwdUpdateRowI32(r0, r1, r1)
+		return
+	}
+	r0 := data[:w]
+	r1 := data[stride : stride+w]
+	r2 := data[2*stride : 2*stride+w]
+	simdLift53FwdPredictRowI32(r1, r0, r2)
+	simdLift53FwdUpdateRowI32(r0, r1, r1)
+	for y := 3; y < last; y += 2 {
+		rPrev := data[(y-2)*stride : (y-2)*stride+w]
+		rEven := data[(y-1)*stride : (y-1)*stride+w]
+		rCur := data[y*stride : y*stride+w]
+		rNext := data[(y+1)*stride : (y+1)*stride+w]
+		simdLift53FwdPredictRowI32(rCur, rEven, rNext)
+		simdLift53FwdUpdateRowI32(rEven, rPrev, rCur)
+	}
+	if last&1 == 1 {
+		rPrev := data[(last-2)*stride : (last-2)*stride+w]
+		rEven := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift53FwdPredictRowI32(rLast, rEven, rEven)
+		simdLift53FwdUpdateRowI32(rEven, rPrev, rLast)
+	} else {
+		rPrev := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift53FwdUpdateRowI32(rLast, rPrev, rPrev)
+	}
+}
+
+// liftCols53RowMajorI64 行主序原地执行int64垂直5/3单趟融合提升
+// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, originY 纵轴起点, inverse 是否逆变换
+func liftCols53RowMajorI64(data []int64, stride, w, h, originY int, inverse bool) {
+	if w == 0 || h == 0 {
+		return
+	}
+	if h == 1 {
+		if originY&1 != 0 {
+			row := data[:w]
+			if inverse {
+				for x := range row {
+					row[x] >>= 1
+				}
+			} else {
+				for x := range row {
+					row[x] <<= 1
+				}
+			}
+		}
+		return
+	}
+	last := h - 1
+	predInv := func(dst, a, b []int64) {
+		_ = a[w-1]
+		_ = b[w-1]
+		for x := range w {
+			dst[x] -= (a[x] + b[x] + 2) >> 2
+		}
+	}
+	updInv := func(dst, a, b []int64) {
+		_ = a[w-1]
+		_ = b[w-1]
+		for x := range w {
+			dst[x] += (a[x] + b[x]) >> 1
+		}
+	}
+	predFwd := func(dst, a, b []int64) {
+		_ = a[w-1]
+		_ = b[w-1]
+		for x := range w {
+			dst[x] -= (a[x] + b[x]) >> 1
+		}
+	}
+	updFwd := func(dst, a, b []int64) {
+		_ = a[w-1]
+		_ = b[w-1]
+		for x := range w {
+			dst[x] += (a[x] + b[x] + 2) >> 2
+		}
+	}
+	firstZero := originY&1 == 0
+	step1, step2 := predInv, updInv
+	if !inverse {
+		firstZero = !firstZero
+		step1, step2 = predFwd, updFwd
+	}
+	if firstZero {
+		step1(data[:w], data[stride:stride+w], data[stride:stride+w])
+		for y := 2; y < last; y += 2 {
+			rPrev := data[(y-2)*stride : (y-2)*stride+w]
+			rOdd := data[(y-1)*stride : (y-1)*stride+w]
+			rCur := data[y*stride : y*stride+w]
+			rNext := data[(y+1)*stride : (y+1)*stride+w]
+			step1(rCur, rOdd, rNext)
+			step2(rOdd, rPrev, rCur)
+		}
+		if last&1 == 0 {
+			rPrev := data[(last-2)*stride : (last-2)*stride+w]
+			rOdd := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			step1(rLast, rOdd, rOdd)
+			step2(rOdd, rPrev, rLast)
+		} else {
+			rPrev := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			step2(rLast, rPrev, rPrev)
+		}
+		return
+	}
+	if last == 1 {
+		r0 := data[:w]
+		r1 := data[stride : stride+w]
+		step1(r1, r0, r0)
+		step2(r0, r1, r1)
+		return
+	}
+	r0 := data[:w]
+	r1 := data[stride : stride+w]
+	r2 := data[2*stride : 2*stride+w]
+	step1(r1, r0, r2)
+	step2(r0, r1, r1)
+	for y := 3; y < last; y += 2 {
+		rPrev := data[(y-2)*stride : (y-2)*stride+w]
+		rEven := data[(y-1)*stride : (y-1)*stride+w]
+		rCur := data[y*stride : y*stride+w]
+		rNext := data[(y+1)*stride : (y+1)*stride+w]
+		step1(rCur, rEven, rNext)
+		step2(rEven, rPrev, rCur)
+	}
+	if last&1 == 1 {
+		rPrev := data[(last-2)*stride : (last-2)*stride+w]
+		rEven := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		step1(rLast, rEven, rEven)
+		step2(rEven, rPrev, rLast)
+	} else {
+		rPrev := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		step2(rLast, rPrev, rPrev)
+	}
+}
+
+// liftCols97PairF32 行主序原地单趟融合执行两轮float32垂直9/7提升，通过SIMD按行向量化
+// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, parityFirst 首轮奇偶性, f1 首轮系数, f2 次轮系数
+func liftCols97PairF32(data []float32, stride, w, h, parityFirst int, f1, f2 float32) {
+	last := h - 1
+	if parityFirst == 0 {
+		simdLift97RowF32(data[:w], data[stride:stride+w], data[stride:stride+w], f1)
+		for y := 2; y < last; y += 2 {
+			rPrev := data[(y-2)*stride : (y-2)*stride+w]
+			rOdd := data[(y-1)*stride : (y-1)*stride+w]
+			rCur := data[y*stride : y*stride+w]
+			rNext := data[(y+1)*stride : (y+1)*stride+w]
+			simdLift97RowF32(rCur, rOdd, rNext, f1)
+			simdLift97RowF32(rOdd, rPrev, rCur, f2)
+		}
+		if last&1 == 0 {
+			rPrev := data[(last-2)*stride : (last-2)*stride+w]
+			rOdd := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift97RowF32(rLast, rOdd, rOdd, f1)
+			simdLift97RowF32(rOdd, rPrev, rLast, f2)
+		} else {
+			rPrev := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift97RowF32(rLast, rPrev, rPrev, f2)
+		}
+		return
+	}
+	if last == 1 {
+		r0 := data[:w]
+		r1 := data[stride : stride+w]
+		simdLift97RowF32(r1, r0, r0, f1)
+		simdLift97RowF32(r0, r1, r1, f2)
+		return
+	}
+	r0 := data[:w]
+	r1 := data[stride : stride+w]
+	r2 := data[2*stride : 2*stride+w]
+	simdLift97RowF32(r1, r0, r2, f1)
+	simdLift97RowF32(r0, r1, r1, f2)
+	for y := 3; y < last; y += 2 {
+		rPrev := data[(y-2)*stride : (y-2)*stride+w]
+		rEven := data[(y-1)*stride : (y-1)*stride+w]
+		rCur := data[y*stride : y*stride+w]
+		rNext := data[(y+1)*stride : (y+1)*stride+w]
+		simdLift97RowF32(rCur, rEven, rNext, f1)
+		simdLift97RowF32(rEven, rPrev, rCur, f2)
+	}
+	if last&1 == 1 {
+		rPrev := data[(last-2)*stride : (last-2)*stride+w]
+		rEven := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift97RowF32(rLast, rEven, rEven, f1)
+		simdLift97RowF32(rEven, rPrev, rLast, f2)
+	} else {
+		rPrev := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift97RowF32(rLast, rPrev, rPrev, f2)
+	}
+}
+
+// liftCols97PairF64 行主序原地单趟融合执行两轮float64垂直9/7提升，通过SIMD按行向量化
+// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, parityFirst 首轮奇偶性, f1 首轮系数, f2 次轮系数
+func liftCols97PairF64(data []float64, stride, w, h, parityFirst int, f1, f2 float64) {
+	last := h - 1
+	if parityFirst == 0 {
+		simdLift97RowF64(data[:w], data[stride:stride+w], data[stride:stride+w], f1)
+		for y := 2; y < last; y += 2 {
+			rPrev := data[(y-2)*stride : (y-2)*stride+w]
+			rOdd := data[(y-1)*stride : (y-1)*stride+w]
+			rCur := data[y*stride : y*stride+w]
+			rNext := data[(y+1)*stride : (y+1)*stride+w]
+			simdLift97RowF64(rCur, rOdd, rNext, f1)
+			simdLift97RowF64(rOdd, rPrev, rCur, f2)
+		}
+		if last&1 == 0 {
+			rPrev := data[(last-2)*stride : (last-2)*stride+w]
+			rOdd := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift97RowF64(rLast, rOdd, rOdd, f1)
+			simdLift97RowF64(rOdd, rPrev, rLast, f2)
+		} else {
+			rPrev := data[(last-1)*stride : (last-1)*stride+w]
+			rLast := data[last*stride : last*stride+w]
+			simdLift97RowF64(rLast, rPrev, rPrev, f2)
+		}
+		return
+	}
+	if last == 1 {
+		r0 := data[:w]
+		r1 := data[stride : stride+w]
+		simdLift97RowF64(r1, r0, r0, f1)
+		simdLift97RowF64(r0, r1, r1, f2)
+		return
+	}
+	r0 := data[:w]
+	r1 := data[stride : stride+w]
+	r2 := data[2*stride : 2*stride+w]
+	simdLift97RowF64(r1, r0, r2, f1)
+	simdLift97RowF64(r0, r1, r1, f2)
+	for y := 3; y < last; y += 2 {
+		rPrev := data[(y-2)*stride : (y-2)*stride+w]
+		rEven := data[(y-1)*stride : (y-1)*stride+w]
+		rCur := data[y*stride : y*stride+w]
+		rNext := data[(y+1)*stride : (y+1)*stride+w]
+		simdLift97RowF64(rCur, rEven, rNext, f1)
+		simdLift97RowF64(rEven, rPrev, rCur, f2)
+	}
+	if last&1 == 1 {
+		rPrev := data[(last-2)*stride : (last-2)*stride+w]
+		rEven := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift97RowF64(rLast, rEven, rEven, f1)
+		simdLift97RowF64(rEven, rPrev, rLast, f2)
+	} else {
+		rPrev := data[(last-1)*stride : (last-1)*stride+w]
+		rLast := data[last*stride : last*stride+w]
+		simdLift97RowF64(rLast, rPrev, rPrev, f2)
+	}
+}
+
 // waveletUnpack 将低频在前的分区排列解交错写入目标缓冲
 // 入参: dst 交错输出缓冲, src 分区输入样本, origin 轴起点
 func waveletUnpack[T waveletSample](dst, src []T, origin int) {
@@ -617,9 +1223,9 @@ func waveletRepackScale97(dst, src []float64, origin int) {
 	}
 }
 
-// planWavelet 校验几何参数与内存预算，计算工作并发数、列分块宽度和各分解级边界
+// planWavelet 校验几何参数与内存预算，计算工作并发数、行主序分块宽度和各分解级边界
 // 入参: dataLen 样本切片长度, stride 行跨度, bounds 分量边界, levels 分解级数, elemBytes 单元素字节数, budget 可用工作内存字节数, workers 并发上限
-// 返回: int 并发数, int 列分块宽度, int 单Goroutine缓冲元素数, [33]image.Rectangle 各级边界, error 错误信息
+// 返回: int 并发数, int 行主序分块列数, int 单Goroutine缓冲元素数, [33]image.Rectangle 各级边界, error 错误信息
 func planWavelet(dataLen, stride int, bounds image.Rectangle, levels int, elemBytes, budget uint64, workers int) (int, int, int, [33]image.Rectangle, error) {
 	var stages [33]image.Rectangle
 	w, h := bounds.Dx(), bounds.Dy()
@@ -641,23 +1247,25 @@ func planWavelet(dataLen, stride int, bounds image.Rectangle, levels int, elemBy
 	}
 	nWorkers := 1
 	if workers > 1 && uint64(w)*uint64(h) >= waveletParallelSamples {
-		nWorkers = workers
+		nWorkers = min(workers, max(1, w/64))
 	}
 	strip := min(waveletColStrip, w)
-	colStride := h
-	if strip > 1 {
-		colStride = h | 1
+	perWorker := max(w, strip*h)
+	workLimit := min(budget, max(uint64(w)*uint64(h)*elemBytes/2, uint64(max(w, h))*2*elemBytes))
+	for strip > 16 && uint64(nWorkers)*uint64(perWorker)*elemBytes > workLimit {
+		strip >>= 1
+		perWorker = max(w, strip*h)
 	}
-	perWorker := max(w, strip*colStride)
+	for strip > 8 && uint64(nWorkers)*uint64(perWorker)*elemBytes > budget {
+		strip >>= 1
+		perWorker = max(w, strip*h)
+	}
 	if nWorkers > 1 && uint64(nWorkers)*uint64(perWorker)*elemBytes > budget {
 		nWorkers = max(1, int(budget/(uint64(perWorker)*elemBytes)))
 	}
 	if nWorkers == 1 && uint64(perWorker)*elemBytes > budget {
-		strip = max(1, int((budget/elemBytes)/uint64(h|1)))
-		if strip == 1 {
-			colStride = h
-		}
-		perWorker = max(w, strip*colStride)
+		strip = max(1, int((budget/elemBytes)/uint64(h)))
+		perWorker = max(w, strip*h)
 	}
 	stages[0] = bounds
 	for i := 1; i <= levels; i++ {
@@ -717,13 +1325,6 @@ func transformWavelet53WithPool[T int32 | int64](ctx context.Context, pool *wave
 	return nil
 }
 
-// transformWavelet97 使用静态特化9/7提升路径执行二维多级变换
-// 入参: ctx Context, data 样本, stride 行跨度, bounds 分量边界, levels 分解级数, inverse 是否逆变换, budget 可用工作内存字节数, workers 并发上限
-// 返回: error 错误信息
-func transformWavelet97(ctx context.Context, data []float64, stride int, bounds image.Rectangle, levels int, inverse bool, budget uint64, workers int) error {
-	return transformWavelet97WithPool(ctx, nil, data, stride, bounds, levels, inverse, budget, workers)
-}
-
 // transformWavelet97WithPool 使用可复用工作池与融合9/7提升路径执行二维多级变换
 // 入参: ctx Context, pool 外部持久化工作池，nil时按需局部创建, data 样本, stride 行跨度, bounds 分量边界, levels 分解级数, inverse 是否逆变换, budget 可用工作内存字节数, workers 并发上限
 // 返回: error 错误信息
@@ -768,6 +1369,44 @@ func transformWavelet97WithPool(ctx context.Context, pool *waveletPool, data []f
 			return err
 		}
 		if err := waveletRows97(ctx, pool, data, stride, b, false, workBuf, perWorker, stageWorkers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// transformWavelet97F32WithPool 使用可复用工作池与行主序SIMD执行float32二维多级9/7逆变换
+// 入参: ctx Context, pool 外部持久化工作池，nil时按需局部创建, data 样本, stride 行跨度, bounds 分量边界, levels 分解级数, budget 可用工作内存字节数, workers 并发上限
+// 返回: error 错误信息
+func transformWavelet97F32WithPool(ctx context.Context, pool *waveletPool, data []float32, stride int, bounds image.Rectangle, levels int, budget uint64, workers int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nWorkers, strip, perWorker, stages, err := planWavelet(len(data), stride, bounds, levels, 4, budget, workers)
+	if err != nil || nWorkers == 0 {
+		return err
+	}
+	workBuf := acquireFloat32Slice(nWorkers*perWorker, false)
+	defer releaseFloat32Slice(workBuf)
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	for step := 0; step < levels; step++ {
+		stage := levels - 1 - step
+		b := stages[stage]
+		cw, ch := b.Dx(), b.Dy()
+		if cw == 0 || ch == 0 {
+			continue
+		}
+		stageWorkers := 1
+		if nWorkers > 1 && uint64(cw)*uint64(ch) >= waveletParallelSamples {
+			stageWorkers = nWorkers
+		}
+		if err := waveletRows97F32(ctx, pool, data, stride, b, workBuf, perWorker, stageWorkers); err != nil {
+			return err
+		}
+		if err := waveletCols97F32(ctx, pool, data, stride, b, workBuf, perWorker, strip, stageWorkers); err != nil {
 			return err
 		}
 	}
@@ -824,8 +1463,8 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	})
 }
 
-// waveletCols53 按奇数对齐列步长分块转置执行5/3垂直变换，消除L1D组相联冲突
-// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 分块列数, workers 并发数
+// waveletCols53 采用行主序连续垂直提升执行5/3垂直变换，int32路径走AVX2/NEON SIMD
+// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data []T, stride int, bounds image.Rectangle, inverse bool, workBuf []T, perWorker, strip, workers int) error {
 	w, h := bounds.Dx(), bounds.Dy()
@@ -848,138 +1487,62 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 		}
 		return ctx.Err()
 	}
-	colStride := h
-	if strip > 1 {
-		colStride = h | 1
-	}
 	blocks := (w + strip - 1) / strip
 	even := originY & 1
 	odd := 1 - even
 	lowCount := (h + 1 - even) / 2
 	if inverse {
 		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
-			block := workBuf[id*perWorker : id*perWorker+strip*colStride]
-			cs := colStride
+			block := workBuf[id*perWorker : id*perWorker+strip*h]
 			for blk := start; blk < end; blk++ {
 				if err := wctx.Err(); err != nil {
 					return err
 				}
 				x0 := blk * strip
 				cols := min(strip, w-x0)
-				if cols == 8 {
-					c1, c2, c3, c4, c5, c6, c7 := cs, 2*cs, 3*cs, 4*cs, 5*cs, 6*cs, 7*cs
-					_ = block[c7+h-1]
-					for y := range lowCount {
-						dstY := 2*y + even
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						block[dstY], block[c1+dstY], block[c2+dstY], block[c3+dstY] = row[0], row[1], row[2], row[3]
-						block[c4+dstY], block[c5+dstY], block[c6+dstY], block[c7+dstY] = row[4], row[5], row[6], row[7]
-					}
-					for y := lowCount; y < h; y++ {
-						dstY := 2*(y-lowCount) + odd
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						block[dstY], block[c1+dstY], block[c2+dstY], block[c3+dstY] = row[0], row[1], row[2], row[3]
-						block[c4+dstY], block[c5+dstY], block[c6+dstY], block[c7+dstY] = row[4], row[5], row[6], row[7]
-					}
-					for c := range 8 {
-						wavelet53Inverse(block[c*cs:c*cs+h], originY)
-					}
-					for y := range h {
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						row[0], row[1], row[2], row[3] = block[y], block[c1+y], block[c2+y], block[c3+y]
-						row[4], row[5], row[6], row[7] = block[c4+y], block[c5+y], block[c6+y], block[c7+y]
-					}
-					continue
-				}
 				for y := range lowCount {
 					dstY := 2*y + even
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						block[c*cs+dstY] = row[c]
-					}
+					copy(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 				}
 				for y := lowCount; y < h; y++ {
 					dstY := 2*(y-lowCount) + odd
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						block[c*cs+dstY] = row[c]
-					}
+					copy(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 				}
-				for c := range cols {
-					wavelet53Inverse(block[c*cs:c*cs+h], originY)
+				if b32, ok := any(block).([]int32); ok {
+					liftCols53InverseI32(b32, cols, cols, h, originY)
+				} else {
+					liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, true)
 				}
 				for y := range h {
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						row[c] = block[c*cs+y]
-					}
+					copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
 				}
 			}
 			return wctx.Err()
 		})
 	}
 	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
-		block := workBuf[id*perWorker : id*perWorker+strip*colStride]
-		cs := colStride
+		block := workBuf[id*perWorker : id*perWorker+strip*h]
 		for blk := start; blk < end; blk++ {
 			if err := wctx.Err(); err != nil {
 				return err
 			}
 			x0 := blk * strip
 			cols := min(strip, w-x0)
-			if cols == 8 {
-				c1, c2, c3, c4, c5, c6, c7 := cs, 2*cs, 3*cs, 4*cs, 5*cs, 6*cs, 7*cs
-				_ = block[c7+h-1]
-				for y := range h {
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					block[y], block[c1+y], block[c2+y], block[c3+y] = row[0], row[1], row[2], row[3]
-					block[c4+y], block[c5+y], block[c6+y], block[c7+y] = row[4], row[5], row[6], row[7]
-				}
-				for c := range 8 {
-					wavelet53Forward(block[c*cs:c*cs+h], originY)
-				}
-				for y := range lowCount {
-					srcY := 2*y + even
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					row[0], row[1], row[2], row[3] = block[srcY], block[c1+srcY], block[c2+srcY], block[c3+srcY]
-					row[4], row[5], row[6], row[7] = block[c4+srcY], block[c5+srcY], block[c6+srcY], block[c7+srcY]
-				}
-				for y := lowCount; y < h; y++ {
-					srcY := 2*(y-lowCount) + odd
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					row[0], row[1], row[2], row[3] = block[srcY], block[c1+srcY], block[c2+srcY], block[c3+srcY]
-					row[4], row[5], row[6], row[7] = block[c4+srcY], block[c5+srcY], block[c6+srcY], block[c7+srcY]
-				}
-				continue
-			}
 			for y := range h {
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					block[c*cs+y] = row[c]
-				}
+				copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 			}
-			for c := range cols {
-				wavelet53Forward(block[c*cs:c*cs+h], originY)
+			if b32, ok := any(block).([]int32); ok {
+				liftCols53ForwardI32(b32, cols, cols, h, originY)
+			} else {
+				liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, false)
 			}
 			for y := range lowCount {
 				srcY := 2*y + even
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					row[c] = block[c*cs+srcY]
-				}
+				copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
 			}
 			for y := lowCount; y < h; y++ {
 				srcY := 2*(y-lowCount) + odd
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					row[c] = block[c*cs+srcY]
-				}
+				copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
 			}
 		}
 		return wctx.Err()
@@ -1040,8 +1603,8 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 	})
 }
 
-// waveletCols97 按奇数对齐列步长分块转置执行9/7垂直变换，将缩放融合进转置加载与写回
-// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 分块列数, workers 并发数
+// waveletCols97 采用行主序连续垂直提升执行float64 9/7垂直变换，消除列转置拷贝
+// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, stride int, bounds image.Rectangle, inverse bool, workBuf []float64, perWorker, strip, workers int) error {
 	w, h := bounds.Dx(), bounds.Dy()
@@ -1064,146 +1627,134 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 		}
 		return ctx.Err()
 	}
-	colStride := h
-	if strip > 1 {
-		colStride = h | 1
-	}
 	blocks := (w + strip - 1) / strip
 	even := originY & 1
 	odd := 1 - even
 	lowCount := (h + 1 - even) / 2
 	if inverse {
 		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
-			block := workBuf[id*perWorker : id*perWorker+strip*colStride]
-			cs := colStride
+			block := workBuf[id*perWorker : id*perWorker+strip*h]
 			for blk := start; blk < end; blk++ {
 				if err := wctx.Err(); err != nil {
 					return err
 				}
 				x0 := blk * strip
 				cols := min(strip, w-x0)
-				if cols == 8 {
-					c1, c2, c3, c4, c5, c6, c7 := cs, 2*cs, 3*cs, 4*cs, 5*cs, 6*cs, 7*cs
-					_ = block[c7+h-1]
-					for y := range lowCount {
-						dstY := 2*y + even
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						block[dstY], block[c1+dstY], block[c2+dstY], block[c3+dstY] = row[0]*liftScale, row[1]*liftScale, row[2]*liftScale, row[3]*liftScale
-						block[c4+dstY], block[c5+dstY], block[c6+dstY], block[c7+dstY] = row[4]*liftScale, row[5]*liftScale, row[6]*liftScale, row[7]*liftScale
-					}
-					for y := lowCount; y < h; y++ {
-						dstY := 2*(y-lowCount) + odd
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						block[dstY], block[c1+dstY], block[c2+dstY], block[c3+dstY] = row[0]*invLiftScale, row[1]*invLiftScale, row[2]*invLiftScale, row[3]*invLiftScale
-						block[c4+dstY], block[c5+dstY], block[c6+dstY], block[c7+dstY] = row[4]*invLiftScale, row[5]*invLiftScale, row[6]*invLiftScale, row[7]*invLiftScale
-					}
-					for c := range 8 {
-						col := block[c*cs : c*cs+h]
-						lift97PairInto(col, col, even, -liftDelta, -liftGamma)
-						lift97PairInto(col, col, even, -liftBeta, -liftAlpha)
-					}
-					for y := range h {
-						row := data[y*stride+x0 : y*stride+x0+8]
-						_ = row[7]
-						row[0], row[1], row[2], row[3] = block[y], block[c1+y], block[c2+y], block[c3+y]
-						row[4], row[5], row[6], row[7] = block[c4+y], block[c5+y], block[c6+y], block[c7+y]
-					}
-					continue
-				}
 				for y := range lowCount {
-					dstY := 2*y + even
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						block[c*cs+dstY] = row[c] * liftScale
-					}
+					simdScaleCopyRowF64(block[(2*y+even)*cols:(2*y+even+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale)
 				}
 				for y := lowCount; y < h; y++ {
-					dstY := 2*(y-lowCount) + odd
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						block[c*cs+dstY] = row[c] * invLiftScale
-					}
+					simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale)
 				}
-				for c := range cols {
-					col := block[c*cs : c*cs+h]
-					lift97PairInto(col, col, even, -liftDelta, -liftGamma)
-					lift97PairInto(col, col, even, -liftBeta, -liftAlpha)
-				}
+				liftCols97PairF64(block, cols, cols, h, even, -liftDelta, -liftGamma)
+				liftCols97PairF64(block, cols, cols, h, even, -liftBeta, -liftAlpha)
 				for y := range h {
-					row := data[y*stride+x0 : y*stride+x0+cols]
-					for c := range cols {
-						row[c] = block[c*cs+y]
-					}
+					copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
 				}
 			}
 			return wctx.Err()
 		})
 	}
 	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
-		block := workBuf[id*perWorker : id*perWorker+strip*colStride]
-		cs := colStride
+		block := workBuf[id*perWorker : id*perWorker+strip*h]
 		for blk := start; blk < end; blk++ {
 			if err := wctx.Err(); err != nil {
 				return err
 			}
 			x0 := blk * strip
 			cols := min(strip, w-x0)
-			if cols == 8 {
-				c1, c2, c3, c4, c5, c6, c7 := cs, 2*cs, 3*cs, 4*cs, 5*cs, 6*cs, 7*cs
-				_ = block[c7+h-1]
-				for y := range h {
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					block[y], block[c1+y], block[c2+y], block[c3+y] = row[0], row[1], row[2], row[3]
-					block[c4+y], block[c5+y], block[c6+y], block[c7+y] = row[4], row[5], row[6], row[7]
-				}
-				for c := range 8 {
-					col := block[c*cs : c*cs+h]
-					lift97PairInto(col, col, odd, liftAlpha, liftBeta)
-					lift97PairInto(col, col, odd, liftGamma, liftDelta)
-				}
-				for y := range lowCount {
-					srcY := 2*y + even
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					row[0], row[1], row[2], row[3] = block[srcY]*invLiftScale, block[c1+srcY]*invLiftScale, block[c2+srcY]*invLiftScale, block[c3+srcY]*invLiftScale
-					row[4], row[5], row[6], row[7] = block[c4+srcY]*invLiftScale, block[c5+srcY]*invLiftScale, block[c6+srcY]*invLiftScale, block[c7+srcY]*invLiftScale
-				}
-				for y := lowCount; y < h; y++ {
-					srcY := 2*(y-lowCount) + odd
-					row := data[y*stride+x0 : y*stride+x0+8]
-					_ = row[7]
-					row[0], row[1], row[2], row[3] = block[srcY]*liftScale, block[c1+srcY]*liftScale, block[c2+srcY]*liftScale, block[c3+srcY]*liftScale
-					row[4], row[5], row[6], row[7] = block[c4+srcY]*liftScale, block[c5+srcY]*liftScale, block[c6+srcY]*liftScale, block[c7+srcY]*liftScale
-				}
-				continue
-			}
 			for y := range h {
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					block[c*cs+y] = row[c]
-				}
+				copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 			}
-			for c := range cols {
-				col := block[c*cs : c*cs+h]
-				lift97PairInto(col, col, odd, liftAlpha, liftBeta)
-				lift97PairInto(col, col, odd, liftGamma, liftDelta)
-			}
+			liftCols97PairF64(block, cols, cols, h, odd, liftAlpha, liftBeta)
+			liftCols97PairF64(block, cols, cols, h, odd, liftGamma, liftDelta)
 			for y := range lowCount {
-				srcY := 2*y + even
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					row[c] = block[c*cs+srcY] * invLiftScale
-				}
+				simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
 			}
 			for y := lowCount; y < h; y++ {
-				srcY := 2*(y-lowCount) + odd
-				row := data[y*stride+x0 : y*stride+x0+cols]
-				for c := range cols {
-					row[c] = block[c*cs+srcY] * liftScale
+				simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
+			}
+		}
+		return wctx.Err()
+	})
+}
+
+// waveletRows97F32 原位执行float32 9/7分解级的全部行逆变换
+// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数
+// 返回: error 错误信息
+func waveletRows97F32(ctx context.Context, pool *waveletPool, data []float32, stride int, bounds image.Rectangle, workBuf []float32, perWorker, workers int) error {
+	w, h := bounds.Dx(), bounds.Dy()
+	if w == 1 && bounds.Min.X&1 == 0 {
+		return ctx.Err()
+	}
+	active := min(workers, max(1, h/4))
+	originX := bounds.Min.X
+	even := originX & 1
+	return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		scratch := workBuf[id*perWorker : id*perWorker+w]
+		for y := start; y < end; y++ {
+			if (y-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
 				}
+			}
+			row := data[y*stride : y*stride+w]
+			if w == 1 {
+				wavelet97InverseF32(row, originX)
+				continue
+			}
+			waveletUnpackScale97F32(scratch, row, originX)
+			lift97PairIntoF32(scratch, scratch, even, -liftDelta32, -liftGamma32)
+			lift97PairIntoF32(row, scratch, even, -liftBeta32, -liftAlpha32)
+		}
+		return wctx.Err()
+	})
+}
+
+// waveletCols97F32 采用行主序AVX2/NEON SIMD执行float32 9/7垂直逆变换，彻底消除列转置拷贝
+// 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
+// 返回: error 错误信息
+func waveletCols97F32(ctx context.Context, pool *waveletPool, data []float32, stride int, bounds image.Rectangle, workBuf []float32, perWorker, strip, workers int) error {
+	w, h := bounds.Dx(), bounds.Dy()
+	originY := bounds.Min.Y
+	if h == 1 {
+		if originY&1 == 0 {
+			return ctx.Err()
+		}
+		for x := range w {
+			if x&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			data[x] *= 0.5
+		}
+		return ctx.Err()
+	}
+	blocks := (w + strip - 1) / strip
+	even := originY & 1
+	odd := 1 - even
+	lowCount := (h + 1 - even) / 2
+	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+		block := workBuf[id*perWorker : id*perWorker+strip*h]
+		for blk := start; blk < end; blk++ {
+			if err := wctx.Err(); err != nil {
+				return err
+			}
+			x0 := blk * strip
+			cols := min(strip, w-x0)
+			for y := range lowCount {
+				dstY := 2*y + even
+				simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale32)
+			}
+			for y := lowCount; y < h; y++ {
+				dstY := 2*(y-lowCount) + odd
+				simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale32)
+			}
+			liftCols97PairF32(block, cols, cols, h, even, -liftDelta32, -liftGamma32)
+			liftCols97PairF32(block, cols, cols, h, even, -liftBeta32, -liftAlpha32)
+			for y := range h {
+				copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
 			}
 		}
 		return wctx.Err()
@@ -1317,6 +1868,9 @@ func applyColorTransformWithPool(ctx context.Context, pool *waveletPool, samples
 		}
 		return transformRCT(ctx, pool, [3][]int64{samples[0].integers, samples[1].integers, samples[2].integers}, inverse, workers)
 	}
+	if samples[0].float32s != nil {
+		return transformICTF32(ctx, pool, [3][]float32{samples[0].float32s, samples[1].float32s, samples[2].float32s}, workers)
+	}
 	return transformICT(ctx, pool, [3][]float64{samples[0].floats, samples[1].floats, samples[2].floats}, inverse, workers)
 }
 
@@ -1419,6 +1973,33 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 	})
 }
 
+// transformICTF32 对前三个等尺寸float32分量执行SIMD不可逆逆变换，复用工作池按条带并行
+// 入参: ctx Context, pool 持久化工作池，可为nil, planes 分量样本, workers 并发上限
+// 返回: error 错误信息
+func transformICTF32(ctx context.Context, pool *waveletPool, planes [3][]float32, workers int) error {
+	total := len(planes[0])
+	if total != len(planes[1]) || total != len(planes[2]) {
+		return FormatError("component transform dimensions")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if total == 0 {
+		return nil
+	}
+	p0, p1, p2 := planes[0], planes[1], planes[2]
+	return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
+		for base := start; base < end; base += colorChunkSamples {
+			if err := wctx.Err(); err != nil {
+				return err
+			}
+			hi := min(base+colorChunkSamples, end)
+			simdICTInverseF32(p0[base:hi], p1[base:hi], p2[base:hi])
+		}
+		return nil
+	})
+}
+
 // transformICT 对前三个等尺寸分量执行T.800附录G的不可逆变换，复用工作池按条带安全并行
 // 入参: ctx Context, pool 持久化工作池，可为nil, planes 分量样本, inverse 是否逆变换, workers 并发上限
 // 返回: error 错误信息
@@ -1435,7 +2016,7 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 	}
 	p0, p1, p2 := planes[0], planes[1], planes[2]
 	if inverse {
-		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
+		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 			for base := start; base < end; base += colorChunkSamples {
 				if err := wctx.Err(); err != nil {
 					return err
@@ -1447,19 +2028,15 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 				_ = s2[n-1]
 				for i := range s0 {
 					a, b, c := s0[i], s1[i], s2[i]
-					r := a + 1.402*c
-					g := a - 0.34413*b - 0.71414*c
-					bl := a + 1.772*b
-					if math.Float64bits(r)&float64ExpMask == float64ExpMask || math.Float64bits(g)&float64ExpMask == float64ExpMask || math.Float64bits(bl)&float64ExpMask == float64ExpMask {
-						return FormatError("component transform nonfinite sample")
-					}
-					s0[i], s1[i], s2[i] = r, g, bl
+					s0[i] = a + 1.402*c
+					s1[i] = a - 0.34413*b - 0.71414*c
+					s2[i] = a + 1.772*b
 				}
 			}
 			return nil
 		})
 	}
-	return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
+	return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 		for base := start; base < end; base += colorChunkSamples {
 			if err := wctx.Err(); err != nil {
 				return err
@@ -1471,13 +2048,9 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 			_ = s2[n-1]
 			for i := range s0 {
 				a, b, c := s0[i], s1[i], s2[i]
-				y := 0.299*a + 0.587*b + 0.114*c
-				cb := -0.16875*a - 0.33126*b + 0.5*c
-				cr := 0.5*a - 0.41869*b - 0.08131*c
-				if math.Float64bits(y)&float64ExpMask == float64ExpMask || math.Float64bits(cb)&float64ExpMask == float64ExpMask || math.Float64bits(cr)&float64ExpMask == float64ExpMask {
-					return FormatError("component transform nonfinite sample")
-				}
-				s0[i], s1[i], s2[i] = y, cb, cr
+				s0[i] = 0.299*a + 0.587*b + 0.114*c
+				s1[i] = -0.16875*a - 0.33126*b + 0.5*c
+				s2[i] = 0.5*a - 0.41869*b - 0.08131*c
 			}
 		}
 		return nil
@@ -1490,28 +2063,4 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 func quantizationScale(precision uint8, orientation bandOrientation, step quantStep) float64 {
 	gain := int(orientation&1) + int((orientation>>1)&1)
 	return math.Ldexp(1+float64(step.mantissa)/2048, int(precision)+gain-step.exponent)
-}
-
-// coefficientFloat 按当前精度区间中点重建不可逆系数
-// 入参: index 系数索引, scale 量化步长
-// 返回: float64 重建系数
-func (b *codeBlock) coefficientFloat(index int, scale float64) float64 {
-	flag := b.flags[index]
-	if flag&blockSignificant == 0 {
-		return 0
-	}
-	var mag uint64
-	if b.use32 {
-		mag = uint64(b.mag32[index])
-	} else {
-		mag = b.magnitude[index]
-	}
-	if mag == 0 {
-		return 0
-	}
-	value := (float64(mag) + math.Ldexp(0.5, int(b.lowest[index]))) * scale
-	if flag&blockNegative != 0 {
-		return -value
-	}
-	return value
 }

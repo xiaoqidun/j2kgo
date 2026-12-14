@@ -1,0 +1,446 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build arm64
+
+#include "textflag.h"
+
+DATA ictConstsARM<>+0(SB)/4, $1.402
+DATA ictConstsARM<>+4(SB)/4, $0.34413
+DATA ictConstsARM<>+8(SB)/4, $0.71414
+DATA ictConstsARM<>+12(SB)/4, $1.772
+GLOBL ictConstsARM<>(SB), RODATA|NOPTR, $16
+
+DATA packF32ConstsARM<>+0(SB)/4, $128.0
+DATA packF32ConstsARM<>+4(SB)/4, $0.0
+DATA packF32ConstsARM<>+8(SB)/4, $255.0
+DATA packF32ConstsARM<>+12(SB)/4, $0.5
+GLOBL packF32ConstsARM<>(SB), RODATA|NOPTR, $16
+
+TEXT ·lift53InvPredictI32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD n+24(FP), R3
+	MOVW $2, R4
+	VDUP R4, V0.S4
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.S4]
+	VLD1.P 16(R2), [V2.S4]
+	VLD1   (R0), [V3.S4]
+	VADD   V2.S4, V1.S4, V1.S4
+	VADD   V0.S4, V1.S4, V1.S4
+	VSSHR  $2, V1.S4, V1.S4
+	VSUB   V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·lift53InvUpdateI32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD n+24(FP), R3
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.S4]
+	VLD1.P 16(R2), [V2.S4]
+	VLD1   (R0), [V3.S4]
+	VADD   V2.S4, V1.S4, V1.S4
+	VSSHR  $1, V1.S4, V1.S4
+	VADD   V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·lift53FwdPredictI32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD n+24(FP), R3
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.S4]
+	VLD1.P 16(R2), [V2.S4]
+	VLD1   (R0), [V3.S4]
+	VADD   V2.S4, V1.S4, V1.S4
+	VSSHR  $1, V1.S4, V1.S4
+	VSUB   V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·lift53FwdUpdateI32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD n+24(FP), R3
+	MOVW $2, R4
+	VDUP R4, V0.S4
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.S4]
+	VLD1.P 16(R2), [V2.S4]
+	VLD1   (R0), [V3.S4]
+	VADD   V2.S4, V1.S4, V1.S4
+	VADD   V0.S4, V1.S4, V1.S4
+	VSSHR  $2, V1.S4, V1.S4
+	VADD   V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·scaleCopyF32NEON(SB), NOSPLIT, $0-28
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVW factor+24(FP), R3
+	VDUP R3, V0.S4
+loop:
+	CBZ    R2, done
+	VLD1.P 16(R1), [V1.S4]
+	VFMUL  V0.S4, V1.S4, V1.S4
+	VST1.P [V1.S4], 16(R0)
+	SUB    $4, R2
+	B      loop
+done:
+	RET
+
+TEXT ·lift97F32NEON(SB), NOSPLIT, $0-36
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD n+24(FP), R3
+	MOVW factor+32(FP), R4
+	VDUP R4, V0.S4
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.S4]
+	VLD1.P 16(R2), [V2.S4]
+	VLD1   (R0), [V3.S4]
+	VFADD  V2.S4, V1.S4, V1.S4
+	VFMUL  V0.S4, V1.S4, V1.S4
+	VFADD  V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·scaleCopyF64NEON(SB), NOSPLIT, $0-32
+	MOVD  dst+0(FP), R0
+	MOVD  src+8(FP), R1
+	MOVD  n+16(FP), R2
+	FMOVD factor+24(FP), F0
+	VDUP  V0.D[0], V0.D2
+loop:
+	CBZ    R2, done
+	VLD1.P 16(R1), [V1.D2]
+	VFMUL  V0.D2, V1.D2, V1.D2
+	VST1.P [V1.D2], 16(R0)
+	SUB    $2, R2
+	B      loop
+done:
+	RET
+
+TEXT ·lift97F64NEON(SB), NOSPLIT, $0-40
+	MOVD  dst+0(FP), R0
+	MOVD  a+8(FP), R1
+	MOVD  b+16(FP), R2
+	MOVD  n+24(FP), R3
+	FMOVD factor+32(FP), F0
+	VDUP  V0.D[0], V0.D2
+loop:
+	CBZ    R3, done
+	VLD1.P 16(R1), [V1.D2]
+	VLD1.P 16(R2), [V2.D2]
+	VLD1   (R0), [V3.D2]
+	VFADD  V2.D2, V1.D2, V1.D2
+	VFMUL  V0.D2, V1.D2, V1.D2
+	VFADD  V1.D2, V3.D2, V3.D2
+	VST1.P [V3.D2], 16(R0)
+	SUB    $2, R3
+	B      loop
+done:
+	RET
+
+TEXT ·ictInverseF32NEON(SB), NOSPLIT, $0-32
+	MOVD y+0(FP), R0
+	MOVD cb+8(FP), R1
+	MOVD cr+16(FP), R2
+	MOVD n+24(FP), R3
+	MOVD $ictConstsARM<>(SB), R4
+	VLD1 (R4), [V16.S4]
+	VDUP V16.S[0], V0.S4
+	VDUP V16.S[1], V1.S4
+	VDUP V16.S[2], V2.S4
+	VDUP V16.S[3], V3.S4
+loop:
+	CBZ    R3, done
+	VLD1   (R0), [V4.S4]
+	VLD1   (R1), [V5.S4]
+	VLD1   (R2), [V6.S4]
+	VFMUL  V0.S4, V6.S4, V7.S4
+	VFADD  V4.S4, V7.S4, V7.S4
+	VFMUL  V1.S4, V5.S4, V8.S4
+	VFSUB  V8.S4, V4.S4, V8.S4
+	VFMUL  V2.S4, V6.S4, V9.S4
+	VFSUB  V9.S4, V8.S4, V8.S4
+	VFMUL  V3.S4, V5.S4, V9.S4
+	VFADD  V4.S4, V9.S4, V9.S4
+	VST1.P [V7.S4], 16(R0)
+	VST1.P [V8.S4], 16(R1)
+	VST1.P [V9.S4], 16(R2)
+	SUB    $4, R3
+	B      loop
+done:
+	RET
+
+TEXT ·sycc444ToRGBAOpaqueNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD y+8(FP), R1
+	MOVD cb+16(FP), R2
+	MOVD cr+24(FP), R3
+	MOVD n+32(FP), R4
+	MOVW $128, R5
+	VDUP R5, V7.S4
+	MOVW $255, R5
+	VDUP R5, V8.S4
+	MOVW $0xff000000, R5
+	VDUP R5, V9.S4
+	MOVW $32768, R5
+	VDUP R5, V10.S4
+	MOVW $91881, R5
+	VDUP R5, V11.S4
+	MOVW $-22553, R5
+	VDUP R5, V12.S4
+	MOVW $-46802, R5
+	VDUP R5, V13.S4
+	MOVW $116130, R5
+	VDUP R5, V14.S4
+	VEOR V15.B16, V15.B16, V15.B16
+loop:
+	CBZ    R4, done
+	MOVWU  (R1), R5
+	ADD    $4, R1
+	VMOV   R5, V0.S[0]
+	VUSHLL $0, V0.B8, V0.H8
+	VUSHLL $0, V0.H4, V0.S4
+	MOVWU  (R2), R5
+	ADD    $4, R2
+	VMOV   R5, V1.S[0]
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V1.H4, V1.S4
+	MOVWU  (R3), R5
+	ADD    $4, R3
+	VMOV   R5, V2.S[0]
+	VUSHLL $0, V2.B8, V2.H8
+	VUSHLL $0, V2.H4, V2.S4
+	VSUB   V7.S4, V1.S4, V1.S4
+	VSUB   V7.S4, V2.S4, V2.S4
+	VSHL   $16, V0.S4, V0.S4
+	VADD   V10.S4, V0.S4, V0.S4
+	VMUL   V2.S4, V11.S4, V3.S4
+	VADD   V0.S4, V3.S4, V3.S4
+	VSSHR  $16, V3.S4, V3.S4
+	VMUL   V1.S4, V12.S4, V4.S4
+	VMUL   V2.S4, V13.S4, V5.S4
+	VADD   V5.S4, V4.S4, V4.S4
+	VADD   V0.S4, V4.S4, V4.S4
+	VSSHR  $16, V4.S4, V4.S4
+	VMUL   V1.S4, V14.S4, V5.S4
+	VADD   V0.S4, V5.S4, V5.S4
+	VSSHR  $16, V5.S4, V5.S4
+	VSMAX  V15.S4, V3.S4, V3.S4
+	VSMIN  V8.S4, V3.S4, V3.S4
+	VSMAX  V15.S4, V4.S4, V4.S4
+	VSMIN  V8.S4, V4.S4, V4.S4
+	VSMAX  V15.S4, V5.S4, V5.S4
+	VSMIN  V8.S4, V5.S4, V5.S4
+	VSHL   $8, V4.S4, V4.S4
+	VSHL   $16, V5.S4, V5.S4
+	VORR   V4.B16, V3.B16, V3.B16
+	VORR   V5.B16, V3.B16, V3.B16
+	VORR   V9.B16, V3.B16, V3.B16
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R4
+	B      loop
+done:
+	RET
+
+TEXT ·sycc420ToRGBAOpaqueNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD y+8(FP), R1
+	MOVD cb+16(FP), R2
+	MOVD cr+24(FP), R3
+	MOVD n+32(FP), R4
+	MOVW $128, R5
+	VDUP R5, V7.S4
+	MOVW $255, R5
+	VDUP R5, V8.S4
+	MOVW $0xff000000, R5
+	VDUP R5, V9.S4
+	MOVW $32768, R5
+	VDUP R5, V10.S4
+	MOVW $91881, R5
+	VDUP R5, V11.S4
+	MOVW $-22553, R5
+	VDUP R5, V12.S4
+	MOVW $-46802, R5
+	VDUP R5, V13.S4
+	MOVW $116130, R5
+	VDUP R5, V14.S4
+	VEOR V15.B16, V15.B16, V15.B16
+loop:
+	CBZ    R4, done
+	MOVWU  (R1), R5
+	ADD    $4, R1
+	VMOV   R5, V0.S[0]
+	VUSHLL $0, V0.B8, V0.H8
+	VUSHLL $0, V0.H4, V0.S4
+	MOVHU  (R2), R5
+	ADD    $2, R2
+	VMOV   R5, V1.S[0]
+	VZIP1  V1.B8, V1.B8, V1.B8
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V1.H4, V1.S4
+	MOVHU  (R3), R5
+	ADD    $2, R3
+	VMOV   R5, V2.S[0]
+	VZIP1  V2.B8, V2.B8, V2.B8
+	VUSHLL $0, V2.B8, V2.H8
+	VUSHLL $0, V2.H4, V2.S4
+	VSUB   V7.S4, V1.S4, V1.S4
+	VSUB   V7.S4, V2.S4, V2.S4
+	VSHL   $16, V0.S4, V0.S4
+	VADD   V10.S4, V0.S4, V0.S4
+	VMUL   V2.S4, V11.S4, V3.S4
+	VADD   V0.S4, V3.S4, V3.S4
+	VSSHR  $16, V3.S4, V3.S4
+	VMUL   V1.S4, V12.S4, V4.S4
+	VMUL   V2.S4, V13.S4, V5.S4
+	VADD   V5.S4, V4.S4, V4.S4
+	VADD   V0.S4, V4.S4, V4.S4
+	VSSHR  $16, V4.S4, V4.S4
+	VMUL   V1.S4, V14.S4, V5.S4
+	VADD   V0.S4, V5.S4, V5.S4
+	VSSHR  $16, V5.S4, V5.S4
+	VSMAX  V15.S4, V3.S4, V3.S4
+	VSMIN  V8.S4, V3.S4, V3.S4
+	VSMAX  V15.S4, V4.S4, V4.S4
+	VSMIN  V8.S4, V4.S4, V4.S4
+	VSMAX  V15.S4, V5.S4, V5.S4
+	VSMIN  V8.S4, V5.S4, V5.S4
+	VSHL   $8, V4.S4, V4.S4
+	VSHL   $16, V5.S4, V5.S4
+	VORR   V4.B16, V3.B16, V3.B16
+	VORR   V5.B16, V3.B16, V3.B16
+	VORR   V9.B16, V3.B16, V3.B16
+	VST1.P [V3.S4], 16(R0)
+	SUB    $4, R4
+	B      loop
+done:
+	RET
+
+TEXT ·packRGBI32ToRGBAOpaqueNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD rp+8(FP), R1
+	MOVD gp+16(FP), R2
+	MOVD bp+24(FP), R3
+	MOVD n+32(FP), R4
+	MOVW $128, R5
+	VDUP R5, V0.S4
+	MOVW $255, R5
+	VDUP R5, V1.S4
+	MOVW $0xff000000, R5
+	VDUP R5, V2.S4
+	VEOR V3.B16, V3.B16, V3.B16
+loop:
+	CBZ    R4, done
+	VLD1.P 16(R1), [V4.S4]
+	VLD1.P 16(R2), [V5.S4]
+	VLD1.P 16(R3), [V6.S4]
+	VADD   V0.S4, V4.S4, V4.S4
+	VADD   V0.S4, V5.S4, V5.S4
+	VADD   V0.S4, V6.S4, V6.S4
+	VSMAX  V3.S4, V4.S4, V4.S4
+	VSMIN  V1.S4, V4.S4, V4.S4
+	VSMAX  V3.S4, V5.S4, V5.S4
+	VSMIN  V1.S4, V5.S4, V5.S4
+	VSMAX  V3.S4, V6.S4, V6.S4
+	VSMIN  V1.S4, V6.S4, V6.S4
+	VSHL   $8, V5.S4, V5.S4
+	VSHL   $16, V6.S4, V6.S4
+	VORR   V5.B16, V4.B16, V4.B16
+	VORR   V6.B16, V4.B16, V4.B16
+	VORR   V2.B16, V4.B16, V4.B16
+	VST1.P [V4.S4], 16(R0)
+	SUB    $4, R4
+	B      loop
+done:
+	RET
+
+TEXT ·packRGBF32ToRGBAOpaqueNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD rp+8(FP), R1
+	MOVD gp+16(FP), R2
+	MOVD bp+24(FP), R3
+	MOVD n+32(FP), R4
+	MOVD $packF32ConstsARM<>(SB), R5
+	VLD1 (R5), [V16.S4]
+	VDUP V16.S[0], V0.S4
+	VDUP V16.S[1], V1.S4
+	VDUP V16.S[2], V2.S4
+	VDUP V16.S[3], V3.S4
+	MOVW $0xff000000, R5
+	VDUP R5, V4.S4
+loop:
+	CBZ     R4, done
+	VLD1.P  16(R1), [V5.S4]
+	VLD1.P  16(R2), [V6.S4]
+	VLD1.P  16(R3), [V7.S4]
+	VFADD   V0.S4, V5.S4, V5.S4
+	VFADD   V0.S4, V6.S4, V6.S4
+	VFADD   V0.S4, V7.S4, V7.S4
+	VFMAX   V1.S4, V5.S4, V5.S4
+	VFMIN   V2.S4, V5.S4, V5.S4
+	VFMAX   V1.S4, V6.S4, V6.S4
+	VFMIN   V2.S4, V6.S4, V6.S4
+	VFMAX   V1.S4, V7.S4, V7.S4
+	VFMIN   V2.S4, V7.S4, V7.S4
+	VFADD   V3.S4, V5.S4, V5.S4
+	VFADD   V3.S4, V6.S4, V6.S4
+	VFADD   V3.S4, V7.S4, V7.S4
+	VFCVTZS V5.S4, V5.S4
+	VFCVTZS V6.S4, V6.S4
+	VFCVTZS V7.S4, V7.S4
+	VSHL    $8, V6.S4, V6.S4
+	VSHL    $16, V7.S4, V7.S4
+	VORR    V6.B16, V5.B16, V5.B16
+	VORR    V7.B16, V5.B16, V5.B16
+	VORR    V4.B16, V5.B16, V5.B16
+	VST1.P  [V5.S4], 16(R0)
+	SUB     $4, R4
+	B       loop
+done:
+	RET

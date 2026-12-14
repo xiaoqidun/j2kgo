@@ -31,14 +31,18 @@ import (
 // inputChunkSize 为顺序输入分配的缓存块大小，单位为字节
 const inputChunkSize = 32 << 10
 
-// 小波与重建切片分桶池的2的幂移位边界、总桶数及包头缓冲大小
+// 小波与重建切片细粒度分桶池边界，采用12.5%阶梯步长，单块上限16MiB防止超大缓冲常驻
 const (
 	poolMinShift        = 10
-	poolMaxShift        = 25
-	poolMax64Shift      = 24
-	poolBuckets         = poolMaxShift - poolMinShift + 1
-	bytePlaneMaxShift   = 24
-	bytePlaneBuckets    = bytePlaneMaxShift - poolMinShift + 1
+	poolSubBits         = 3
+	poolSubCount        = 1 << poolSubBits
+	poolMaxBytes        = 16 << 20
+	poolMaxByteElems    = poolMaxBytes
+	poolMax32Elems      = poolMaxBytes / 4
+	poolMax64Elems      = poolMaxBytes / 8
+	poolByteBuckets     = 1 + (24-poolMinShift)*poolSubCount
+	pool32Buckets       = 1 + (22-poolMinShift)*poolSubCount
+	pool64Buckets       = 1 + (21-poolMinShift)*poolSubCount
 	blockTaskPoolMaxCap = 4096
 	packetStreamBuf     = 8192
 )
@@ -51,16 +55,30 @@ const (
 
 // 分桶切片池、工作缓冲池与字节读取器零拷贝提取互斥锁
 var (
-	int32SlicePools   [poolBuckets]sync.Pool
-	int64SlicePools   [poolBuckets]sync.Pool
-	float64SlicePools [poolBuckets]sync.Pool
-	bytePlanePools    [bytePlaneBuckets]sync.Pool
-	blockScratchPool  sync.Pool
-	blockTaskPool     sync.Pool
-	packetBufPool     sync.Pool
-	bytesReaderMu     sync.Mutex
-	emptyBytes        = []byte{}
+	int32SlicePool   = tieredSlicePool[int32]{buckets: make([]sync.Pool, pool32Buckets), maxElems: poolMax32Elems}
+	float32SlicePool = tieredSlicePool[float32]{buckets: make([]sync.Pool, pool32Buckets), maxElems: poolMax32Elems}
+	int64SlicePool   = tieredSlicePool[int64]{buckets: make([]sync.Pool, pool64Buckets), maxElems: poolMax64Elems}
+	float64SlicePool = tieredSlicePool[float64]{buckets: make([]sync.Pool, pool64Buckets), maxElems: poolMax64Elems}
+	bytePlanePool    = tieredSlicePool[byte]{buckets: make([]sync.Pool, poolByteBuckets), maxElems: poolMaxByteElems}
+	blockScratchPool sync.Pool
+	blockTaskPool    sync.Pool
+	blockTaskBoxPool sync.Pool
+	packetBufPool    sync.Pool
+	bytesReaderMu    sync.Mutex
+	emptyBytes       = []byte{}
 )
+
+// slicePoolBox 固定指针包装结构体，消除切片归还sync.Pool时的堆逃逸
+type slicePoolBox[T any] struct {
+	data []T
+}
+
+// tieredSlicePool 12.5%细粒度阶梯分桶的有界切片池
+type tieredSlicePool[T any] struct {
+	buckets  []sync.Pool
+	boxes    sync.Pool
+	maxElems int
+}
 
 // sliceCapture 捕获bytes.Reader.WriteTo零拷贝传入的底层只读切片
 type sliceCapture struct {
@@ -1109,153 +1127,146 @@ func sampleElemBytes[T waveletSample]() uint64 {
 	return uint64(unsafe.Sizeof(zero))
 }
 
-// poolBucketIndex 计算切片长度对应的分桶索引与对齐容量
-// 入参: n 所需元素数, maxShift 最大移位上限
+// poolBucketIndex 计算切片长度对应的12.5%细粒度阶梯分桶索引与对齐容量
+// 入参: n 所需元素数, maxElems 最大可池化元素数上限
 // 返回: int 分桶索引，不支持池化时返回-1, int 桶容量
-func poolBucketIndex(n, maxShift int) (int, int) {
+func poolBucketIndex(n, maxElems int) (int, int) {
+	if n <= 0 || n > maxElems {
+		return -1, 0
+	}
+	if n <= 1<<poolMinShift {
+		return 0, 1 << poolMinShift
+	}
+	k := bits.Len(uint(n-1)) - 1
+	shift := k - poolSubBits
+	sub := (n - 1 - (1 << k)) >> shift
+	return 1 + (k-poolMinShift)*poolSubCount + sub, (1 << k) + (sub+1)<<shift
+}
+
+// poolBucketExact 校验切片容量是否为合法分桶容量并返回分桶索引
+// 入参: c 切片容量, maxElems 最大可池化元素数上限
+// 返回: int 分桶索引，不合法或超上限时返回-1
+func poolBucketExact(c, maxElems int) int {
+	if c == 1<<poolMinShift {
+		return 0
+	}
+	if c < 1<<poolMinShift || c > maxElems {
+		return -1
+	}
+	k := bits.Len(uint(c-1)) - 1
+	shift := k - poolSubBits
+	if c&((1<<shift)-1) != 0 {
+		return -1
+	}
+	sub := (c-(1<<k))>>shift - 1
+	return 1 + (k-poolMinShift)*poolSubCount + sub
+}
+
+// acquire 从细粒度阶梯池借用指定长度切片，超上限直接分配
+// 入参: n 长度, zero 是否清零
+// 返回: []T 切片
+func (p *tieredSlicePool[T]) acquire(n int, zero bool) []T {
 	if n <= 0 {
-		return -1, 0
+		return nil
 	}
-	shift := bits.Len(uint(n - 1))
-	if shift < poolMinShift {
-		shift = poolMinShift
+	idx, capSize := poolBucketIndex(n, p.maxElems)
+	if idx >= 0 {
+		if raw := p.buckets[idx].Get(); raw != nil {
+			box := raw.(*slicePoolBox[T])
+			s := box.data[:n]
+			box.data = nil
+			p.boxes.Put(box)
+			if zero {
+				clear(s)
+			}
+			return s
+		}
+		return make([]T, n, capSize)
 	}
-	if shift > maxShift {
-		return -1, 0
+	return make([]T, n)
+}
+
+// release 将符合细粒度桶容量且未超上限的切片归还分桶池，复用包装结构体避免堆逃逸
+// 入参: s 切片
+func (p *tieredSlicePool[T]) release(s []T) {
+	c := cap(s)
+	idx := poolBucketExact(c, p.maxElems)
+	if idx < 0 {
+		return
 	}
-	return shift - poolMinShift, 1 << shift
+	var box *slicePoolBox[T]
+	if raw := p.boxes.Get(); raw != nil {
+		box = raw.(*slicePoolBox[T])
+	} else {
+		box = &slicePoolBox[T]{}
+	}
+	box.data = s[:c]
+	p.buckets[idx].Put(box)
 }
 
 // acquireInt32Slice 从有界分桶池借用指定长度的int32切片
 // 入参: n 长度, zero 是否清零
 // 返回: []int32 切片
 func acquireInt32Slice(n int, zero bool) []int32 {
-	if n <= 0 {
-		return nil
-	}
-	idx, capSize := poolBucketIndex(n, poolMaxShift)
-	if idx >= 0 {
-		if raw := int32SlicePools[idx].Get(); raw != nil {
-			s := (*raw.(*[]int32))[:n]
-			if zero {
-				clear(s)
-			}
-			return s
-		}
-		return make([]int32, n, capSize)
-	}
-	return make([]int32, n)
+	return int32SlicePool.acquire(n, zero)
 }
 
 // releaseInt32Slice 将符合容量范围的int32切片归还分桶池
 // 入参: s 切片
 func releaseInt32Slice(s []int32) {
-	c := cap(s)
-	if c < 1<<poolMinShift || c > 1<<poolMaxShift || c&(c-1) != 0 {
-		return
-	}
-	idx := bits.Len(uint(c-1)) - poolMinShift
-	full := s[:c]
-	int32SlicePools[idx].Put(&full)
+	int32SlicePool.release(s)
+}
+
+// acquireFloat32Slice 从有界分桶池借用指定长度的float32切片
+// 入参: n 长度, zero 是否清零
+// 返回: []float32 切片
+func acquireFloat32Slice(n int, zero bool) []float32 {
+	return float32SlicePool.acquire(n, zero)
+}
+
+// releaseFloat32Slice 将符合容量范围的float32切片归还分桶池
+// 入参: s 切片
+func releaseFloat32Slice(s []float32) {
+	float32SlicePool.release(s)
 }
 
 // acquireInt64Slice 从有界分桶池借用指定长度的int64切片
 // 入参: n 长度, zero 是否清零
 // 返回: []int64 切片
 func acquireInt64Slice(n int, zero bool) []int64 {
-	if n <= 0 {
-		return nil
-	}
-	idx, capSize := poolBucketIndex(n, poolMax64Shift)
-	if idx >= 0 {
-		if raw := int64SlicePools[idx].Get(); raw != nil {
-			s := (*raw.(*[]int64))[:n]
-			if zero {
-				clear(s)
-			}
-			return s
-		}
-		return make([]int64, n, capSize)
-	}
-	return make([]int64, n)
+	return int64SlicePool.acquire(n, zero)
 }
 
 // releaseInt64Slice 将符合容量范围的int64切片归还分桶池
 // 入参: s 切片
 func releaseInt64Slice(s []int64) {
-	c := cap(s)
-	if c < 1<<poolMinShift || c > 1<<poolMax64Shift || c&(c-1) != 0 {
-		return
-	}
-	idx := bits.Len(uint(c-1)) - poolMinShift
-	full := s[:c]
-	int64SlicePools[idx].Put(&full)
+	int64SlicePool.release(s)
 }
 
 // acquireFloat64Slice 从有界分桶池借用指定长度的float64切片
 // 入参: n 长度, zero 是否清零
 // 返回: []float64 切片
 func acquireFloat64Slice(n int, zero bool) []float64 {
-	if n <= 0 {
-		return nil
-	}
-	idx, capSize := poolBucketIndex(n, poolMax64Shift)
-	if idx >= 0 {
-		if raw := float64SlicePools[idx].Get(); raw != nil {
-			s := (*raw.(*[]float64))[:n]
-			if zero {
-				clear(s)
-			}
-			return s
-		}
-		return make([]float64, n, capSize)
-	}
-	return make([]float64, n)
+	return float64SlicePool.acquire(n, zero)
 }
 
 // releaseFloat64Slice 将符合容量范围的float64切片归还分桶池
 // 入参: s 切片
 func releaseFloat64Slice(s []float64) {
-	c := cap(s)
-	if c < 1<<poolMinShift || c > 1<<poolMax64Shift || c&(c-1) != 0 {
-		return
-	}
-	idx := bits.Len(uint(c-1)) - poolMinShift
-	full := s[:c]
-	float64SlicePools[idx].Put(&full)
+	float64SlicePool.release(s)
 }
 
 // acquireBytePlane 从有界字节平面池借用指定长度的字节切片，超单块上限直接分配
 // 入参: n 字节数, zero 是否清零
 // 返回: []byte 字节切片
 func acquireBytePlane(n int, zero bool) []byte {
-	if n <= 0 {
-		return nil
-	}
-	idx, capSize := poolBucketIndex(n, bytePlaneMaxShift)
-	if idx >= 0 {
-		if raw := bytePlanePools[idx].Get(); raw != nil {
-			s := (*raw.(*[]byte))[:n]
-			if zero {
-				clear(s)
-			}
-			return s
-		}
-		return make([]byte, n, capSize)
-	}
-	return make([]byte, n)
+	return bytePlanePool.acquire(n, zero)
 }
 
 // releaseBytePlane 将符合有界容量范围的字节平面切片归还池中，防止大内存常驻
 // 入参: s 字节切片
 func releaseBytePlane(s []byte) {
-	c := cap(s)
-	if c < 1<<poolMinShift || c > 1<<bytePlaneMaxShift || c&(c-1) != 0 {
-		return
-	}
-	idx := bits.Len(uint(c-1)) - poolMinShift
-	full := s[:c]
-	bytePlanePools[idx].Put(&full)
+	bytePlanePool.release(s)
 }
 
 // acquireBlockTasks 从有界任务切片池借用指定容量的码块任务切片
@@ -1263,7 +1274,10 @@ func releaseBytePlane(s []byte) {
 // 返回: []blockTask 长度为零的任务切片
 func acquireBlockTasks(n int) []blockTask {
 	if raw := blockTaskPool.Get(); raw != nil {
-		s := *raw.(*[]blockTask)
+		box := raw.(*slicePoolBox[blockTask])
+		s := box.data
+		box.data = nil
+		blockTaskBoxPool.Put(box)
 		if cap(s) >= n {
 			return s[:0]
 		}
@@ -1280,8 +1294,14 @@ func releaseBlockTasks(s []blockTask) {
 	}
 	full := s[:c]
 	clear(full)
-	full = full[:0]
-	blockTaskPool.Put(&full)
+	var box *slicePoolBox[blockTask]
+	if raw := blockTaskBoxPool.Get(); raw != nil {
+		box = raw.(*slicePoolBox[blockTask])
+	} else {
+		box = &slicePoolBox[blockTask]{}
+	}
+	box.data = full[:0]
+	blockTaskPool.Put(box)
 }
 
 // acquireWaveletWork 从有界分桶池借用小波临时工作缓冲
@@ -1292,6 +1312,8 @@ func acquireWaveletWork[T waveletSample](n int) []T {
 	switch any(zero).(type) {
 	case int32:
 		return any(acquireInt32Slice(n, false)).([]T)
+	case float32:
+		return any(acquireFloat32Slice(n, false)).([]T)
 	case int64:
 		return any(acquireInt64Slice(n, false)).([]T)
 	default:
@@ -1305,6 +1327,8 @@ func releaseWaveletWork[T waveletSample](s []T) {
 	switch v := any(s).(type) {
 	case []int32:
 		releaseInt32Slice(v)
+	case []float32:
+		releaseFloat32Slice(v)
 	case []int64:
 		releaseInt64Slice(v)
 	case []float64:
@@ -1432,11 +1456,10 @@ func (w decodeWork) workers(requested int, memory uint64) int {
 	return max(1, min(maximum, w.count, int(min(uint64(maximum), limitByTask))))
 }
 
-// runTasks 通过atomic.Int64无锁领取并并发执行平坦索引任务，每个工作Goroutine复用专属缓冲
-// 工作Goroutine的panic在全部工作Goroutine退出后由调用Goroutine重新触发
-// 入参: ctx Context, workers 并发上限, memory 可用内存, run 按索引执行任务的函数
+// runTasksWithPool 优先复用持久化工作池及其专属缓冲执行平坦索引码块任务，消除重复创建Goroutine
+// 入参: ctx Context, pool 持久化工作池，可为nil, workers 并发上限, memory 可用内存, run 按索引执行任务的函数
 // 返回: error 取消或任务执行错误
-func (w decodeWork) runTasks(ctx context.Context, workers int, memory uint64, run func(context.Context, int, *blockScratch, bool) error) error {
+func (w decodeWork) runTasksWithPool(ctx context.Context, pool *waveletPool, workers int, memory uint64, run func(context.Context, int, *blockScratch, bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1455,8 +1478,13 @@ func (w decodeWork) runTasks(ctx context.Context, workers int, memory uint64, ru
 	}
 	reuseBlock := blockSize > 0
 	if workers == 1 {
-		scratch := acquireBlockScratch(blockSize)
-		defer releaseBlockScratch(scratch)
+		var scratch *blockScratch
+		if pool != nil {
+			scratch = pool.scratchFor(0, blockSize)
+		} else {
+			scratch = acquireBlockScratch(blockSize)
+			defer releaseBlockScratch(scratch)
+		}
 		for idx := 0; idx < w.count; idx++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1466,6 +1494,27 @@ func (w decodeWork) runTasks(ctx context.Context, workers int, memory uint64, ru
 			}
 		}
 		return ctx.Err()
+	}
+	if pool != nil && pool.capacity() >= 2 {
+		count := w.count
+		var next atomic.Int64
+		return pool.dispatchWorkers(ctx, min(workers, pool.capacity()), func(wctx context.Context, id int) error {
+			scratch := pool.scratchFor(id, blockSize)
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= count {
+					return nil
+				}
+				if err := wctx.Err(); err != nil {
+					next.Add(int64(count))
+					return err
+				}
+				if err := run(wctx, idx, scratch, reuseBlock); err != nil {
+					next.Add(int64(count))
+					return err
+				}
+			}
+		})
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()

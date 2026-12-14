@@ -138,13 +138,14 @@ type tagTree struct {
 
 // cachedBlock 保存区域解码复用的已解码码块系数快照
 type cachedBlock struct {
-	level   int
-	stamp   uint64
-	allZero bool
-	int32s  []int32
-	int64s  []int64
-	floats  []float64
-	bytes   uint64
+	level    int
+	stamp    uint64
+	allZero  bool
+	int32s   []int32
+	float32s []float32
+	int64s   []int64
+	floats   []float64
+	bytes    uint64
 }
 
 // regionBlockCache 为区域重建缓存共享的低频码块，受内存上限严格约束
@@ -177,15 +178,12 @@ func (r *packedHeaders) ReadByte() (byte, error) {
 }
 
 // readPacketHeader 解析数据包头并原地追加到复用贡献切片，码字仍留在输入源中
-// 入参: ctx 上下文, r 位流, bands 子带, layer 质量层, style 码块方式, dst 复用贡献切片
+// 入参: ctx Context, r 位流, bands 子带, layer 质量层, style 码块方式, dst 复用贡献切片
 // 返回: []packetContribution 各编码段的新增数据描述, error 错误信息
 func readPacketHeader(ctx context.Context, r *packetBits, bands []packetBand, layer int, style CodeBlockStyle, dst []packetContribution) ([]packetContribution, error) {
 	result := dst[:0]
 	if layer < 0 || layer >= 65535 {
 		return result, FormatError("packet layer index")
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
 	}
 	present, err := r.bit()
 	if err != nil {
@@ -195,8 +193,10 @@ func readPacketHeader(ctx context.Context, r *packetBits, bands []packetBand, la
 		for i := range bands {
 			band := &bands[i]
 			for j := range band.blocks {
-				if err := ctx.Err(); err != nil {
-					return result, err
+				if j&63 == 63 {
+					if err := ctx.Err(); err != nil {
+						return result, err
+					}
 				}
 				block := &band.blocks[j]
 				included := false
@@ -264,9 +264,11 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 	if count > total-block.passes {
 		return dst, FormatError("packet coding passes exceed bitplanes")
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return dst, err
+	for lCount := 0; ; lCount++ {
+		if lCount&63 == 63 {
+			if err := ctx.Err(); err != nil {
+				return dst, err
+			}
 		}
 		v, err := r.bit()
 		if err != nil {
@@ -385,11 +387,8 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 	}
 	var length uint64
 	for _, segment := range block.segments[:count] {
-		if err := ctx.Err(); err != nil {
-			return encodedBlock{}, codewordBuf, segmentsBuf, err
-		}
 		for i, part := range segment.parts {
-			if i&1023 == 0 {
+			if i&1023 == 1023 {
 				if err := ctx.Err(); err != nil {
 					return encodedBlock{}, codewordBuf, segmentsBuf, err
 				}
@@ -417,9 +416,6 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 	var data []byte
 	pos := 0
 	for i, segment := range block.segments[:count] {
-		if err := ctx.Err(); err != nil {
-			return encodedBlock{}, codewordBuf, segmentsBuf, err
-		}
 		if len(segment.parts) == 0 {
 			segments[i] = blockSegment{passes: segment.retained}
 			continue
@@ -1144,10 +1140,17 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	checked := 0
 	if volume.order == LRCP {
 		for layer := 0; layer < volume.layerEnd; layer++ {
 			for _, entry := range entries {
-				if err := visitPacketLayer(ctx, entry, layer, visit); err != nil {
+				if checked&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				checked++
+				if err := visitPacketLayer(entry, layer, visit); err != nil {
 					return err
 				}
 			}
@@ -1160,7 +1163,13 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 			}
 			for layer := 0; layer < volume.layerEnd; layer++ {
 				for _, entry := range entries[first:end] {
-					if err := visitPacketLayer(ctx, entry, layer, visit); err != nil {
+					if checked&63 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					checked++
+					if err := visitPacketLayer(entry, layer, visit); err != nil {
 						return err
 					}
 				}
@@ -1170,22 +1179,25 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 	} else {
 		for _, entry := range entries {
 			for layer := entry.area.nextLayer; layer < volume.layerEnd; layer++ {
-				if err := visitPacketLayer(ctx, entry, layer, visit); err != nil {
+				if checked&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				checked++
+				if err := visitPacketLayer(entry, layer, visit); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // visitPacketLayer 访问指定质量层的数据包，跳过已访问的层
-// 入参: ctx 上下文, entry 数据包区域, layer 质量层, visit 回调
+// 入参: entry 数据包区域, layer 质量层, visit 回调
 // 返回: error 错误信息
-func visitPacketLayer(ctx context.Context, entry packetAddress, layer int, visit func(packetAddress) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func visitPacketLayer(entry packetAddress, layer int, visit func(packetAddress) error) error {
 	if entry.area.nextLayer > layer {
 		return nil
 	}
@@ -1362,6 +1374,10 @@ func (b *cachedBlock) release() {
 	if b.int32s != nil {
 		releaseInt32Slice(b.int32s)
 		b.int32s = nil
+	}
+	if b.float32s != nil {
+		releaseFloat32Slice(b.float32s)
+		b.float32s = nil
 	}
 	if b.int64s != nil {
 		releaseInt64Slice(b.int64s)

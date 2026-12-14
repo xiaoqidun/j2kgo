@@ -395,7 +395,7 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	reversible := layout.coding.reversible
 	style := layout.coding.style
 	roi := layout.roi
-	err = work.runTasks(ctx, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	err = work.runTasksWithPool(ctx, pool, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		var buffer *codeBlock
 		if reuseBlock {
@@ -468,29 +468,32 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int, bandBounds, blockBounds image.Rectangle, xOffset, yOffset int, reversible bool, scale float64, limit int64, shift uint8, needRates bool) (int, float64, float64, error) {
 	b.roi = shift
 	bw := blockBounds.Dx()
+	stateStride := b.stateStride
 	planes := 0
 	var initBase, initROI float64
 	if b.use32 && mask == nil && shift == 0 {
 		mag32 := b.mag32
-		flags := b.flags
+		states := b.states
 		if reversible {
 			if samples.int32s != nil {
 				int32s := samples.int32s
 				limit32 := int32(min(limit, math.MaxInt32))
 				for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+					by := y - blockBounds.Min.Y
 					srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-					dstOff := (y - blockBounds.Min.Y) * bw
+					dstOff := by * bw
+					sOff := (by+1)*stateStride + 1
 					srcRow := int32s[srcOff : srcOff+bw]
 					mRow := mag32[dstOff : dstOff+bw]
-					fRow := flags[dstOff : dstOff+bw]
+					sRow := states[sOff : sOff+bw]
 					_ = mRow[bw-1]
-					_ = fRow[bw-1]
+					_ = sRow[bw-1]
 					for x, value := range srcRow {
 						if value <= -limit32 || value >= limit32 {
 							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 						}
 						if value < 0 {
-							fRow[x] = blockNegative
+							sRow[x] = t1Neg
 							value = -value
 						}
 						mag := uint32(value)
@@ -508,19 +511,21 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			}
 			integers := samples.integers
 			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+				by := y - blockBounds.Min.Y
 				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-				dstOff := (y - blockBounds.Min.Y) * bw
+				dstOff := by * bw
+				sOff := (by+1)*stateStride + 1
 				srcRow := integers[srcOff : srcOff+bw]
 				mRow := mag32[dstOff : dstOff+bw]
-				fRow := flags[dstOff : dstOff+bw]
+				sRow := states[sOff : sOff+bw]
 				_ = mRow[bw-1]
-				_ = fRow[bw-1]
+				_ = sRow[bw-1]
 				for x, value := range srcRow {
 					if value <= -limit || value >= limit {
 						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 					}
 					if value < 0 {
-						fRow[x] = blockNegative
+						sRow[x] = t1Neg
 						value = -value
 					}
 					mag := uint32(value)
@@ -538,13 +543,15 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 		}
 		floats := samples.floats
 		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+			by := y - blockBounds.Min.Y
 			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-			dstOff := (y - blockBounds.Min.Y) * bw
+			dstOff := by * bw
+			sOff := (by+1)*stateStride + 1
 			srcRow := floats[srcOff : srcOff+bw]
 			mRow := mag32[dstOff : dstOff+bw]
-			fRow := flags[dstOff : dstOff+bw]
+			sRow := states[sOff : sOff+bw]
 			_ = mRow[bw-1]
-			_ = fRow[bw-1]
+			_ = sRow[bw-1]
 			for x, sv := range srcRow {
 				v := sv / scale
 				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
@@ -555,7 +562,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 				}
 				if value < 0 {
-					fRow[x] = blockNegative
+					sRow[x] = t1Neg
 					value = -value
 				}
 				mag := uint32(value)
@@ -572,11 +579,15 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 		return planes, initBase, 0, nil
 	}
 	for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+		by := y - blockBounds.Min.Y
 		srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
-		dstRow := (y - blockBounds.Min.Y) * bw
+		dstRow := by * bw
+		sRowOff := (by+1)*stateStride + 1
 		for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
+			bx := x - blockBounds.Min.X
 			source := srcRow + x
-			target := dstRow + x - blockBounds.Min.X
+			target := dstRow + bx
+			si := sRowOff + bx
 			var value int64
 			if reversible {
 				if samples.int32s != nil {
@@ -598,7 +609,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				return 0, 0, 0, UnsupportedError("code-block coefficient precision")
 			}
 			if value < 0 {
-				b.flags[target] = blockNegative
+				b.states[si] = t1Neg
 				value = -value
 			}
 			mag := uint64(value)
@@ -613,7 +624,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			}
 			isROI := mask != nil && mask[source] && shift != 0
 			if isROI {
-				b.flags[target] |= blockROI
+				b.states[si] |= t1ROI
 				if depth != 0 {
 					depth += int(shift)
 				}

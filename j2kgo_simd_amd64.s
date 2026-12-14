@@ -1,0 +1,584 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build amd64
+
+#include "textflag.h"
+
+DATA ictConsts<>+0(SB)/4, $1.402
+DATA ictConsts<>+4(SB)/4, $0.34413
+DATA ictConsts<>+8(SB)/4, $0.71414
+DATA ictConsts<>+12(SB)/4, $1.772
+GLOBL ictConsts<>(SB), RODATA|NOPTR, $16
+
+DATA packF32Consts<>+0(SB)/4, $128.0
+DATA packF32Consts<>+4(SB)/4, $0.0
+DATA packF32Consts<>+8(SB)/4, $255.0
+DATA packF32Consts<>+12(SB)/4, $0.5
+GLOBL packF32Consts<>(SB), RODATA|NOPTR, $16
+
+DATA intConsts<>+0(SB)/4, $2
+DATA intConsts<>+4(SB)/4, $128
+DATA intConsts<>+8(SB)/4, $255
+DATA intConsts<>+12(SB)/4, $0xff000000
+DATA intConsts<>+16(SB)/4, $32768
+DATA intConsts<>+20(SB)/4, $91881
+DATA intConsts<>+24(SB)/4, $0xffffa7e7
+DATA intConsts<>+28(SB)/4, $0xffff492e
+DATA intConsts<>+32(SB)/4, $116130
+GLOBL intConsts<>(SB), RODATA|NOPTR, $36
+
+TEXT ·hasAVX2Asm(SB), NOSPLIT, $0-1
+	MOVL $1, AX
+	XORL CX, CX
+	CPUID
+	ANDL $0x18000000, CX
+	CMPL CX, $0x18000000
+	JNE  no_avx2
+	XORL CX, CX
+	XGETBV
+	ANDL $0x6, AX
+	CMPL AX, $0x6
+	JNE  no_avx2
+	MOVL $0, AX
+	XORL CX, CX
+	CPUID
+	CMPL AX, $7
+	JL   no_avx2
+	MOVL $7, AX
+	XORL CX, CX
+	CPUID
+	TESTL $0x20, BX
+	JZ   no_avx2
+	MOVB $1, ret+0(FP)
+	RET
+no_avx2:
+	MOVB $0, ret+0(FP)
+	RET
+
+TEXT ·lift53InvPredictI32AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	VPBROADCASTD intConsts<>+0(SB), Y0
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMOVDQU (SI)(AX*1), Y1
+	VMOVDQU 32(SI)(AX*1), Y3
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  32(DX)(AX*1), Y3, Y3
+	VPADDD  Y0, Y1, Y1
+	VPADDD  Y0, Y3, Y3
+	VPSRAD  $2, Y1, Y1
+	VPSRAD  $2, Y3, Y3
+	VMOVDQU (DI)(AX*1), Y2
+	VMOVDQU 32(DI)(AX*1), Y4
+	VPSUBD  Y1, Y2, Y2
+	VPSUBD  Y3, Y4, Y4
+	VMOVDQU Y2, (DI)(AX*1)
+	VMOVDQU Y4, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMOVDQU (SI)(AX*1), Y1
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  Y0, Y1, Y1
+	VPSRAD  $2, Y1, Y1
+	VMOVDQU (DI)(AX*1), Y2
+	VPSUBD  Y1, Y2, Y2
+	VMOVDQU Y2, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·lift53InvUpdateI32AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMOVDQU (SI)(AX*1), Y1
+	VMOVDQU 32(SI)(AX*1), Y2
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  32(DX)(AX*1), Y2, Y2
+	VPSRAD  $1, Y1, Y1
+	VPSRAD  $1, Y2, Y2
+	VPADDD  (DI)(AX*1), Y1, Y1
+	VPADDD  32(DI)(AX*1), Y2, Y2
+	VMOVDQU Y1, (DI)(AX*1)
+	VMOVDQU Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMOVDQU (SI)(AX*1), Y1
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPSRAD  $1, Y1, Y1
+	VPADDD  (DI)(AX*1), Y1, Y1
+	VMOVDQU Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·lift53FwdPredictI32AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMOVDQU (SI)(AX*1), Y1
+	VMOVDQU 32(SI)(AX*1), Y3
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  32(DX)(AX*1), Y3, Y3
+	VPSRAD  $1, Y1, Y1
+	VPSRAD  $1, Y3, Y3
+	VMOVDQU (DI)(AX*1), Y2
+	VMOVDQU 32(DI)(AX*1), Y4
+	VPSUBD  Y1, Y2, Y2
+	VPSUBD  Y3, Y4, Y4
+	VMOVDQU Y2, (DI)(AX*1)
+	VMOVDQU Y4, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMOVDQU (SI)(AX*1), Y1
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPSRAD  $1, Y1, Y1
+	VMOVDQU (DI)(AX*1), Y2
+	VPSUBD  Y1, Y2, Y2
+	VMOVDQU Y2, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·lift53FwdUpdateI32AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	VPBROADCASTD intConsts<>+0(SB), Y0
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMOVDQU (SI)(AX*1), Y1
+	VMOVDQU 32(SI)(AX*1), Y2
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  32(DX)(AX*1), Y2, Y2
+	VPADDD  Y0, Y1, Y1
+	VPADDD  Y0, Y2, Y2
+	VPSRAD  $2, Y1, Y1
+	VPSRAD  $2, Y2, Y2
+	VPADDD  (DI)(AX*1), Y1, Y1
+	VPADDD  32(DI)(AX*1), Y2, Y2
+	VMOVDQU Y1, (DI)(AX*1)
+	VMOVDQU Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMOVDQU (SI)(AX*1), Y1
+	VPADDD  (DX)(AX*1), Y1, Y1
+	VPADDD  Y0, Y1, Y1
+	VPSRAD  $2, Y1, Y1
+	VPADDD  (DI)(AX*1), Y1, Y1
+	VMOVDQU Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·scaleCopyF32AVX2(SB), NOSPLIT, $0-28
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS factor+24(FP), Y0
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMULPS  (SI)(AX*1), Y0, Y1
+	VMULPS  32(SI)(AX*1), Y0, Y2
+	VMOVUPS Y1, (DI)(AX*1)
+	VMOVUPS Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMULPS  (SI)(AX*1), Y0, Y1
+	VMOVUPS Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·lift97F32AVX2(SB), NOSPLIT, $0-36
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS factor+32(FP), Y0
+	SHLQ $2, CX
+	XORQ AX, AX
+loop16:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop8
+	VMOVUPS (SI)(AX*1), Y1
+	VMOVUPS 32(SI)(AX*1), Y2
+	VADDPS  (DX)(AX*1), Y1, Y1
+	VADDPS  32(DX)(AX*1), Y2, Y2
+	VMULPS  Y0, Y1, Y1
+	VMULPS  Y0, Y2, Y2
+	VADDPS  (DI)(AX*1), Y1, Y1
+	VADDPS  32(DI)(AX*1), Y2, Y2
+	VMOVUPS Y1, (DI)(AX*1)
+	VMOVUPS Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop16
+loop8:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPS (SI)(AX*1), Y1
+	VADDPS  (DX)(AX*1), Y1, Y1
+	VMULPS  Y0, Y1, Y1
+	VADDPS  (DI)(AX*1), Y1, Y1
+	VMOVUPS Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·scaleCopyF64AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSD factor+24(FP), Y0
+	SHLQ $3, CX
+	XORQ AX, AX
+loop8:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop4
+	VMOVUPD (SI)(AX*1), Y1
+	VMOVUPD 32(SI)(AX*1), Y2
+	VMULPD  Y0, Y1, Y1
+	VMULPD  Y0, Y2, Y2
+	VMOVUPD Y1, (DI)(AX*1)
+	VMOVUPD Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop8
+loop4:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPD (SI)(AX*1), Y1
+	VMULPD  Y0, Y1, Y1
+	VMOVUPD Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·lift97F64AVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSD factor+32(FP), Y0
+	SHLQ $3, CX
+	XORQ AX, AX
+loop8:
+	LEAQ 64(AX), R8
+	CMPQ R8, CX
+	JG   loop4
+	VMOVUPD (SI)(AX*1), Y1
+	VMOVUPD 32(SI)(AX*1), Y2
+	VADDPD  (DX)(AX*1), Y1, Y1
+	VADDPD  32(DX)(AX*1), Y2, Y2
+	VMULPD  Y0, Y1, Y1
+	VMULPD  Y0, Y2, Y2
+	VADDPD  (DI)(AX*1), Y1, Y1
+	VADDPD  32(DI)(AX*1), Y2, Y2
+	VMOVUPD Y1, (DI)(AX*1)
+	VMOVUPD Y2, 32(DI)(AX*1)
+	ADDQ $64, AX
+	JMP  loop8
+loop4:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPD (SI)(AX*1), Y1
+	VADDPD  (DX)(AX*1), Y1, Y1
+	VMULPD  Y0, Y1, Y1
+	VADDPD  (DI)(AX*1), Y1, Y1
+	VMOVUPD Y1, (DI)(AX*1)
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·ictInverseF32AVX2(SB), NOSPLIT, $0-32
+	MOVQ y+0(FP), DI
+	MOVQ cb+8(FP), SI
+	MOVQ cr+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS ictConsts<>+0(SB), Y0
+	VBROADCASTSS ictConsts<>+4(SB), Y1
+	VBROADCASTSS ictConsts<>+8(SB), Y2
+	VBROADCASTSS ictConsts<>+12(SB), Y3
+	SHLQ $2, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPS (DI)(AX*1), Y4
+	VMOVUPS (SI)(AX*1), Y5
+	VMOVUPS (DX)(AX*1), Y6
+	VMULPS  Y0, Y6, Y7
+	VADDPS  Y4, Y7, Y7
+	VMULPS  Y1, Y5, Y8
+	VSUBPS  Y8, Y4, Y8
+	VMULPS  Y2, Y6, Y9
+	VSUBPS  Y9, Y8, Y8
+	VMULPS  Y3, Y5, Y9
+	VADDPS  Y4, Y9, Y9
+	VMOVUPS Y7, (DI)(AX*1)
+	VMOVUPS Y8, (SI)(AX*1)
+	VMOVUPS Y9, (DX)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·sycc444ToRGBAOpaqueAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ cb+16(FP), DX
+	MOVQ cr+24(FP), R8
+	MOVQ n+32(FP), CX
+	VPBROADCASTD intConsts<>+4(SB), Y7
+	VPBROADCASTD intConsts<>+8(SB), Y8
+	VPBROADCASTD intConsts<>+12(SB), Y9
+	VPBROADCASTD intConsts<>+16(SB), Y10
+	VPBROADCASTD intConsts<>+20(SB), Y11
+	VPBROADCASTD intConsts<>+24(SB), Y12
+	VPBROADCASTD intConsts<>+28(SB), Y13
+	VPBROADCASTD intConsts<>+32(SB), Y14
+	VPXOR        Y15, Y15, Y15
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VPMOVZXBD (SI)(AX*1), Y0
+	VPMOVZXBD (DX)(AX*1), Y1
+	VPMOVZXBD (R8)(AX*1), Y2
+	VPSUBD    Y7, Y1, Y1
+	VPSUBD    Y7, Y2, Y2
+	VPSLLD    $16, Y0, Y0
+	VPADDD    Y10, Y0, Y0
+	VPMULLD   Y11, Y2, Y3
+	VPADDD    Y0, Y3, Y3
+	VPSRAD    $16, Y3, Y3
+	VPMULLD   Y12, Y1, Y4
+	VPMULLD   Y13, Y2, Y5
+	VPADDD    Y5, Y4, Y4
+	VPADDD    Y0, Y4, Y4
+	VPSRAD    $16, Y4, Y4
+	VPMULLD   Y14, Y1, Y5
+	VPADDD    Y0, Y5, Y5
+	VPSRAD    $16, Y5, Y5
+	VPMAXSD   Y15, Y3, Y3
+	VPMINSD   Y8, Y3, Y3
+	VPMAXSD   Y15, Y4, Y4
+	VPMINSD   Y8, Y4, Y4
+	VPMAXSD   Y15, Y5, Y5
+	VPMINSD   Y8, Y5, Y5
+	VPSLLD    $8, Y4, Y4
+	VPSLLD    $16, Y5, Y5
+	VPOR      Y4, Y3, Y3
+	VPOR      Y5, Y3, Y3
+	VPOR      Y9, Y3, Y3
+	VMOVDQU   Y3, (DI)(AX*4)
+	ADDQ $8, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·sycc420ToRGBAOpaqueAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ cb+16(FP), DX
+	MOVQ cr+24(FP), R8
+	MOVQ n+32(FP), CX
+	VPBROADCASTD intConsts<>+4(SB), Y7
+	VPBROADCASTD intConsts<>+8(SB), Y8
+	VPBROADCASTD intConsts<>+12(SB), Y9
+	VPBROADCASTD intConsts<>+16(SB), Y10
+	VPBROADCASTD intConsts<>+20(SB), Y11
+	VPBROADCASTD intConsts<>+24(SB), Y12
+	VPBROADCASTD intConsts<>+28(SB), Y13
+	VPBROADCASTD intConsts<>+32(SB), Y14
+	VPXOR        Y15, Y15, Y15
+	XORQ AX, AX
+	XORQ R9, R9
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VPMOVZXBD  (SI)(AX*1), Y0
+	VMOVD      (DX)(R9*1), X1
+	VPUNPCKLBW X1, X1, X1
+	VPMOVZXBD  X1, Y1
+	VMOVD      (R8)(R9*1), X2
+	VPUNPCKLBW X2, X2, X2
+	VPMOVZXBD  X2, Y2
+	VPSUBD     Y7, Y1, Y1
+	VPSUBD     Y7, Y2, Y2
+	VPSLLD     $16, Y0, Y0
+	VPADDD     Y10, Y0, Y0
+	VPMULLD    Y11, Y2, Y3
+	VPADDD     Y0, Y3, Y3
+	VPSRAD     $16, Y3, Y3
+	VPMULLD    Y12, Y1, Y4
+	VPMULLD    Y13, Y2, Y5
+	VPADDD     Y5, Y4, Y4
+	VPADDD     Y0, Y4, Y4
+	VPSRAD     $16, Y4, Y4
+	VPMULLD    Y14, Y1, Y5
+	VPADDD     Y0, Y5, Y5
+	VPSRAD     $16, Y5, Y5
+	VPMAXSD    Y15, Y3, Y3
+	VPMINSD    Y8, Y3, Y3
+	VPMAXSD    Y15, Y4, Y4
+	VPMINSD    Y8, Y4, Y4
+	VPMAXSD    Y15, Y5, Y5
+	VPMINSD    Y8, Y5, Y5
+	VPSLLD     $8, Y4, Y4
+	VPSLLD     $16, Y5, Y5
+	VPOR       Y4, Y3, Y3
+	VPOR       Y5, Y3, Y3
+	VPOR       Y9, Y3, Y3
+	VMOVDQU    Y3, (DI)(AX*4)
+	ADDQ $8, AX
+	ADDQ $4, R9
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·packRGBI32ToRGBAOpaqueAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ rp+8(FP), SI
+	MOVQ gp+16(FP), DX
+	MOVQ bp+24(FP), R8
+	MOVQ n+32(FP), CX
+	VPBROADCASTD intConsts<>+4(SB), Y0
+	VPBROADCASTD intConsts<>+8(SB), Y1
+	VPBROADCASTD intConsts<>+12(SB), Y2
+	VPXOR        Y3, Y3, Y3
+	SHLQ $2, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVDQU (SI)(AX*1), Y4
+	VMOVDQU (DX)(AX*1), Y5
+	VMOVDQU (R8)(AX*1), Y6
+	VPADDD  Y0, Y4, Y4
+	VPADDD  Y0, Y5, Y5
+	VPADDD  Y0, Y6, Y6
+	VPMAXSD Y3, Y4, Y4
+	VPMINSD Y1, Y4, Y4
+	VPMAXSD Y3, Y5, Y5
+	VPMINSD Y1, Y5, Y5
+	VPMAXSD Y3, Y6, Y6
+	VPMINSD Y1, Y6, Y6
+	VPSLLD  $8, Y5, Y5
+	VPSLLD  $16, Y6, Y6
+	VPOR    Y5, Y4, Y4
+	VPOR    Y6, Y4, Y4
+	VPOR    Y2, Y4, Y4
+	VMOVDQU Y4, (DI)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·packRGBF32ToRGBAOpaqueAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ rp+8(FP), SI
+	MOVQ gp+16(FP), DX
+	MOVQ bp+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS packF32Consts<>+0(SB), Y0
+	VBROADCASTSS packF32Consts<>+4(SB), Y1
+	VBROADCASTSS packF32Consts<>+8(SB), Y2
+	VBROADCASTSS packF32Consts<>+12(SB), Y3
+	VPBROADCASTD intConsts<>+12(SB), Y4
+	SHLQ $2, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPS    (SI)(AX*1), Y5
+	VMOVUPS    (DX)(AX*1), Y6
+	VMOVUPS    (R8)(AX*1), Y7
+	VADDPS     Y0, Y5, Y5
+	VADDPS     Y0, Y6, Y6
+	VADDPS     Y0, Y7, Y7
+	VMAXPS     Y1, Y5, Y5
+	VMINPS     Y2, Y5, Y5
+	VMAXPS     Y1, Y6, Y6
+	VMINPS     Y2, Y6, Y6
+	VMAXPS     Y1, Y7, Y7
+	VMINPS     Y2, Y7, Y7
+	VADDPS     Y3, Y5, Y5
+	VADDPS     Y3, Y6, Y6
+	VADDPS     Y3, Y7, Y7
+	VCVTTPS2DQ Y5, Y5
+	VCVTTPS2DQ Y6, Y6
+	VCVTTPS2DQ Y7, Y7
+	VPSLLD     $8, Y6, Y6
+	VPSLLD     $16, Y7, Y7
+	VPOR       Y6, Y5, Y5
+	VPOR       Y7, Y5, Y5
+	VPOR       Y4, Y5, Y5
+	VMOVDQU    Y5, (DI)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
