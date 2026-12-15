@@ -63,20 +63,6 @@ func lift53InvUpdateRowGeneric(dst, a, b []int32) {
 	}
 }
 
-// lift53FwdPredictRowGeneric 纯Go执行单行5/3垂直正变换奇位预测步骤
-// 入参: dst 目标奇位行, a 上相邻偶位行, b 下相邻偶位行
-func lift53FwdPredictRowGeneric(dst, a, b []int32) {
-	n := len(dst)
-	if n == 0 {
-		return
-	}
-	_ = a[n-1]
-	_ = b[n-1]
-	for i := range n {
-		dst[i] -= (a[i] + b[i]) >> 1
-	}
-}
-
 // lift53FwdUpdateRowGeneric 纯Go执行单行5/3垂直正变换偶位更新步骤
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func lift53FwdUpdateRowGeneric(dst, a, b []int32) {
@@ -88,6 +74,108 @@ func lift53FwdUpdateRowGeneric(dst, a, b []int32) {
 	_ = b[n-1]
 	for i := range n {
 		dst[i] += (a[i] + b[i] + 2) >> 2
+	}
+}
+
+// lift53InvPredictOutRowGeneric 纯Go执行单行5/3逆变换偶位预测并异地写出
+// 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
+func lift53InvPredictOutRowGeneric(dst, src, a, b []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] - ((a[i] + b[i] + 2) >> 2)
+	}
+}
+
+// lift53InvUpdateOutRowGeneric 纯Go执行单行5/3逆变换奇位更新并异地写出
+// 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
+func lift53InvUpdateOutRowGeneric(dst, src, a, b []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] + ((a[i] + b[i]) >> 1)
+	}
+}
+
+// lift53FwdPredictOutRowGeneric 纯Go执行单行5/3正变换奇位预测并异地写出
+// 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
+func lift53FwdPredictOutRowGeneric(dst, src, a, b []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] - ((a[i] + b[i]) >> 1)
+	}
+}
+
+// lift53FwdUpdateOutRowGeneric 纯Go执行单行5/3正变换偶位更新并异地写出
+// 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
+func lift53FwdUpdateOutRowGeneric(dst, src, a, b []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] + ((a[i] + b[i] + 2) >> 2)
+	}
+}
+
+// lift53InvUpdateInterleaveGeneric 纯Go执行5/3水平逆变换奇位更新并交错写回
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, hiFirst 高频是否位于偶位
+func lift53InvUpdateInterleaveGeneric(dst, hi, loA, loB []int32, hiFirst bool) {
+	n := len(hi)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = loA[n-1]
+	_ = loB[n-1]
+	if !hiFirst {
+		for i := range n {
+			la := loA[i]
+			h := hi[i] + ((la + loB[i]) >> 1)
+			dst[2*i] = la
+			dst[2*i+1] = h
+		}
+		return
+	}
+	for i := range n {
+		lb := loB[i]
+		h := hi[i] + ((loA[i] + lb) >> 1)
+		dst[2*i] = h
+		dst[2*i+1] = lb
+	}
+}
+
+// deinterleaveI32Generic 纯Go将交错int32行拆分为偶位与奇位切片
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func deinterleaveI32Generic(evenDst, oddDst, src []int32) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	for i := range n {
+		evenDst[i] = src[2*i]
+		oddDst[i] = src[2*i+1]
 	}
 }
 
@@ -118,6 +206,63 @@ func lift97RowF32Generic(dst, a, b []float32, factor float32) {
 	}
 }
 
+// lift97OutRowF32Generic 纯Go执行单行float32 9/7提升并异地写出，显式禁止FMA保证跨架构逐位一致
+// 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
+func lift97OutRowF32Generic(dst, src, a, b []float32, factor float32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] + float32(factor*(a[i]+b[i]))
+	}
+}
+
+// lift97InterleaveF32Generic 纯Go执行float32 9/7末步提升并交错写回，显式禁止FMA
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, factor 提升系数, hiFirst 高频是否位于偶位
+func lift97InterleaveF32Generic(dst, hi, loA, loB []float32, factor float32, hiFirst bool) {
+	n := len(hi)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = loA[n-1]
+	_ = loB[n-1]
+	if !hiFirst {
+		for i := range n {
+			la := loA[i]
+			h := hi[i] + float32(factor*(la+loB[i]))
+			dst[2*i] = la
+			dst[2*i+1] = h
+		}
+		return
+	}
+	for i := range n {
+		lb := loB[i]
+		h := hi[i] + float32(factor*(loA[i]+lb))
+		dst[2*i] = h
+		dst[2*i+1] = lb
+	}
+}
+
+// deinterleaveScaleF32Generic 纯Go单遍解交错并缩放float32行
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入, evenScale 偶位系数, oddScale 奇位系数
+func deinterleaveScaleF32Generic(evenDst, oddDst, src []float32, evenScale, oddScale float32) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	for i := range n {
+		evenDst[i] = src[2*i] * evenScale
+		oddDst[i] = src[2*i+1] * oddScale
+	}
+}
+
 // scaleCopyRowF64Generic 纯Go执行float64整行缩放复制
 // 入参: dst 目标行, src 源行, factor 缩放系数
 func scaleCopyRowF64Generic(dst, src []float64, factor float64) {
@@ -142,6 +287,177 @@ func lift97RowF64Generic(dst, a, b []float64, factor float64) {
 	_ = b[n-1]
 	for i := range n {
 		dst[i] = dst[i] + float64(factor*(a[i]+b[i]))
+	}
+}
+
+// lift97OutRowF64Generic 纯Go执行单行float64 9/7提升并异地写出，显式禁止FMA保证跨架构逐位一致
+// 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
+func lift97OutRowF64Generic(dst, src, a, b []float64, factor float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = a[n-1]
+	_ = b[n-1]
+	for i := range n {
+		dst[i] = src[i] + float64(factor*(a[i]+b[i]))
+	}
+}
+
+// lift97InterleaveF64Generic 纯Go执行float64 9/7末步提升并交错写回，显式禁止FMA
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, factor 提升系数, hiFirst 高频是否位于偶位
+func lift97InterleaveF64Generic(dst, hi, loA, loB []float64, factor float64, hiFirst bool) {
+	n := len(hi)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = loA[n-1]
+	_ = loB[n-1]
+	if !hiFirst {
+		for i := range n {
+			la := loA[i]
+			h := hi[i] + float64(factor*(la+loB[i]))
+			dst[2*i] = la
+			dst[2*i+1] = h
+		}
+		return
+	}
+	for i := range n {
+		lb := loB[i]
+		h := hi[i] + float64(factor*(loA[i]+lb))
+		dst[2*i] = h
+		dst[2*i+1] = lb
+	}
+}
+
+// deinterleaveScaleF64Generic 纯Go单遍解交错并缩放float64行
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入, evenScale 偶位系数, oddScale 奇位系数
+func deinterleaveScaleF64Generic(evenDst, oddDst, src []float64, evenScale, oddScale float64) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	for i := range n {
+		evenDst[i] = src[2*i] * evenScale
+		oddDst[i] = src[2*i+1] * oddScale
+	}
+}
+
+// rctInverseI32Generic 纯Go执行int32可逆分量逆变换
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+func rctInverseI32Generic(y, cb, cr []int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		g := a - ((b + c) >> 2)
+		y[i], cb[i], cr[i] = c+g, g, b+g
+	}
+}
+
+// storeComponentI32ToU8Generic 纯Go将int32样本裁剪偏移后写入8位分量行
+// 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func storeComponentI32ToU8Generic(dst []byte, src []int32, lo, hi, off int32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	for i, v := range src {
+		if v < lo {
+			v = lo
+		} else if v > hi {
+			v = hi
+		}
+		dst[i] = byte(v + off)
+	}
+}
+
+// storeComponentI32ToU16Generic 纯Go将int32样本裁剪偏移后按小端写入16位分量行
+// 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func storeComponentI32ToU16Generic(dst []byte, src []int32, lo, hi, off int32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	for i, v := range src {
+		if v < lo {
+			v = lo
+		} else if v > hi {
+			v = hi
+		}
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(v+off))
+	}
+}
+
+// storeComponentF32ToU8Generic 纯Go将float32样本偏移裁剪并按+0.5舍入写入8位分量行
+// 入参: dst 目标字节行, src 源float32行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func storeComponentF32ToU8Generic(dst []byte, src []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	if bias32 == 0 {
+		for i, v := range src {
+			val := v + fOff
+			if val < fLo {
+				val = fLo
+			} else if val > fHi {
+				val = fHi
+			}
+			dst[i] = byte(int32(val + 0.5))
+		}
+		return
+	}
+	for i, v := range src {
+		val := v + fOff
+		if val < fLo {
+			val = fLo
+		} else if val > fHi {
+			val = fHi
+		}
+		dst[i] = byte(int32(val+fBias+0.5) - bias32)
+	}
+}
+
+// storeComponentF32ToU16Generic 纯Go将float32样本偏移裁剪并按+0.5舍入按小端写入16位分量行
+// 入参: dst 目标字节行, src 源float32行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func storeComponentF32ToU16Generic(dst []byte, src []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	if bias32 == 0 {
+		for i, v := range src {
+			val := v + fOff
+			if val < fLo {
+				val = fLo
+			} else if val > fHi {
+				val = fHi
+			}
+			binary.LittleEndian.PutUint16(dst[i*2:], uint16(int32(val+0.5)))
+		}
+		return
+	}
+	for i, v := range src {
+		val := v + fOff
+		if val < fLo {
+			val = fLo
+		} else if val > fHi {
+			val = fHi
+		}
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(int32(val+fBias+0.5)-bias32))
 	}
 }
 
@@ -220,6 +536,74 @@ func sycc420ToRGBAOpaqueGeneric(dst, y, cb, cr []byte) {
 		y1 := int32(y[i+1])<<16 + syccQ16Half
 		p1 := uint64(clampByteInt32((y1+rD)>>16)) | uint64(clampByteInt32((y1+gD)>>16))<<8 | uint64(clampByteInt32((y1+bD)>>16))<<16 | 0xff000000
 		binary.LittleEndian.PutUint64(dst[i*4:], p0|p1<<32)
+	}
+}
+
+// sycc444ToRGBAGeneric 纯Go使用Q16精确整数定点执行8位4:4:4带Alpha的sYCC到NRGBA行转换
+// 入参: dst 目标RGBA行字节, y Y分量行, cb Cb分量行, cr Cr分量行, alpha Alpha分量行
+func sycc444ToRGBAGeneric(dst, y, cb, cr, alpha []byte) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	_ = alpha[n-1]
+	for i := range n {
+		yv := int32(y[i])<<16 + syccQ16Half
+		dcb := int32(cb[i]) - 128
+		dcr := int32(cr[i]) - 128
+		r := clampByteInt32((yv + dcr*syccQ16CrR) >> 16)
+		g := clampByteInt32((yv + dcb*syccQ16CbG + dcr*syccQ16CrG) >> 16)
+		b := clampByteInt32((yv + dcb*syccQ16CbB) >> 16)
+		binary.LittleEndian.PutUint32(dst[i*4:], r|g<<8|b<<16|uint32(alpha[i])<<24)
+	}
+}
+
+// sycc420ToRGBAGeneric 纯Go使用Q16精确整数定点执行8位4:2:0/4:2:2带Alpha的sYCC偶对齐行转换
+// 入参: dst 目标RGBA行字节, y 长度为2*m的Y分量行, cb 长度为m的Cb分量行, cr 长度为m的Cr分量行, alpha 长度为2*m的Alpha分量行
+func sycc420ToRGBAGeneric(dst, y, cb, cr, alpha []byte) {
+	n := len(y) &^ 1
+	if n == 0 {
+		return
+	}
+	pairs := n >> 1
+	_ = dst[n*4-1]
+	_ = cb[pairs-1]
+	_ = cr[pairs-1]
+	_ = alpha[n-1]
+	for p := range pairs {
+		dcb := int32(cb[p]) - 128
+		dcr := int32(cr[p]) - 128
+		rD := dcr * syccQ16CrR
+		gD := dcb*syccQ16CbG + dcr*syccQ16CrG
+		bD := dcb * syccQ16CbB
+		i := p * 2
+		y0 := int32(y[i])<<16 + syccQ16Half
+		p0 := uint64(clampByteInt32((y0+rD)>>16)) | uint64(clampByteInt32((y0+gD)>>16))<<8 | uint64(clampByteInt32((y0+bD)>>16))<<16 | uint64(alpha[i])<<24
+		y1 := int32(y[i+1])<<16 + syccQ16Half
+		p1 := uint64(clampByteInt32((y1+rD)>>16)) | uint64(clampByteInt32((y1+gD)>>16))<<8 | uint64(clampByteInt32((y1+bD)>>16))<<16 | uint64(alpha[i+1])<<24
+		binary.LittleEndian.PutUint64(dst[i*4:], p0|p1<<32)
+	}
+}
+
+// syccRGBAInPlaceGeneric 纯Go原地将RGBA行中的YCbCr三字节按Q16定点转换为RGB并保留Alpha字节
+// 入参: pix 4字节像素行切片
+func syccRGBAInPlaceGeneric(pix []byte) {
+	n := len(pix) >> 2
+	if n == 0 {
+		return
+	}
+	_ = pix[n*4-1]
+	for i := range n {
+		off := i * 4
+		yv := int32(pix[off])<<16 + syccQ16Half
+		dcb := int32(pix[off+1]) - 128
+		dcr := int32(pix[off+2]) - 128
+		pix[off] = byte(clampByteInt32((yv + dcr*syccQ16CrR) >> 16))
+		pix[off+1] = byte(clampByteInt32((yv + dcb*syccQ16CbG + dcr*syccQ16CrG) >> 16))
+		pix[off+2] = byte(clampByteInt32((yv + dcb*syccQ16CbB) >> 16))
 	}
 }
 

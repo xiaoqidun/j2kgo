@@ -28,16 +28,46 @@ func simdLift53InvUpdateRowI32(dst, a, b []int32) {
 	lift53InvUpdateRowGeneric(dst, a, b)
 }
 
-// simdLift53FwdPredictRowI32 在非SIMD平台回退至纯Go实现
-// 入参: dst 目标奇位行, a 上相邻偶位行, b 下相邻偶位行
-func simdLift53FwdPredictRowI32(dst, a, b []int32) {
-	lift53FwdPredictRowGeneric(dst, a, b)
-}
-
 // simdLift53FwdUpdateRowI32 在非SIMD平台回退至纯Go实现
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53FwdUpdateRowI32(dst, a, b []int32) {
 	lift53FwdUpdateRowGeneric(dst, a, b)
+}
+
+// simdLift53InvPredictOutRowI32 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
+func simdLift53InvPredictOutRowI32(dst, src, a, b []int32) {
+	lift53InvPredictOutRowGeneric(dst, src, a, b)
+}
+
+// simdLift53InvUpdateOutRowI32 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
+func simdLift53InvUpdateOutRowI32(dst, src, a, b []int32) {
+	lift53InvUpdateOutRowGeneric(dst, src, a, b)
+}
+
+// simdLift53FwdPredictOutRowI32 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
+func simdLift53FwdPredictOutRowI32(dst, src, a, b []int32) {
+	lift53FwdPredictOutRowGeneric(dst, src, a, b)
+}
+
+// simdLift53FwdUpdateOutRowI32 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
+func simdLift53FwdUpdateOutRowI32(dst, src, a, b []int32) {
+	lift53FwdUpdateOutRowGeneric(dst, src, a, b)
+}
+
+// simdLift53InvUpdateInterleaveI32 在非SIMD平台回退至纯Go实现
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, hiFirst 高频是否位于偶位
+func simdLift53InvUpdateInterleaveI32(dst, hi, loA, loB []int32, hiFirst bool) {
+	lift53InvUpdateInterleaveGeneric(dst, hi, loA, loB, hiFirst)
+}
+
+// simdDeinterleaveI32 在非SIMD平台回退至纯Go实现
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func simdDeinterleaveI32(evenDst, oddDst, src []int32) {
+	deinterleaveI32Generic(evenDst, oddDst, src)
 }
 
 // simdScaleCopyRowF32 在非SIMD平台回退至纯Go实现
@@ -52,6 +82,24 @@ func simdLift97RowF32(dst, a, b []float32, factor float32) {
 	lift97RowF32Generic(dst, a, b, factor)
 }
 
+// simdLift97OutRowF32 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
+func simdLift97OutRowF32(dst, src, a, b []float32, factor float32) {
+	lift97OutRowF32Generic(dst, src, a, b, factor)
+}
+
+// simdLift97InterleaveF32 在非SIMD平台回退至纯Go实现
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, factor 提升系数, hiFirst 高频是否位于偶位
+func simdLift97InterleaveF32(dst, hi, loA, loB []float32, factor float32, hiFirst bool) {
+	lift97InterleaveF32Generic(dst, hi, loA, loB, factor, hiFirst)
+}
+
+// simdDeinterleaveScaleF32 在非SIMD平台回退至纯Go实现
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入, evenScale 偶位系数, oddScale 奇位系数
+func simdDeinterleaveScaleF32(evenDst, oddDst, src []float32, evenScale, oddScale float32) {
+	deinterleaveScaleF32Generic(evenDst, oddDst, src, evenScale, oddScale)
+}
+
 // simdScaleCopyRowF64 在非SIMD平台回退至纯Go实现
 // 入参: dst 目标行, src 源行, factor 缩放系数
 func simdScaleCopyRowF64(dst, src []float64, factor float64) {
@@ -62,6 +110,54 @@ func simdScaleCopyRowF64(dst, src []float64, factor float64) {
 // 入参: dst 目标行, a 上相邻行, b 下相邻行, factor 提升系数
 func simdLift97RowF64(dst, a, b []float64, factor float64) {
 	lift97RowF64Generic(dst, a, b, factor)
+}
+
+// simdLift97OutRowF64 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
+func simdLift97OutRowF64(dst, src, a, b []float64, factor float64) {
+	lift97OutRowF64Generic(dst, src, a, b, factor)
+}
+
+// simdLift97InterleaveF64 在非SIMD平台回退至纯Go实现
+// 入参: dst 交错目标行, hi 高频输入, loA 左侧低频, loB 右侧低频, factor 提升系数, hiFirst 高频是否位于偶位
+func simdLift97InterleaveF64(dst, hi, loA, loB []float64, factor float64, hiFirst bool) {
+	lift97InterleaveF64Generic(dst, hi, loA, loB, factor, hiFirst)
+}
+
+// simdDeinterleaveScaleF64 在非SIMD平台回退至纯Go实现
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入, evenScale 偶位系数, oddScale 奇位系数
+func simdDeinterleaveScaleF64(evenDst, oddDst, src []float64, evenScale, oddScale float64) {
+	deinterleaveScaleF64Generic(evenDst, oddDst, src, evenScale, oddScale)
+}
+
+// simdRCTInverseI32 在非SIMD平台回退至纯Go实现
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+func simdRCTInverseI32(y, cb, cr []int32) {
+	rctInverseI32Generic(y, cb, cr)
+}
+
+// simdStoreComponentI32ToU8 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func simdStoreComponentI32ToU8(dst []byte, src []int32, lo, hi, off int32) {
+	storeComponentI32ToU8Generic(dst, src, lo, hi, off)
+}
+
+// simdStoreComponentI32ToU16 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func simdStoreComponentI32ToU16(dst []byte, src []int32, lo, hi, off int32) {
+	storeComponentI32ToU16Generic(dst, src, lo, hi, off)
+}
+
+// simdStoreComponentF32ToU8 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标字节行, src 源float32行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func simdStoreComponentF32ToU8(dst []byte, src []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	storeComponentF32ToU8Generic(dst, src, fLo, fHi, fOff, fBias, bias32)
+}
+
+// simdStoreComponentF32ToU16 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标字节行, src 源float32行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func simdStoreComponentF32ToU16(dst []byte, src []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	storeComponentF32ToU16Generic(dst, src, fLo, fHi, fOff, fBias, bias32)
 }
 
 // simdICTInverseF32 在非SIMD平台回退至纯Go实现
@@ -80,6 +176,24 @@ func simdSYCC444ToRGBAOpaque(dst, y, cb, cr []byte) {
 // 入参: dst 目标RGBA行字节, y 长度为2*m的Y分量行, cb 长度为m的Cb分量行, cr 长度为m的Cr分量行
 func simdSYCC420ToRGBAOpaque(dst, y, cb, cr []byte) {
 	sycc420ToRGBAOpaqueGeneric(dst, y, cb, cr)
+}
+
+// simdSYCC444ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y Y分量行, cb Cb分量行, cr Cr分量行, alpha Alpha分量行
+func simdSYCC444ToRGBA(dst, y, cb, cr, alpha []byte) {
+	sycc444ToRGBAGeneric(dst, y, cb, cr, alpha)
+}
+
+// simdSYCC420ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y 长度为2*m的Y分量行, cb 长度为m的Cb分量行, cr 长度为m的Cr分量行, alpha 长度为2*m的Alpha分量行
+func simdSYCC420ToRGBA(dst, y, cb, cr, alpha []byte) {
+	sycc420ToRGBAGeneric(dst, y, cb, cr, alpha)
+}
+
+// simdSYCCRGBAInPlace 在非SIMD平台回退至纯Go实现
+// 入参: pix 4字节像素行切片
+func simdSYCCRGBAInPlace(pix []byte) {
+	syccRGBAInPlaceGeneric(pix)
 }
 
 // simdPackRGBI32ToRGBAOpaque 在非SIMD平台回退至纯Go实现

@@ -692,7 +692,15 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 	n := bw * bh
 	entry := &cachedBlock{level: level}
 	states, lowest := decoded.states, decoded.lowest
-	stateStride := decoded.stateStride
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonLow := decoded.commonLow
+	var midBit64 uint64
+	if uniformLow && commonLow > 0 {
+		midBit64 = uint64(1) << (commonLow - 1)
+	}
+	midBit32 := uint32(midBit64)
+	commonHalf := halfExpTable[commonLow]
 	rowWords := (bh + 63) >> 6
 	var zero T
 	switch any(zero).(type) {
@@ -711,12 +719,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -724,7 +736,9 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit32
+						} else if low := lRow[x]; low > 0 {
 							v |= uint32(1) << (low - 1)
 						}
 						val := int32(v)
@@ -748,12 +762,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -761,7 +779,9 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lRow[x]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int32(v)
@@ -796,12 +816,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -809,7 +833,9 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lRow[x]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int64(v)
@@ -833,12 +859,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -846,7 +876,9 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lRow[x]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int64(v)
@@ -881,12 +913,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -894,7 +930,11 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lRow[x]]
+						}
+						val := float32((float64(v) + half) * scale)
 						if st&t1Neg != 0 {
 							val = -val
 						}
@@ -915,12 +955,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -928,7 +972,11 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lRow[x]]
+						}
+						val := float32((float64(v) + half) * scale)
 						if st&t1Neg != 0 {
 							val = -val
 						}
@@ -960,12 +1008,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -973,7 +1025,11 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						val := (float64(v) + halfExpTable[lRow[x]]) * scale
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lRow[x]]
+						}
+						val := (float64(v) + half) * scale
 						if st&t1Neg != 0 {
 							val = -val
 						}
@@ -994,12 +1050,16 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstRow := buf[srcRow : srcRow+bw]
-					for x, st := range sRow {
+					_ = sRow[(bw-1)*4]
+					_ = mRow[bw-1]
+					_ = dstRow[bw-1]
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -1007,7 +1067,11 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 						if v == 0 {
 							continue
 						}
-						val := (float64(v) + halfExpTable[lRow[x]]) * scale
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lRow[x]]
+						}
+						val := (float64(v) + half) * scale
 						if st&t1Neg != 0 {
 							val = -val
 						}
@@ -1143,7 +1207,9 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 	yStart := intersection.Min.Y - blockBounds.Min.Y
 	yEnd := intersection.Max.Y - blockBounds.Min.Y
 	states, lowest := decoded.states, decoded.lowest
-	stateStride := decoded.stateStride
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonLow := decoded.commonLow
 	ox := int(orientation & 1)
 	oy := int(orientation >> 1)
 	step := 1
@@ -1154,6 +1220,11 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 	}
 	firstWord, lastWord := yStart>>6, (yEnd-1)>>6
 	if reversible {
+		var midBit64 uint64
+		if uniformLow && commonLow > 0 {
+			midBit64 = uint64(1) << (commonLow - 1)
+		}
+		midBit32 := uint32(midBit64)
 		if decoded.use32 {
 			mag32 := decoded.mag32
 			for word := firstWord; word <= lastWord; word++ {
@@ -1170,26 +1241,65 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 					}
 					y := blockBounds.Min.Y + by
 					srcRow := by*bw + xShift
-					sOff := (by+1)*stateStride + 1 + xShift
-					sRow := states[sOff : sOff+count]
+					sOff := (by>>2)*stripeStride + (xShift+1)*4 + (by & 3)
+					sRow := states[sOff : sOff+(count-1)*4+1]
 					mRow := mag32[srcRow : srcRow+count]
-					lRow := lowest[srcRow : srcRow+count]
 					ty := y
 					if level > 0 {
 						ty = y*2 + oy
 					}
 					dstRow := data[(ty-window.Min.Y)*winW+dstBaseX:]
-					_ = sRow[count-1]
+					_ = sRow[(count-1)*4]
 					_ = mRow[count-1]
-					_ = lRow[count-1]
 					_ = dstRow[(count-1)*step]
+					if uniformLow {
+						x := 0
+						for ; x+4 <= count; x += 4 {
+							if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
+								continue
+							}
+							for k := x; k < x+4; k++ {
+								st := sRow[k*4]
+								if st&t1Sig == 0 {
+									continue
+								}
+								v := mRow[k]
+								if v == 0 {
+									continue
+								}
+								val := int64(v | midBit32)
+								if st&t1Neg != 0 {
+									val = -val
+								}
+								dstRow[k*step] = T(val)
+							}
+						}
+						for ; x < count; x++ {
+							st := sRow[x*4]
+							if st&t1Sig == 0 {
+								continue
+							}
+							v := mRow[x]
+							if v == 0 {
+								continue
+							}
+							val := int64(v | midBit32)
+							if st&t1Neg != 0 {
+								val = -val
+							}
+							dstRow[x*step] = T(val)
+						}
+						continue
+					}
+					lRow := lowest[srcRow : srcRow+count]
+					_ = lRow[count-1]
 					x := 0
 					for ; x+4 <= count; x += 4 {
-						if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 							continue
 						}
 						for k := x; k < x+4; k++ {
-							st := sRow[k]
+							st := sRow[k*4]
 							if st&t1Sig == 0 {
 								continue
 							}
@@ -1208,7 +1318,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 						}
 					}
 					for ; x < count; x++ {
-						st := sRow[x]
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -1244,8 +1354,8 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				}
 				y := blockBounds.Min.Y + by
 				srcRow := by*bw + xShift
-				sOff := (by+1)*stateStride + 1 + xShift
-				sRow := states[sOff : sOff+count]
+				sOff := (by>>2)*stripeStride + (xShift+1)*4 + (by & 3)
+				sRow := states[sOff : sOff+(count-1)*4+1]
 				mRow := mag64[srcRow : srcRow+count]
 				lRow := lowest[srcRow : srcRow+count]
 				ty := y
@@ -1253,11 +1363,12 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 					ty = y*2 + oy
 				}
 				dstRow := data[(ty-window.Min.Y)*winW+dstBaseX:]
-				_ = sRow[count-1]
+				_ = sRow[(count-1)*4]
 				_ = mRow[count-1]
 				_ = lRow[count-1]
 				_ = dstRow[(count-1)*step]
-				for x, st := range sRow {
+				for x := range count {
+					st := sRow[x*4]
 					if st&t1Sig == 0 {
 						continue
 					}
@@ -1265,7 +1376,9 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 					if v == 0 {
 						continue
 					}
-					if low := lRow[x]; low > 0 {
+					if uniformLow {
+						v |= midBit64
+					} else if low := lRow[x]; low > 0 {
 						v |= uint64(1) << (low - 1)
 					}
 					val := int64(v)
@@ -1278,6 +1391,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 		}
 		return
 	}
+	commonHalf := halfExpTable[commonLow]
 	if decoded.use32 {
 		mag32 := decoded.mag32
 		for word := firstWord; word <= lastWord; word++ {
@@ -1294,26 +1408,65 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				}
 				y := blockBounds.Min.Y + by
 				srcRow := by*bw + xShift
-				sOff := (by+1)*stateStride + 1 + xShift
-				sRow := states[sOff : sOff+count]
+				sOff := (by>>2)*stripeStride + (xShift+1)*4 + (by & 3)
+				sRow := states[sOff : sOff+(count-1)*4+1]
 				mRow := mag32[srcRow : srcRow+count]
-				lRow := lowest[srcRow : srcRow+count]
 				ty := y
 				if level > 0 {
 					ty = y*2 + oy
 				}
 				dstRow := data[(ty-window.Min.Y)*winW+dstBaseX:]
-				_ = sRow[count-1]
+				_ = sRow[(count-1)*4]
 				_ = mRow[count-1]
-				_ = lRow[count-1]
 				_ = dstRow[(count-1)*step]
+				if uniformLow {
+					x := 0
+					for ; x+4 <= count; x += 4 {
+						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
+							continue
+						}
+						for k := x; k < x+4; k++ {
+							st := sRow[k*4]
+							if st&t1Sig == 0 {
+								continue
+							}
+							v := mRow[k]
+							if v == 0 {
+								continue
+							}
+							val := (float64(v) + commonHalf) * scale
+							if st&t1Neg != 0 {
+								val = -val
+							}
+							dstRow[k*step] = T(val)
+						}
+					}
+					for ; x < count; x++ {
+						st := sRow[x*4]
+						if st&t1Sig == 0 {
+							continue
+						}
+						v := mRow[x]
+						if v == 0 {
+							continue
+						}
+						val := (float64(v) + commonHalf) * scale
+						if st&t1Neg != 0 {
+							val = -val
+						}
+						dstRow[x*step] = T(val)
+					}
+					continue
+				}
+				lRow := lowest[srcRow : srcRow+count]
+				_ = lRow[count-1]
 				x := 0
 				for ; x+4 <= count; x += 4 {
-					if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+					if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 						continue
 					}
 					for k := x; k < x+4; k++ {
-						st := sRow[k]
+						st := sRow[k*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -1329,7 +1482,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 					}
 				}
 				for ; x < count; x++ {
-					st := sRow[x]
+					st := sRow[x*4]
 					if st&t1Sig == 0 {
 						continue
 					}
@@ -1362,8 +1515,8 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 			}
 			y := blockBounds.Min.Y + by
 			srcRow := by*bw + xShift
-			sOff := (by+1)*stateStride + 1 + xShift
-			sRow := states[sOff : sOff+count]
+			sOff := (by>>2)*stripeStride + (xShift+1)*4 + (by & 3)
+			sRow := states[sOff : sOff+(count-1)*4+1]
 			mRow := mag64[srcRow : srcRow+count]
 			lRow := lowest[srcRow : srcRow+count]
 			ty := y
@@ -1371,11 +1524,12 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				ty = y*2 + oy
 			}
 			dstRow := data[(ty-window.Min.Y)*winW+dstBaseX:]
-			_ = sRow[count-1]
+			_ = sRow[(count-1)*4]
 			_ = mRow[count-1]
 			_ = lRow[count-1]
 			_ = dstRow[(count-1)*step]
-			for x, st := range sRow {
+			for x := range count {
+				st := sRow[x*4]
 				if st&t1Sig == 0 {
 					continue
 				}
@@ -1383,7 +1537,11 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				if v == 0 {
 					continue
 				}
-				val := (float64(v) + halfExpTable[lRow[x]]) * scale
+				half := commonHalf
+				if !uniformLow {
+					half = halfExpTable[lRow[x]]
+				}
+				val := (float64(v) + half) * scale
 				if st&t1Neg != 0 {
 					val = -val
 				}
@@ -1393,7 +1551,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 	}
 }
 
-// inverseWindow53 使用多核工作池与行主序原地SIMD垂直提升对交错系数执行单级二维5/3逆变换
+// inverseWindow53 使用多核工作池与AVX2/NEON水平及垂直SIMD对交错系数执行单级二维5/3逆变换
 // 入参: ctx Context, pool 持久化工作池, data 交错样本, window 窗口, workers 并发数
 // 返回: error 错误信息
 func inverseWindow53[T int32 | int64](ctx context.Context, pool *waveletPool, data []T, window image.Rectangle, workers int) error {
@@ -1401,7 +1559,28 @@ func inverseWindow53[T int32 | int64](ctx context.Context, pool *waveletPool, da
 	originX, originY := window.Min.X, window.Min.Y
 	if w > 1 || originX&1 != 0 {
 		active := min(workers, max(1, h/4))
-		if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		if d32, ok := any(data).([]int32); ok && w >= 16 {
+			slots := 1
+			if active > 1 && h > 1 && pool != nil {
+				slots = min(active, h, pool.capacity())
+			}
+			work := acquireInt32Slice(slots*w, false)
+			defer releaseInt32Slice(work)
+			if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					waveletRow53InverseInterleavedI32(d32[y*w:(y+1)*w], scratch, originX)
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1437,7 +1616,7 @@ func inverseWindow53[T int32 | int64](ctx context.Context, pool *waveletPool, da
 	})
 }
 
-// inverseWindow97F32 使用多核工作池与行主序原地AVX2/NEON SIMD对交错系数执行单级float32二维9/7逆变换
+// inverseWindow97F32 使用多核工作池与AVX2/NEON水平及垂直SIMD对交错系数执行单级float32二维9/7逆变换
 // 入参: ctx Context, pool 持久化工作池, data 交错样本, window 窗口, workers 并发数
 // 返回: error 错误信息
 func inverseWindow97F32(ctx context.Context, pool *waveletPool, data []float32, window image.Rectangle, workers int) error {
@@ -1445,7 +1624,28 @@ func inverseWindow97F32(ctx context.Context, pool *waveletPool, data []float32, 
 	originX, originY := window.Min.X, window.Min.Y
 	if w > 1 || originX&1 != 0 {
 		active := min(workers, max(1, h/4))
-		if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		if w >= 16 {
+			slots := 1
+			if active > 1 && h > 1 && pool != nil {
+				slots = min(active, h, pool.capacity())
+			}
+			work := acquireFloat32Slice(slots*w, false)
+			defer releaseFloat32Slice(work)
+			if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					waveletRow97InverseInterleavedF32(data[y*w:(y+1)*w], scratch, originX)
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {
@@ -1498,7 +1698,7 @@ func inverseWindow97F32(ctx context.Context, pool *waveletPool, data []float32, 
 	})
 }
 
-// inverseWindow97 使用多核工作池与行主序原地垂直提升对交错系数执行单级float64二维9/7逆变换
+// inverseWindow97 使用多核工作池与AVX2/NEON水平及垂直SIMD对交错系数执行单级float64二维9/7逆变换
 // 入参: ctx Context, pool 持久化工作池, data 交错样本, window 窗口, workers 并发数
 // 返回: error 错误信息
 func inverseWindow97(ctx context.Context, pool *waveletPool, data []float64, window image.Rectangle, workers int) error {
@@ -1506,7 +1706,28 @@ func inverseWindow97(ctx context.Context, pool *waveletPool, data []float64, win
 	originX, originY := window.Min.X, window.Min.Y
 	if w > 1 || originX&1 != 0 {
 		active := min(workers, max(1, h/4))
-		if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+		if w >= 8 {
+			slots := 1
+			if active > 1 && h > 1 && pool != nil {
+				slots = min(active, h, pool.capacity())
+			}
+			work := acquireFloat64Slice(slots*w, false)
+			defer releaseFloat64Slice(work)
+			if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					waveletRow97InverseInterleavedF64(data[y*w:(y+1)*w], scratch, originX)
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			for y := start; y < end; y++ {
 				if (y-start)&31 == 0 {
 					if err := wctx.Err(); err != nil {

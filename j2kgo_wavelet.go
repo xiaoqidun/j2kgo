@@ -763,78 +763,6 @@ func liftCols53InverseI32(data []int32, stride, w, h, originY int) {
 	}
 }
 
-// liftCols53ForwardI32 行主序原地执行int32垂直5/3单趟融合正提升，通过SIMD按行向量化
-// 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, originY 纵轴起点
-func liftCols53ForwardI32(data []int32, stride, w, h, originY int) {
-	if w == 0 || h == 0 {
-		return
-	}
-	if h == 1 {
-		if originY&1 != 0 {
-			row := data[:w]
-			for x := range row {
-				row[x] <<= 1
-			}
-		}
-		return
-	}
-	last := h - 1
-	if originY&1 != 0 {
-		simdLift53FwdPredictRowI32(data[:w], data[stride:stride+w], data[stride:stride+w])
-		for y := 2; y < last; y += 2 {
-			rPrev := data[(y-2)*stride : (y-2)*stride+w]
-			rOdd := data[(y-1)*stride : (y-1)*stride+w]
-			rCur := data[y*stride : y*stride+w]
-			rNext := data[(y+1)*stride : (y+1)*stride+w]
-			simdLift53FwdPredictRowI32(rCur, rOdd, rNext)
-			simdLift53FwdUpdateRowI32(rOdd, rPrev, rCur)
-		}
-		if last&1 == 0 {
-			rPrev := data[(last-2)*stride : (last-2)*stride+w]
-			rOdd := data[(last-1)*stride : (last-1)*stride+w]
-			rLast := data[last*stride : last*stride+w]
-			simdLift53FwdPredictRowI32(rLast, rOdd, rOdd)
-			simdLift53FwdUpdateRowI32(rOdd, rPrev, rLast)
-		} else {
-			rPrev := data[(last-1)*stride : (last-1)*stride+w]
-			rLast := data[last*stride : last*stride+w]
-			simdLift53FwdUpdateRowI32(rLast, rPrev, rPrev)
-		}
-		return
-	}
-	if last == 1 {
-		r0 := data[:w]
-		r1 := data[stride : stride+w]
-		simdLift53FwdPredictRowI32(r1, r0, r0)
-		simdLift53FwdUpdateRowI32(r0, r1, r1)
-		return
-	}
-	r0 := data[:w]
-	r1 := data[stride : stride+w]
-	r2 := data[2*stride : 2*stride+w]
-	simdLift53FwdPredictRowI32(r1, r0, r2)
-	simdLift53FwdUpdateRowI32(r0, r1, r1)
-	for y := 3; y < last; y += 2 {
-		rPrev := data[(y-2)*stride : (y-2)*stride+w]
-		rEven := data[(y-1)*stride : (y-1)*stride+w]
-		rCur := data[y*stride : y*stride+w]
-		rNext := data[(y+1)*stride : (y+1)*stride+w]
-		simdLift53FwdPredictRowI32(rCur, rEven, rNext)
-		simdLift53FwdUpdateRowI32(rEven, rPrev, rCur)
-	}
-	if last&1 == 1 {
-		rPrev := data[(last-2)*stride : (last-2)*stride+w]
-		rEven := data[(last-1)*stride : (last-1)*stride+w]
-		rLast := data[last*stride : last*stride+w]
-		simdLift53FwdPredictRowI32(rLast, rEven, rEven)
-		simdLift53FwdUpdateRowI32(rEven, rPrev, rLast)
-	} else {
-		rPrev := data[(last-1)*stride : (last-1)*stride+w]
-		rLast := data[last*stride : last*stride+w]
-		simdLift53FwdUpdateRowI32(rLast, rPrev, rPrev)
-	}
-}
-
 // liftCols53RowMajorI64 行主序原地执行int64垂直5/3单趟融合提升
 // 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, originY 纵轴起点, inverse 是否逆变换
 func liftCols53RowMajorI64(data []int64, stride, w, h, originY int, inverse bool) {
@@ -1007,6 +935,78 @@ func liftCols97PairF32(data []float32, stride, w, h, parityFirst int, f1, f2 flo
 	}
 }
 
+// liftCols97PairOutF32 行主序单趟融合执行两轮float32垂直9/7提升并单向写入目标缓冲，借L1双行缓冲消除目标回读冲突
+// 入参: dst 输出行主序样本, dstStride 输出行跨度, src 输入行主序样本, srcStride 输入行跨度, w 有效列数, h 行数, parityFirst 首轮奇偶性, f1 首轮系数, f2 次轮系数
+func liftCols97PairOutF32(dst []float32, dstStride int, src []float32, srcStride, w, h, parityFirst int, f1, f2 float32) {
+	var bufA, bufB [waveletColStrip]float32
+	prevBuf := bufA[:w]
+	curBuf := bufB[:w]
+	last := h - 1
+	if parityFirst == 0 {
+		simdLift97OutRowF32(prevBuf, src[:w], src[srcStride:srcStride+w], src[srcStride:srcStride+w], f1)
+		copy(dst[:w], prevBuf)
+		for y := 2; y < last; y += 2 {
+			dOdd := dst[(y-1)*dstStride : (y-1)*dstStride+w]
+			sOdd := src[(y-1)*srcStride : (y-1)*srcStride+w]
+			sCur := src[y*srcStride : y*srcStride+w]
+			sNext := src[(y+1)*srcStride : (y+1)*srcStride+w]
+			simdLift97OutRowF32(curBuf, sCur, sOdd, sNext, f1)
+			simdLift97OutRowF32(dOdd, sOdd, prevBuf, curBuf, f2)
+			copy(dst[y*dstStride:y*dstStride+w], curBuf)
+			prevBuf, curBuf = curBuf, prevBuf
+		}
+		if last&1 == 0 {
+			dOdd := dst[(last-1)*dstStride : (last-1)*dstStride+w]
+			sOdd := src[(last-1)*srcStride : (last-1)*srcStride+w]
+			sLast := src[last*srcStride : last*srcStride+w]
+			simdLift97OutRowF32(curBuf, sLast, sOdd, sOdd, f1)
+			simdLift97OutRowF32(dOdd, sOdd, prevBuf, curBuf, f2)
+			copy(dst[last*dstStride:last*dstStride+w], curBuf)
+		} else {
+			dLast := dst[last*dstStride : last*dstStride+w]
+			sLast := src[last*srcStride : last*srcStride+w]
+			simdLift97OutRowF32(dLast, sLast, prevBuf, prevBuf, f2)
+		}
+		return
+	}
+	if last == 1 {
+		s0 := src[:w]
+		s1 := src[srcStride : srcStride+w]
+		simdLift97OutRowF32(prevBuf, s1, s0, s0, f1)
+		simdLift97OutRowF32(dst[:w], s0, prevBuf, prevBuf, f2)
+		copy(dst[dstStride:dstStride+w], prevBuf)
+		return
+	}
+	s0 := src[:w]
+	s1 := src[srcStride : srcStride+w]
+	s2 := src[2*srcStride : 2*srcStride+w]
+	simdLift97OutRowF32(prevBuf, s1, s0, s2, f1)
+	simdLift97OutRowF32(dst[:w], s0, prevBuf, prevBuf, f2)
+	copy(dst[dstStride:dstStride+w], prevBuf)
+	for y := 3; y < last; y += 2 {
+		dEven := dst[(y-1)*dstStride : (y-1)*dstStride+w]
+		sEven := src[(y-1)*srcStride : (y-1)*srcStride+w]
+		sCur := src[y*srcStride : y*srcStride+w]
+		sNext := src[(y+1)*srcStride : (y+1)*srcStride+w]
+		simdLift97OutRowF32(curBuf, sCur, sEven, sNext, f1)
+		simdLift97OutRowF32(dEven, sEven, prevBuf, curBuf, f2)
+		copy(dst[y*dstStride:y*dstStride+w], curBuf)
+		prevBuf, curBuf = curBuf, prevBuf
+	}
+	if last&1 == 1 {
+		dEven := dst[(last-1)*dstStride : (last-1)*dstStride+w]
+		sEven := src[(last-1)*srcStride : (last-1)*srcStride+w]
+		sLast := src[last*srcStride : last*srcStride+w]
+		simdLift97OutRowF32(curBuf, sLast, sEven, sEven, f1)
+		simdLift97OutRowF32(dEven, sEven, prevBuf, curBuf, f2)
+		copy(dst[last*dstStride:last*dstStride+w], curBuf)
+	} else {
+		dLast := dst[last*dstStride : last*dstStride+w]
+		sLast := src[last*srcStride : last*srcStride+w]
+		simdLift97OutRowF32(dLast, sLast, prevBuf, prevBuf, f2)
+	}
+}
+
 // liftCols97PairF64 行主序原地单趟融合执行两轮float64垂直9/7提升，通过SIMD按行向量化
 // 入参: data 交错行主序样本, stride 行跨度, w 有效列数, h 行数, parityFirst 首轮奇偶性, f1 首轮系数, f2 次轮系数
 func liftCols97PairF64(data []float64, stride, w, h, parityFirst int, f1, f2 float64) {
@@ -1065,6 +1065,402 @@ func liftCols97PairF64(data []float64, stride, w, h, parityFirst int, f1, f2 flo
 		rLast := data[last*stride : last*stride+w]
 		simdLift97RowF64(rLast, rPrev, rPrev, f2)
 	}
+}
+
+// liftCols97PairOutF64 行主序单趟融合执行两轮float64垂直9/7提升并单向写入目标缓冲，借L1双行缓冲消除目标回读冲突
+// 入参: dst 输出行主序样本, dstStride 输出行跨度, src 输入行主序样本, srcStride 输入行跨度, w 有效列数, h 行数, parityFirst 首轮奇偶性, f1 首轮系数, f2 次轮系数
+func liftCols97PairOutF64(dst []float64, dstStride int, src []float64, srcStride, w, h, parityFirst int, f1, f2 float64) {
+	var bufA, bufB [waveletColStrip]float64
+	prevBuf := bufA[:w]
+	curBuf := bufB[:w]
+	last := h - 1
+	if parityFirst == 0 {
+		simdLift97OutRowF64(prevBuf, src[:w], src[srcStride:srcStride+w], src[srcStride:srcStride+w], f1)
+		copy(dst[:w], prevBuf)
+		for y := 2; y < last; y += 2 {
+			dOdd := dst[(y-1)*dstStride : (y-1)*dstStride+w]
+			sOdd := src[(y-1)*srcStride : (y-1)*srcStride+w]
+			sCur := src[y*srcStride : y*srcStride+w]
+			sNext := src[(y+1)*srcStride : (y+1)*srcStride+w]
+			simdLift97OutRowF64(curBuf, sCur, sOdd, sNext, f1)
+			simdLift97OutRowF64(dOdd, sOdd, prevBuf, curBuf, f2)
+			copy(dst[y*dstStride:y*dstStride+w], curBuf)
+			prevBuf, curBuf = curBuf, prevBuf
+		}
+		if last&1 == 0 {
+			dOdd := dst[(last-1)*dstStride : (last-1)*dstStride+w]
+			sOdd := src[(last-1)*srcStride : (last-1)*srcStride+w]
+			sLast := src[last*srcStride : last*srcStride+w]
+			simdLift97OutRowF64(curBuf, sLast, sOdd, sOdd, f1)
+			simdLift97OutRowF64(dOdd, sOdd, prevBuf, curBuf, f2)
+			copy(dst[last*dstStride:last*dstStride+w], curBuf)
+		} else {
+			dLast := dst[last*dstStride : last*dstStride+w]
+			sLast := src[last*srcStride : last*srcStride+w]
+			simdLift97OutRowF64(dLast, sLast, prevBuf, prevBuf, f2)
+		}
+		return
+	}
+	if last == 1 {
+		s0 := src[:w]
+		s1 := src[srcStride : srcStride+w]
+		simdLift97OutRowF64(prevBuf, s1, s0, s0, f1)
+		simdLift97OutRowF64(dst[:w], s0, prevBuf, prevBuf, f2)
+		copy(dst[dstStride:dstStride+w], prevBuf)
+		return
+	}
+	s0 := src[:w]
+	s1 := src[srcStride : srcStride+w]
+	s2 := src[2*srcStride : 2*srcStride+w]
+	simdLift97OutRowF64(prevBuf, s1, s0, s2, f1)
+	simdLift97OutRowF64(dst[:w], s0, prevBuf, prevBuf, f2)
+	copy(dst[dstStride:dstStride+w], prevBuf)
+	for y := 3; y < last; y += 2 {
+		dEven := dst[(y-1)*dstStride : (y-1)*dstStride+w]
+		sEven := src[(y-1)*srcStride : (y-1)*srcStride+w]
+		sCur := src[y*srcStride : y*srcStride+w]
+		sNext := src[(y+1)*srcStride : (y+1)*srcStride+w]
+		simdLift97OutRowF64(curBuf, sCur, sEven, sNext, f1)
+		simdLift97OutRowF64(dEven, sEven, prevBuf, curBuf, f2)
+		copy(dst[y*dstStride:y*dstStride+w], curBuf)
+		prevBuf, curBuf = curBuf, prevBuf
+	}
+	if last&1 == 1 {
+		dEven := dst[(last-1)*dstStride : (last-1)*dstStride+w]
+		sEven := src[(last-1)*srcStride : (last-1)*srcStride+w]
+		sLast := src[last*srcStride : last*srcStride+w]
+		simdLift97OutRowF64(curBuf, sLast, sEven, sEven, f1)
+		simdLift97OutRowF64(dEven, sEven, prevBuf, curBuf, f2)
+		copy(dst[last*dstStride:last*dstStride+w], curBuf)
+	} else {
+		dLast := dst[last*dstStride : last*dstStride+w]
+		sLast := src[last*srcStride : last*srcStride+w]
+		simdLift97OutRowF64(dLast, sLast, prevBuf, prevBuf, f2)
+	}
+}
+
+// waveletRow53InverseI32 通过分离高低频SIMD原地执行分区int32行5/3逆小波变换
+// 入参: row 分区行切片, scratch 长度不小于lowCount的临时缓冲, originX 横轴起点
+func waveletRow53InverseI32(row, scratch []int32, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	loSrc := row[:lowCount]
+	hiSrc := row[lowCount:]
+	sLo := scratch[:lowCount]
+	if even == 0 {
+		sLo[0] = loSrc[0] - ((hiSrc[0] + hiSrc[0] + 2) >> 2)
+		if highCount > 1 {
+			simdLift53InvPredictOutRowI32(sLo[1:highCount], loSrc[1:highCount], hiSrc[:highCount-1], hiSrc[1:highCount])
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = loSrc[lowCount-1] - ((hiSrc[highCount-1] + hiSrc[highCount-1] + 2) >> 2)
+		}
+		pairs := lowCount - 1
+		if pairs > 0 {
+			simdLift53InvUpdateInterleaveI32(row[:pairs*2], hiSrc[:pairs], sLo[:pairs], sLo[1:pairs+1], false)
+		}
+		if lowCount == highCount {
+			lastLo := sLo[lowCount-1]
+			row[n-2] = lastLo
+			row[n-1] = hiSrc[highCount-1] + ((lastLo + lastLo) >> 1)
+		} else {
+			row[n-1] = sLo[lowCount-1]
+		}
+		return
+	}
+	mid := highCount - 1
+	if mid > 0 {
+		simdLift53InvPredictOutRowI32(sLo[:mid], loSrc[:mid], hiSrc[:mid], hiSrc[1:mid+1])
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] = loSrc[lowCount-1] - ((hiSrc[highCount-1] + hiSrc[highCount-1] + 2) >> 2)
+	}
+	lo0 := sLo[0]
+	h0 := hiSrc[0] + ((lo0 + lo0) >> 1)
+	row[0] = h0
+	row[1] = lo0
+	if lowCount > 1 {
+		simdLift53InvUpdateInterleaveI32(row[2:lowCount*2], hiSrc[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], true)
+	}
+	if highCount > lowCount {
+		lastLo := sLo[lowCount-1]
+		row[n-1] = hiSrc[highCount-1] + ((lastLo + lastLo) >> 1)
+	}
+}
+
+// waveletRow53InverseInterleavedI32 通过解交错与分离高频SIMD执行交错int32行5/3逆小波变换
+// 入参: row 交错行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow53InverseInterleavedI32(row, scratch []int32, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	if even == 0 {
+		simdDeinterleaveI32(sLo[:highCount], sHi[:highCount], row[:highCount*2])
+		if lowCount > highCount {
+			sLo[lowCount-1] = row[n-1]
+		}
+		sLo[0] -= (sHi[0] + sHi[0] + 2) >> 2
+		if highCount > 1 {
+			simdLift53InvPredictRowI32(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount])
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] -= (sHi[highCount-1] + sHi[highCount-1] + 2) >> 2
+		}
+		pairs := lowCount - 1
+		if pairs > 0 {
+			simdLift53InvUpdateInterleaveI32(row[:pairs*2], sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], false)
+		}
+		if lowCount == highCount {
+			lastLo := sLo[lowCount-1]
+			row[n-2] = lastLo
+			row[n-1] = sHi[highCount-1] + ((lastLo + lastLo) >> 1)
+		} else {
+			row[n-1] = sLo[lowCount-1]
+		}
+		return
+	}
+	simdDeinterleaveI32(sHi[:lowCount], sLo[:lowCount], row[:lowCount*2])
+	if highCount > lowCount {
+		sHi[highCount-1] = row[n-1]
+	}
+	mid := highCount - 1
+	if mid > 0 {
+		simdLift53InvPredictRowI32(sLo[:mid], sHi[:mid], sHi[1:mid+1])
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] -= (sHi[highCount-1] + sHi[highCount-1] + 2) >> 2
+	}
+	lo0 := sLo[0]
+	row[0] = sHi[0] + ((lo0 + lo0) >> 1)
+	row[1] = lo0
+	if lowCount > 1 {
+		simdLift53InvUpdateInterleaveI32(row[2:lowCount*2], sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], true)
+	}
+	if highCount > lowCount {
+		lastLo := sLo[lowCount-1]
+		row[n-1] = sHi[highCount-1] + ((lastLo + lastLo) >> 1)
+	}
+}
+
+// liftSplit97InverseF32 对已缩放分离的低频和高频float32切片执行4轮SIMD提升并交错写回目标行
+// 入参: row 交错目标行, sLo 已缩放低频, sHi 已缩放高频, even 起点奇偶性
+func liftSplit97InverseF32(row, sLo, sHi []float32, even int) {
+	n := len(row)
+	lowCount := len(sLo)
+	highCount := len(sHi)
+	if even == 0 {
+		pairs := lowCount - 1
+		sLo[0] = sLo[0] + float32((-liftDelta32)*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF32(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], -liftDelta32)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float32((-liftDelta32)*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		if pairs > 0 {
+			simdLift97RowF32(sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], -liftGamma32)
+		}
+		if lowCount == highCount {
+			sHi[highCount-1] = sHi[highCount-1] + float32((-liftGamma32)*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		sLo[0] = sLo[0] + float32((-liftBeta32)*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF32(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], -liftBeta32)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float32((-liftBeta32)*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		if pairs > 0 {
+			simdLift97InterleaveF32(row[:pairs*2], sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], -liftAlpha32, false)
+		}
+		if lowCount == highCount {
+			lastLo := sLo[lowCount-1]
+			row[n-2] = lastLo
+			row[n-1] = sHi[highCount-1] + float32((-liftAlpha32)*(lastLo+lastLo))
+		} else {
+			row[n-1] = sLo[lowCount-1]
+		}
+		return
+	}
+	mid := highCount - 1
+	if mid > 0 {
+		simdLift97RowF32(sLo[:mid], sHi[:mid], sHi[1:mid+1], -liftDelta32)
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] = sLo[lowCount-1] + float32((-liftDelta32)*(sHi[highCount-1]+sHi[highCount-1]))
+	}
+	sHi[0] = sHi[0] + float32((-liftGamma32)*(sLo[0]+sLo[0]))
+	if lowCount > 1 {
+		simdLift97RowF32(sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], -liftGamma32)
+	}
+	if highCount > lowCount {
+		sHi[highCount-1] = sHi[highCount-1] + float32((-liftGamma32)*(sLo[lowCount-1]+sLo[lowCount-1]))
+	}
+	if mid > 0 {
+		simdLift97RowF32(sLo[:mid], sHi[:mid], sHi[1:mid+1], -liftBeta32)
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] = sLo[lowCount-1] + float32((-liftBeta32)*(sHi[highCount-1]+sHi[highCount-1]))
+	}
+	lo0 := sLo[0]
+	row[0] = sHi[0] + float32((-liftAlpha32)*(lo0+lo0))
+	row[1] = lo0
+	if lowCount > 1 {
+		simdLift97InterleaveF32(row[2:lowCount*2], sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], -liftAlpha32, true)
+	}
+	if highCount > lowCount {
+		lastLo := sLo[lowCount-1]
+		row[n-1] = sHi[highCount-1] + float32((-liftAlpha32)*(lastLo+lastLo))
+	}
+}
+
+// waveletRow97InverseF32 通过分离高低频SIMD原地执行分区float32行9/7逆小波变换
+// 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow97InverseF32(row, scratch []float32, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	simdScaleCopyRowF32(sLo, row[:lowCount], liftScale32)
+	simdScaleCopyRowF32(sHi, row[lowCount:], invLiftScale32)
+	liftSplit97InverseF32(row, sLo, sHi, even)
+}
+
+// waveletRow97InverseInterleavedF32 通过解交错缩放与分离SIMD执行交错float32行9/7逆小波变换
+// 入参: row 交错行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow97InverseInterleavedF32(row, scratch []float32, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	if even == 0 {
+		simdDeinterleaveScaleF32(sLo[:highCount], sHi[:highCount], row[:highCount*2], liftScale32, invLiftScale32)
+		if lowCount > highCount {
+			sLo[lowCount-1] = row[n-1] * liftScale32
+		}
+	} else {
+		simdDeinterleaveScaleF32(sHi[:lowCount], sLo[:lowCount], row[:lowCount*2], invLiftScale32, liftScale32)
+		if highCount > lowCount {
+			sHi[highCount-1] = row[n-1] * invLiftScale32
+		}
+	}
+	liftSplit97InverseF32(row, sLo, sHi, even)
+}
+
+// liftSplit97InverseF64 对已缩放分离的低频和高频float64切片执行4轮SIMD提升并交错写回目标行
+// 入参: row 交错目标行, sLo 已缩放低频, sHi 已缩放高频, even 起点奇偶性
+func liftSplit97InverseF64(row, sLo, sHi []float64, even int) {
+	n := len(row)
+	lowCount := len(sLo)
+	highCount := len(sHi)
+	if even == 0 {
+		pairs := lowCount - 1
+		sLo[0] = sLo[0] + float64((-liftDelta)*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF64(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], -liftDelta)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64((-liftDelta)*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		if pairs > 0 {
+			simdLift97RowF64(sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], -liftGamma)
+		}
+		if lowCount == highCount {
+			sHi[highCount-1] = sHi[highCount-1] + float64((-liftGamma)*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		sLo[0] = sLo[0] + float64((-liftBeta)*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF64(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], -liftBeta)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64((-liftBeta)*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		if pairs > 0 {
+			simdLift97InterleaveF64(row[:pairs*2], sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], -liftAlpha, false)
+		}
+		if lowCount == highCount {
+			lastLo := sLo[lowCount-1]
+			row[n-2] = lastLo
+			row[n-1] = sHi[highCount-1] + float64((-liftAlpha)*(lastLo+lastLo))
+		} else {
+			row[n-1] = sLo[lowCount-1]
+		}
+		return
+	}
+	mid := highCount - 1
+	if mid > 0 {
+		simdLift97RowF64(sLo[:mid], sHi[:mid], sHi[1:mid+1], -liftDelta)
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] = sLo[lowCount-1] + float64((-liftDelta)*(sHi[highCount-1]+sHi[highCount-1]))
+	}
+	sHi[0] = sHi[0] + float64((-liftGamma)*(sLo[0]+sLo[0]))
+	if lowCount > 1 {
+		simdLift97RowF64(sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], -liftGamma)
+	}
+	if highCount > lowCount {
+		sHi[highCount-1] = sHi[highCount-1] + float64((-liftGamma)*(sLo[lowCount-1]+sLo[lowCount-1]))
+	}
+	if mid > 0 {
+		simdLift97RowF64(sLo[:mid], sHi[:mid], sHi[1:mid+1], -liftBeta)
+	}
+	if highCount == lowCount {
+		sLo[lowCount-1] = sLo[lowCount-1] + float64((-liftBeta)*(sHi[highCount-1]+sHi[highCount-1]))
+	}
+	lo0 := sLo[0]
+	row[0] = sHi[0] + float64((-liftAlpha)*(lo0+lo0))
+	row[1] = lo0
+	if lowCount > 1 {
+		simdLift97InterleaveF64(row[2:lowCount*2], sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], -liftAlpha, true)
+	}
+	if highCount > lowCount {
+		lastLo := sLo[lowCount-1]
+		row[n-1] = sHi[highCount-1] + float64((-liftAlpha)*(lastLo+lastLo))
+	}
+}
+
+// waveletRow97InverseF64 通过分离高低频SIMD原地执行分区float64行9/7逆小波变换
+// 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow97InverseF64(row, scratch []float64, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	simdScaleCopyRowF64(sLo, row[:lowCount], liftScale)
+	simdScaleCopyRowF64(sHi, row[lowCount:], invLiftScale)
+	liftSplit97InverseF64(row, sLo, sHi, even)
+}
+
+// waveletRow97InverseInterleavedF64 通过解交错缩放与分离SIMD执行交错float64行9/7逆小波变换
+// 入参: row 交错行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow97InverseInterleavedF64(row, scratch []float64, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	if even == 0 {
+		simdDeinterleaveScaleF64(sLo[:highCount], sHi[:highCount], row[:highCount*2], liftScale, invLiftScale)
+		if lowCount > highCount {
+			sLo[lowCount-1] = row[n-1] * liftScale
+		}
+	} else {
+		simdDeinterleaveScaleF64(sHi[:lowCount], sLo[:lowCount], row[:lowCount*2], invLiftScale, liftScale)
+		if highCount > lowCount {
+			sHi[highCount-1] = row[n-1] * invLiftScale
+		}
+	}
+	liftSplit97InverseF64(row, sLo, sHi, even)
 }
 
 // waveletUnpack 将低频在前的分区排列解交错写入目标缓冲
@@ -1413,7 +1809,7 @@ func transformWavelet97F32WithPool(ctx context.Context, pool *waveletPool, data 
 	return nil
 }
 
-// waveletRows53 原位执行5/3分解级的全部行变换
+// waveletRows53 原位执行5/3分解级的全部行变换，int32逆变换路径走AVX2/NEON分离高低频SIMD
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数
 // 返回: error 错误信息
 func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data []T, stride int, bounds image.Rectangle, inverse bool, workBuf []T, perWorker, workers int) error {
@@ -1424,6 +1820,21 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	active := min(workers, max(1, h/4))
 	originX := bounds.Min.X
 	if inverse {
+		if d32, ok := any(data).([]int32); ok && w >= 16 {
+			w32 := any(workBuf).([]int32)
+			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				scratch := w32[id*perWorker : id*perWorker+w]
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					waveletRow53InverseI32(d32[y*stride:y*stride+w], scratch, originX)
+				}
+				return wctx.Err()
+			})
+		}
 		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			scratch := workBuf[id*perWorker : id*perWorker+w]
 			for y := start; y < end; y++ {
@@ -1463,7 +1874,146 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	})
 }
 
-// waveletCols53 采用行主序连续垂直提升执行5/3垂直变换，int32路径走AVX2/NEON SIMD
+// liftCols53StripInverseI32 对单列条带执行去双拷贝的5/3垂直逆提升，仅用低频半缓冲并融合写回主平面
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 长度不小于lowCount*cols的工作缓冲, cols 当前条带列数, h 行数, originY 纵轴起点
+func liftCols53StripInverseI32(data []int32, stride int, block []int32, cols, h, originY int) {
+	even := originY & 1
+	lowCount := (h + 1 - even) / 2
+	highCount := h - lowCount
+	if even == 0 {
+		h0 := data[lowCount*stride : lowCount*stride+cols]
+		simdLift53InvPredictOutRowI32(block[:cols], data[:cols], h0, h0)
+		for y := 1; y < highCount; y++ {
+			loRow := data[y*stride : y*stride+cols]
+			hPrev := data[(lowCount+y-1)*stride : (lowCount+y-1)*stride+cols]
+			hCur := data[(lowCount+y)*stride : (lowCount+y)*stride+cols]
+			simdLift53InvPredictOutRowI32(block[y*cols:(y+1)*cols], loRow, hPrev, hCur)
+		}
+		if lowCount > highCount {
+			loLast := data[(lowCount-1)*stride : (lowCount-1)*stride+cols]
+			hLast := data[(h-1)*stride : (h-1)*stride+cols]
+			simdLift53InvPredictOutRowI32(block[(lowCount-1)*cols:lowCount*cols], loLast, hLast, hLast)
+		}
+		pairs := lowCount - 1
+		for j := range pairs {
+			hiSrc := data[(lowCount+j)*stride : (lowCount+j)*stride+cols]
+			hiDst := data[(2*j+1)*stride : (2*j+1)*stride+cols]
+			loA := block[j*cols : (j+1)*cols]
+			loB := block[(j+1)*cols : (j+2)*cols]
+			simdLift53InvUpdateOutRowI32(hiDst, hiSrc, loA, loB)
+			copy(data[2*j*stride:2*j*stride+cols], loA)
+		}
+		if lowCount == highCount {
+			loLast := block[(lowCount-1)*cols : lowCount*cols]
+			hiLast := data[(h-1)*stride : (h-1)*stride+cols]
+			simdLift53InvUpdateRowI32(hiLast, loLast, loLast)
+			copy(data[(h-2)*stride:(h-2)*stride+cols], loLast)
+		} else {
+			copy(data[(h-1)*stride:(h-1)*stride+cols], block[(lowCount-1)*cols:lowCount*cols])
+		}
+		return
+	}
+	mid := highCount - 1
+	for y := range mid {
+		loRow := data[y*stride : y*stride+cols]
+		hA := data[(lowCount+y)*stride : (lowCount+y)*stride+cols]
+		hB := data[(lowCount+y+1)*stride : (lowCount+y+1)*stride+cols]
+		simdLift53InvPredictOutRowI32(block[y*cols:(y+1)*cols], loRow, hA, hB)
+	}
+	if highCount == lowCount {
+		loLast := data[(lowCount-1)*stride : (lowCount-1)*stride+cols]
+		hLast := data[(h-1)*stride : (h-1)*stride+cols]
+		simdLift53InvPredictOutRowI32(block[(lowCount-1)*cols:lowCount*cols], loLast, hLast, hLast)
+	}
+	lo0 := block[:cols]
+	hi0Src := data[lowCount*stride : lowCount*stride+cols]
+	simdLift53InvUpdateOutRowI32(data[:cols], hi0Src, lo0, lo0)
+	for j := 1; j < lowCount; j++ {
+		hiSrc := data[(lowCount+j)*stride : (lowCount+j)*stride+cols]
+		hiDst := data[2*j*stride : 2*j*stride+cols]
+		loPrev := block[(j-1)*cols : j*cols]
+		loCur := block[j*cols : (j+1)*cols]
+		simdLift53InvUpdateOutRowI32(hiDst, hiSrc, loPrev, loCur)
+		copy(data[(2*j-1)*stride:(2*j-1)*stride+cols], loPrev)
+	}
+	loLast := block[(lowCount-1)*cols : lowCount*cols]
+	if highCount > lowCount {
+		hiLast := data[(h-1)*stride : (h-1)*stride+cols]
+		simdLift53InvUpdateRowI32(hiLast, loLast, loLast)
+		copy(data[(h-2)*stride:(h-2)*stride+cols], loLast)
+	} else {
+		copy(data[(h-1)*stride:(h-1)*stride+cols], loLast)
+	}
+}
+
+// liftCols53StripForwardI32 对单列条带执行去双拷贝的5/3垂直正提升，仅用高频半缓冲并原地写回低频
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 长度不小于highCount*cols的工作缓冲, cols 当前条带列数, h 行数, originY 纵轴起点
+func liftCols53StripForwardI32(data []int32, stride int, block []int32, cols, h, originY int) {
+	even := originY & 1
+	lowCount := (h + 1 - even) / 2
+	highCount := h - lowCount
+	if even == 0 {
+		pairs := lowCount - 1
+		for j := range pairs {
+			hiSrc := data[(2*j+1)*stride : (2*j+1)*stride+cols]
+			loA := data[2*j*stride : 2*j*stride+cols]
+			loB := data[(2*j+2)*stride : (2*j+2)*stride+cols]
+			simdLift53FwdPredictOutRowI32(block[j*cols:(j+1)*cols], hiSrc, loA, loB)
+		}
+		if lowCount == highCount {
+			hiLast := data[(h-1)*stride : (h-1)*stride+cols]
+			loLast := data[(h-2)*stride : (h-2)*stride+cols]
+			simdLift53FwdPredictOutRowI32(block[(highCount-1)*cols:highCount*cols], hiLast, loLast, loLast)
+		}
+		h0 := block[:cols]
+		simdLift53FwdUpdateRowI32(data[:cols], h0, h0)
+		for j := 1; j < highCount; j++ {
+			loSrc := data[2*j*stride : 2*j*stride+cols]
+			loDst := data[j*stride : j*stride+cols]
+			simdLift53FwdUpdateOutRowI32(loDst, loSrc, block[(j-1)*cols:j*cols], block[j*cols:(j+1)*cols])
+		}
+		if lowCount > highCount {
+			loSrc := data[(h-1)*stride : (h-1)*stride+cols]
+			loDst := data[(lowCount-1)*stride : (lowCount-1)*stride+cols]
+			hLast := block[(highCount-1)*cols : highCount*cols]
+			simdLift53FwdUpdateOutRowI32(loDst, loSrc, hLast, hLast)
+		}
+		for j := range highCount {
+			copy(data[(lowCount+j)*stride:(lowCount+j)*stride+cols], block[j*cols:(j+1)*cols])
+		}
+		return
+	}
+	lo0 := data[stride : stride+cols]
+	simdLift53FwdPredictOutRowI32(block[:cols], data[:cols], lo0, lo0)
+	for j := 1; j < lowCount; j++ {
+		hiSrc := data[2*j*stride : 2*j*stride+cols]
+		loPrev := data[(2*j-1)*stride : (2*j-1)*stride+cols]
+		loCur := data[(2*j+1)*stride : (2*j+1)*stride+cols]
+		simdLift53FwdPredictOutRowI32(block[j*cols:(j+1)*cols], hiSrc, loPrev, loCur)
+	}
+	if highCount > lowCount {
+		hiLast := data[(h-1)*stride : (h-1)*stride+cols]
+		loLast := data[(h-2)*stride : (h-2)*stride+cols]
+		simdLift53FwdPredictOutRowI32(block[(highCount-1)*cols:highCount*cols], hiLast, loLast, loLast)
+	}
+	mid := highCount - 1
+	for j := range mid {
+		loSrc := data[(2*j+1)*stride : (2*j+1)*stride+cols]
+		loDst := data[j*stride : j*stride+cols]
+		simdLift53FwdUpdateOutRowI32(loDst, loSrc, block[j*cols:(j+1)*cols], block[(j+1)*cols:(j+2)*cols])
+	}
+	if highCount == lowCount {
+		loSrc := data[(h-1)*stride : (h-1)*stride+cols]
+		loDst := data[(lowCount-1)*stride : (lowCount-1)*stride+cols]
+		hLast := block[(highCount-1)*cols : highCount*cols]
+		simdLift53FwdUpdateOutRowI32(loDst, loSrc, hLast, hLast)
+	}
+	for j := range highCount {
+		copy(data[(lowCount+j)*stride:(lowCount+j)*stride+cols], block[j*cols:(j+1)*cols])
+	}
+}
+
+// waveletCols53 采用行主序连续垂直提升执行5/3垂直变换，int32路径去双拷贝并走AVX2/NEON SIMD
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data []T, stride int, bounds image.Rectangle, inverse bool, workBuf []T, perWorker, strip, workers int) error {
@@ -1492,6 +2042,21 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	odd := 1 - even
 	lowCount := (h + 1 - even) / 2
 	if inverse {
+		if d32, ok := any(data).([]int32); ok {
+			w32 := any(workBuf).([]int32)
+			return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+				block := w32[id*perWorker : id*perWorker+strip*h]
+				for blk := start; blk < end; blk++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					x0 := blk * strip
+					cols := min(strip, w-x0)
+					liftCols53StripInverseI32(d32[x0:], stride, block, cols, h, originY)
+				}
+				return wctx.Err()
+			})
+		}
 		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*h]
 			for blk := start; blk < end; blk++ {
@@ -1508,14 +2073,25 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 					dstY := 2*(y-lowCount) + odd
 					copy(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 				}
-				if b32, ok := any(block).([]int32); ok {
-					liftCols53InverseI32(b32, cols, cols, h, originY)
-				} else {
-					liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, true)
-				}
+				liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, true)
 				for y := range h {
 					copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
 				}
+			}
+			return wctx.Err()
+		})
+	}
+	if d32, ok := any(data).([]int32); ok {
+		w32 := any(workBuf).([]int32)
+		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
+			block := w32[id*perWorker : id*perWorker+strip*h]
+			for blk := start; blk < end; blk++ {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				x0 := blk * strip
+				cols := min(strip, w-x0)
+				liftCols53StripForwardI32(d32[x0:], stride, block, cols, h, originY)
 			}
 			return wctx.Err()
 		})
@@ -1531,11 +2107,7 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 			for y := range h {
 				copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
 			}
-			if b32, ok := any(block).([]int32); ok {
-				liftCols53ForwardI32(b32, cols, cols, h, originY)
-			} else {
-				liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, false)
-			}
+			liftCols53RowMajorI64(any(block).([]int64), cols, cols, h, originY, false)
 			for y := range lowCount {
 				srcY := 2*y + even
 				copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
@@ -1549,7 +2121,7 @@ func waveletCols53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	})
 }
 
-// waveletRows97 原位执行9/7分解级的全部行变换，融合解交错缩放与提升步骤
+// waveletRows97 原位执行9/7分解级的全部行变换，逆变换走AVX2/NEON分离高低频SIMD
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数
 // 返回: error 错误信息
 func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, stride int, bounds image.Rectangle, inverse bool, workBuf []float64, perWorker, workers int) error {
@@ -1562,6 +2134,20 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 	even := originX & 1
 	odd := 1 - even
 	if inverse {
+		if w >= 8 {
+			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				scratch := workBuf[id*perWorker : id*perWorker+w]
+				for y := start; y < end; y++ {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					waveletRow97InverseF64(data[y*stride:y*stride+w], scratch, originX)
+				}
+				return wctx.Err()
+			})
+		}
 		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 			scratch := workBuf[id*perWorker : id*perWorker+w]
 			for y := start; y < end; y++ {
@@ -1603,7 +2189,7 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 	})
 }
 
-// waveletCols97 采用行主序连续垂直提升执行float64 9/7垂直变换，消除列转置拷贝
+// waveletCols97 采用单向流缩放与末轮直写执行float64 9/7垂直变换，消除条带回拷与回读冲突
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, stride int, bounds image.Rectangle, inverse bool, workBuf []float64, perWorker, strip, workers int) error {
@@ -1647,10 +2233,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 					simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale)
 				}
 				liftCols97PairF64(block, cols, cols, h, even, -liftDelta, -liftGamma)
-				liftCols97PairF64(block, cols, cols, h, even, -liftBeta, -liftAlpha)
-				for y := range h {
-					copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
-				}
+				liftCols97PairOutF64(data[x0:], stride, block, cols, cols, h, even, -liftBeta, -liftAlpha)
 			}
 			return wctx.Err()
 		})
@@ -1663,10 +2246,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 			}
 			x0 := blk * strip
 			cols := min(strip, w-x0)
-			for y := range h {
-				copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
-			}
-			liftCols97PairF64(block, cols, cols, h, odd, liftAlpha, liftBeta)
+			liftCols97PairOutF64(block, cols, data[x0:], stride, cols, h, odd, liftAlpha, liftBeta)
 			liftCols97PairF64(block, cols, cols, h, odd, liftGamma, liftDelta)
 			for y := range lowCount {
 				simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
@@ -1679,7 +2259,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 	})
 }
 
-// waveletRows97F32 原位执行float32 9/7分解级的全部行逆变换
+// waveletRows97F32 原位执行float32 9/7分解级的全部行逆变换，宽行走AVX2/NEON分离高低频SIMD
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数
 // 返回: error 错误信息
 func waveletRows97F32(ctx context.Context, pool *waveletPool, data []float32, stride int, bounds image.Rectangle, workBuf []float32, perWorker, workers int) error {
@@ -1690,6 +2270,20 @@ func waveletRows97F32(ctx context.Context, pool *waveletPool, data []float32, st
 	active := min(workers, max(1, h/4))
 	originX := bounds.Min.X
 	even := originX & 1
+	if w >= 16 {
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+			scratch := workBuf[id*perWorker : id*perWorker+w]
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				waveletRow97InverseF32(data[y*stride:y*stride+w], scratch, originX)
+			}
+			return wctx.Err()
+		})
+	}
 	return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 		scratch := workBuf[id*perWorker : id*perWorker+w]
 		for y := start; y < end; y++ {
@@ -1711,7 +2305,7 @@ func waveletRows97F32(ctx context.Context, pool *waveletPool, data []float32, st
 	})
 }
 
-// waveletCols97F32 采用行主序AVX2/NEON SIMD执行float32 9/7垂直逆变换，彻底消除列转置拷贝
+// waveletCols97F32 采用单向流缩放与末轮直写AVX2/NEON SIMD执行float32 9/7垂直逆变换，消除条带回拷与回读冲突
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols97F32(ctx context.Context, pool *waveletPool, data []float32, stride int, bounds image.Rectangle, workBuf []float32, perWorker, strip, workers int) error {
@@ -1752,10 +2346,7 @@ func waveletCols97F32(ctx context.Context, pool *waveletPool, data []float32, st
 				simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale32)
 			}
 			liftCols97PairF32(block, cols, cols, h, even, -liftDelta32, -liftGamma32)
-			liftCols97PairF32(block, cols, cols, h, even, -liftBeta32, -liftAlpha32)
-			for y := range h {
-				copy(data[y*stride+x0:y*stride+x0+cols], block[y*cols:(y+1)*cols])
-			}
+			liftCols97PairOutF32(data[x0:], stride, block, cols, cols, h, even, -liftBeta32, -liftAlpha32)
 		}
 		return wctx.Err()
 	})
@@ -1891,21 +2482,14 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 	p0, p1, p2 := planes[0], planes[1], planes[2]
 	if _, is32 := any(p0).([]int32); is32 {
 		if inverse {
+			y32, cb32, cr32 := any(p0).([]int32), any(p1).([]int32), any(p2).([]int32)
 			return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 				for base := start; base < end; base += colorChunkSamples {
 					if err := wctx.Err(); err != nil {
 						return err
 					}
 					hi := min(base+colorChunkSamples, end)
-					s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-					n := len(s0)
-					_ = s1[n-1]
-					_ = s2[n-1]
-					for i := range s0 {
-						a, b, c := s0[i], s1[i], s2[i]
-						g := a - ((b + c) >> 2)
-						s0[i], s1[i], s2[i] = c+g, g, b+g
-					}
+					simdRCTInverseI32(y32[base:hi], cb32[base:hi], cr32[base:hi])
 				}
 				return nil
 			})

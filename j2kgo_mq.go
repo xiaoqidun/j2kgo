@@ -20,6 +20,12 @@ import (
 	"math/bits"
 )
 
+// mqUniformQe与mqUniformQe48为cx=18等概率上下文的恒定概率估计值及其48位对齐形式
+const (
+	mqUniformQe   uint32 = 0x5601
+	mqUniformQe48 uint64 = uint64(0x5601) << 48
+)
+
 // mqEmptyData 空码段使用的虚拟填充字节
 var mqEmptyData = [2]byte{255, 255}
 
@@ -280,14 +286,24 @@ func (d *mqDecoder) decode(context int) uint8 {
 // 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前64位码寄存器, ct 剩余有效位数
 // 返回: uint8 二值符号, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
 func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a uint32, c uint64, ct uint32) (uint8, uint32, uint64, uint32) {
+	value, nextSt, na, nc, nct := d.decodeSlowStateReg(st, t, a, c, ct)
+	d.states[context] = nextSt
+	return value, na, nc, nct
+}
+
+// decodeSlowStateReg 无上下文访存处理MQ慢路径状态转移与批量归一化，返回更新后的合并状态供调用方寄存器化持有
+// 入参: st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前64位码寄存器, ct 剩余有效位数
+// 返回: uint8 二值符号, uint8 更新后的合并状态, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
+func (d *mqDecoder) decodeSlowStateReg(st uint8, t *mqTransition, a uint32, c uint64, ct uint32) (uint8, uint8, uint32, uint64, uint32) {
 	value := st & 1
+	var nextSt uint8
 	var n uint32
 	if c < t.qe48 {
 		if a < t.qe {
-			d.states[context] = t.nmps
+			nextSt = t.nmps
 		} else {
 			value ^= 1
-			d.states[context] = t.nlps
+			nextSt = t.nlps
 		}
 		a = t.qe
 		n = uint32(t.qeShift)
@@ -295,27 +311,92 @@ func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a uint
 		c -= t.qe48
 		if a < t.qe {
 			value ^= 1
-			d.states[context] = t.nlps
+			nextSt = t.nlps
 		} else {
-			d.states[context] = t.nmps
+			nextSt = t.nmps
 		}
-		n = uint32(16 - bits.Len32(a))
+		n = 2 - (a >> 14)
 	}
 	if n <= ct {
-		return value, a << n, c << n, ct - n
+		return value, nextSt, a << n, c << n, ct - n
 	}
+	a, c, ct = d.renormSlowReg(a, c, ct, n)
+	return value, nextSt, a, c, ct
+}
+
+// renormSlowReg 处理剩余有效位不足时的4字节无0xFF SWAR快补或逐字节归一化
+// 入参: a 区间长度, c 当前64位码寄存器, ct 剩余有效位数, n 待左移位数
+// 返回: uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
+func (d *mqDecoder) renormSlowReg(a uint32, c uint64, ct, n uint32) (uint32, uint64, uint32) {
 	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
 		w := binary.BigEndian.Uint32(d.data[d.position+1:])
 		if (^w-0x01010101)&w&0x80808080 == 0 {
 			c |= uint64(w) << (16 - ct)
 			ct += 32
 			d.position += 4
-			return value, a << n, c << n, ct - n
+			return a << n, c << n, ct - n
 		}
 	}
 	d.a, d.c, d.ct = a, c, ct
 	d.renormalizeBits(int(n))
-	return value, d.a, d.c, d.ct
+	return d.a, d.c, d.ct
+}
+
+// refillReg 预补至少need位到64位码寄存器，优先4字节无0xFF SWAR快补以支持无状态内联解码
+// 入参: c 当前64位码寄存器, ct 剩余有效位数, need 最少所需有效位数
+// 返回: uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
+func (d *mqDecoder) refillReg(c uint64, ct, need uint32) (uint64, uint32) {
+	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
+		w := binary.BigEndian.Uint32(d.data[d.position+1:])
+		if (^w-0x01010101)&w&0x80808080 == 0 {
+			c |= uint64(w) << (16 - ct)
+			d.position += 4
+			return c, ct + 32
+		}
+	}
+	for ct < need {
+		if d.position+1 < len(d.data) {
+			current := d.data[d.position]
+			next := d.data[d.position+1]
+			if current != 255 {
+				d.position++
+				c += uint64(next) << (40 - ct)
+				ct += 8
+				continue
+			}
+			if next > 0x8f {
+				c += uint64(0xff) << (40 - ct)
+				ct += 8
+				continue
+			}
+			d.position++
+			c += uint64(next) << (41 - ct)
+			ct += 7
+			continue
+		}
+		if d.position < len(d.data) && d.data[d.position] != 255 {
+			d.position++
+		}
+		c += uint64(0xff) << (40 - ct)
+		ct += 8
+	}
+	return c, ct
+}
+
+// decodeUniformMQReg 无状态内联解码永不转移的cx=18等概率上下文，调用前保证ct不少于2，零mq.states与转移表访存
+// 入参: a 区间长度, c 当前64位码寄存器, ct 剩余有效位数
+// 返回: uint8 二值符号, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
+func decodeUniformMQReg(a uint32, c uint64, ct uint32) (uint8, uint32, uint64, uint32) {
+	na := a - mqUniformQe
+	if c >= mqUniformQe48 {
+		c -= mqUniformQe48
+		if na >= 0x8000 {
+			return 0, na, c, ct
+		}
+		n := 2 - (na >> 14)
+		return uint8((na - mqUniformQe) >> 31), na << n, c << n, ct - n
+	}
+	return uint8((mqUniformQe - 1 - na) >> 31), mqUniformQe << 1, c << 1, ct - 1
 }
 
 // renormalizeBits 处理跨字节边界的批量解码区间归一化与逐字节补充

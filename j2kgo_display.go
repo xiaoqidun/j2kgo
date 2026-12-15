@@ -1057,15 +1057,7 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 				crRow := c2.data[b2+y*s2 : b2+y*s2+w]
 				aRow := caDirect.data[ba+y*sa : ba+y*sa+w]
 				out := dst[y*w*4 : (y+1)*w*4]
-				_ = out[w*4-1]
-				_ = yRow[w-1]
-				_ = cbRow[w-1]
-				_ = crRow[w-1]
-				_ = aRow[w-1]
-				for x := range w {
-					rv, gv, bv := syccQ16Pixel(yRow[x], cbRow[x], crRow[x])
-					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|uint32(aRow[x])<<24)
-				}
+				simdSYCC444ToRGBA(out, yRow, cbRow, crRow, aRow)
 			}
 			return nil
 		})
@@ -1158,6 +1150,16 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 					rv, gv, bv := syccQ16Pixel(yRow[0], cbv, crv)
 					binary.LittleEndian.PutUint32(out[0:], rv|gv<<8|bv<<16|uint32(aRow[0])<<24)
 					x = 1
+				}
+				pairs := (w - x) >> 1
+				if pairs > 0 {
+					cx0 := (gx + x) >> 1
+					cxLast := cx0 + pairs - 1
+					if cx0 >= minX1 && cxLast <= maxX1 && cx0 >= minX2 && cxLast <= maxX2 {
+						span := pairs * 2
+						simdSYCC420ToRGBA(out[x*4:(x+span)*4], yRow[x:x+span], cbRow[cx0-minX1:cx0-minX1+pairs], crRow[cx0-minX2:cx0-minX2+pairs], aRow[x:x+span])
+						x += span
+					}
 				}
 				for ; x+1 < w; x += 2 {
 					cx := (gx + x) >> 1
@@ -2388,15 +2390,9 @@ func storeDirectGray(ctx context.Context, pool *waveletPool, target *directDispl
 			dstRow := target.pix[dstOff : dstOff+width]
 			_ = dstRow[width-1]
 			if source.int32s != nil {
-				srcRow := source.int32s[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					dstRow[i] = clampSample8I32(v)
-				}
+				simdStoreComponentI32ToU8(dstRow, source.int32s[srcOff:srcOff+width], -128, 127, 128)
 			} else if source.float32s != nil {
-				srcRow := source.float32s[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					dstRow[i] = clampSample8F32(v)
-				}
+				simdStoreComponentF32ToU8(dstRow, source.float32s[srcOff:srcOff+width], 0, 255, 128, 0, 0)
 			} else if source.integers != nil {
 				srcRow := source.integers[srcOff : srcOff+width]
 				for i, v := range srcRow {
@@ -2634,19 +2630,13 @@ func storeDirectSYCC3(ctx context.Context, pool *waveletPool, target *directDisp
 				n := min(len(yBuf), width-x)
 				off := srcRowOff + x
 				if samples[0].int32s != nil {
-					s0, s1, s2 := samples[0].int32s[off:off+n], samples[1].int32s[off:off+n], samples[2].int32s[off:off+n]
-					for i := range n {
-						yBuf[i] = clampSample8I32(s0[i])
-						cbBuf[i] = clampSample8I32(s1[i])
-						crBuf[i] = clampSample8I32(s2[i])
-					}
+					simdStoreComponentI32ToU8(yBuf[:n], samples[0].int32s[off:off+n], -128, 127, 128)
+					simdStoreComponentI32ToU8(cbBuf[:n], samples[1].int32s[off:off+n], -128, 127, 128)
+					simdStoreComponentI32ToU8(crBuf[:n], samples[2].int32s[off:off+n], -128, 127, 128)
 				} else if samples[0].float32s != nil {
-					s0, s1, s2 := samples[0].float32s[off:off+n], samples[1].float32s[off:off+n], samples[2].float32s[off:off+n]
-					for i := range n {
-						yBuf[i] = clampSample8F32(s0[i])
-						cbBuf[i] = clampSample8F32(s1[i])
-						crBuf[i] = clampSample8F32(s2[i])
-					}
+					simdStoreComponentF32ToU8(yBuf[:n], samples[0].float32s[off:off+n], 0, 255, 128, 0, 0)
+					simdStoreComponentF32ToU8(cbBuf[:n], samples[1].float32s[off:off+n], 0, 255, 128, 0, 0)
+					simdStoreComponentF32ToU8(crBuf[:n], samples[2].float32s[off:off+n], 0, 255, 128, 0, 0)
 				} else if samples[0].integers != nil {
 					s0, s1, s2 := samples[0].integers[off:off+n], samples[1].integers[off:off+n], samples[2].integers[off:off+n]
 					for i := range n {
@@ -2688,15 +2678,7 @@ func convertDirectSYCCInPlace(ctx context.Context, pool *waveletPool, target *di
 				}
 			}
 			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			row := target.pix[dstOff : dstOff+width*4]
-			_ = row[width*4-1]
-			for x := range width {
-				off := x * 4
-				rv, gv, bv := syccQ16Pixel(row[off], row[off+1], row[off+2])
-				row[off] = byte(rv)
-				row[off+1] = byte(gv)
-				row[off+2] = byte(bv)
-			}
+			simdSYCCRGBAInPlace(target.pix[dstOff : dstOff+width*4])
 		}
 		return nil
 	})

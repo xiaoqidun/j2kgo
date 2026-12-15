@@ -1192,15 +1192,7 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 					y := yMin + dy
 					srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 					dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
-					_ = dstRow[width-1]
-					for i, v := range srcRow {
-						if v < lo32 {
-							v = lo32
-						} else if v > hi32 {
-							v = hi32
-						}
-						dstRow[i] = byte(v + off32)
-					}
+					simdStoreComponentI32ToU8(dstRow, srcRow, lo32, hi32, off32)
 				}
 				return nil
 			})
@@ -1217,15 +1209,7 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 					srcRow := source.int32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 					dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
 					dstRow := target.data[dstOff : dstOff+width*2]
-					_ = dstRow[width*2-1]
-					for i, v := range srcRow {
-						if v < lo32 {
-							v = lo32
-						} else if v > hi32 {
-							v = hi32
-						}
-						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(v+off32))
-					}
+					simdStoreComponentI32ToU16(dstRow, srcRow, lo32, hi32, off32)
 				}
 				return nil
 			})
@@ -1323,28 +1307,7 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 					y := yMin + dy
 					srcRow := source.float32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 					dstRow := target.data[(y-target.storage.Min.Y)*dstStride+xShiftDst : (y-target.storage.Min.Y)*dstStride+xShiftDst+width]
-					_ = dstRow[width-1]
-					if bias32 == 0 {
-						for i, v := range srcRow {
-							val := v + fOff
-							if val < 0 {
-								val = 0
-							} else if val > fHi {
-								val = fHi
-							}
-							dstRow[i] = byte(int32(val + 0.5))
-						}
-						continue
-					}
-					for i, v := range srcRow {
-						val := v + fOff
-						if val < fLo {
-							val = fLo
-						} else if val > fHi {
-							val = fHi
-						}
-						dstRow[i] = byte(int32(val+fBias+0.5) - bias32)
-					}
+					simdStoreComponentF32ToU8(dstRow, srcRow, fLo, fHi, fOff, fBias, bias32)
 				}
 				return nil
 			})
@@ -1361,28 +1324,7 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 					srcRow := source.float32s[(y-source.bounds.Min.Y)*srcStride+xShiftSrc : (y-source.bounds.Min.Y)*srcStride+xShiftSrc+width]
 					dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * 2
 					dstRow := target.data[dstOff : dstOff+width*2]
-					_ = dstRow[width*2-1]
-					if bias32 == 0 {
-						for i, v := range srcRow {
-							val := v + fOff
-							if val < 0 {
-								val = 0
-							} else if val > fHi {
-								val = fHi
-							}
-							binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int32(val+0.5)))
-						}
-						continue
-					}
-					for i, v := range srcRow {
-						val := v + fOff
-						if val < fLo {
-							val = fLo
-						} else if val > fHi {
-							val = fHi
-						}
-						binary.LittleEndian.PutUint16(dstRow[i*2:], uint16(int32(val+fBias+0.5)-bias32))
-					}
+					simdStoreComponentF32ToU16(dstRow, srcRow, fLo, fHi, fOff, fBias, bias32)
 				}
 				return nil
 			})
@@ -1744,7 +1686,7 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 	})
 }
 
-// storeBlockCoefficients 按行位图与4像素状态字聚合跳过零系数，将非零码块系数写回已清零的瓦片分量样本缓冲
+// storeBlockCoefficients 按行位图与条带列优先状态字聚合跳过零系数，将非零码块系数写回已清零的瓦片分量样本缓冲
 // 入参: decoded 已解码码块, blockBounds 码块边界, bandBounds 子带边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, stride 分量行跨度, reversible 是否可逆变换, scale 不可逆量化步长, result 目标样本缓冲
 func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Rectangle, xOffset, yOffset, stride int, reversible bool, scale float64, result tileSamples) {
 	if !decoded.hasSig {
@@ -1757,9 +1699,16 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
 	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
 	states, lowest := decoded.states, decoded.lowest
-	stateStride := decoded.stateStride
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonLow := decoded.commonLow
 	rowWords := (bh + 63) >> 6
 	if reversible {
+		var midBit64 uint64
+		if uniformLow && commonLow > 0 {
+			midBit64 = uint64(1) << (commonLow - 1)
+		}
+		midBit32 := uint32(midBit64)
 		if result.int32s != nil {
 			if decoded.use32 {
 				mag32 := decoded.mag32
@@ -1773,23 +1722,62 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							break
 						}
 						srcRow := y * bw
-						sOff := (y+1)*stateStride + 1
-						sRow := states[sOff : sOff+bw]
+						sOff := (y>>2)*stripeStride + 4 + (y & 3)
+						sRow := states[sOff : sOff+(bw-1)*4+1]
 						mRow := mag32[srcRow : srcRow+bw]
-						lRow := lowest[srcRow : srcRow+bw]
 						dstOff := (dstBaseY+y)*stride + dstBaseX
 						dstRow := result.int32s[dstOff : dstOff+bw]
-						_ = sRow[bw-1]
+						_ = sRow[(bw-1)*4]
 						_ = mRow[bw-1]
-						_ = lRow[bw-1]
 						_ = dstRow[bw-1]
+						if uniformLow {
+							x := 0
+							for ; x+4 <= bw; x += 4 {
+								if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
+									continue
+								}
+								for k := x; k < x+4; k++ {
+									st := sRow[k*4]
+									if st&t1Sig == 0 {
+										continue
+									}
+									v := mRow[k]
+									if v == 0 {
+										continue
+									}
+									val := int32(v | midBit32)
+									if st&t1Neg != 0 {
+										val = -val
+									}
+									dstRow[k] = val
+								}
+							}
+							for ; x < bw; x++ {
+								st := sRow[x*4]
+								if st&t1Sig == 0 {
+									continue
+								}
+								v := mRow[x]
+								if v == 0 {
+									continue
+								}
+								val := int32(v | midBit32)
+								if st&t1Neg != 0 {
+									val = -val
+								}
+								dstRow[x] = val
+							}
+							continue
+						}
+						lRow := lowest[srcRow : srcRow+bw]
+						_ = lRow[bw-1]
 						x := 0
 						for ; x+4 <= bw; x += 4 {
-							if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+							if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 								continue
 							}
 							for k := x; k < x+4; k++ {
-								st := sRow[k]
+								st := sRow[k*4]
 								if st&t1Sig == 0 {
 									continue
 								}
@@ -1808,7 +1796,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							}
 						}
 						for ; x < bw; x++ {
-							st := sRow[x]
+							st := sRow[x*4]
 							if st&t1Sig == 0 {
 								continue
 							}
@@ -1840,17 +1828,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag64[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstOff := (dstBaseY+y)*stride + dstBaseX
 					dstRow := result.int32s[dstOff : dstOff+bw]
-					_ = sRow[bw-1]
+					_ = sRow[(bw-1)*4]
 					_ = mRow[bw-1]
 					_ = lRow[bw-1]
 					_ = dstRow[bw-1]
-					for x, st := range sRow {
+					for x := range bw {
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -1858,7 +1847,9 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lRow[x]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int32(v)
@@ -1883,23 +1874,23 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
 					lRow := lowest[srcRow : srcRow+bw]
 					dstOff := (dstBaseY+y)*stride + dstBaseX
 					dstRow := result.integers[dstOff : dstOff+bw]
-					_ = sRow[bw-1]
+					_ = sRow[(bw-1)*4]
 					_ = mRow[bw-1]
 					_ = lRow[bw-1]
 					_ = dstRow[bw-1]
 					x := 0
 					for ; x+4 <= bw; x += 4 {
-						if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 							continue
 						}
 						for k := x; k < x+4; k++ {
-							st := sRow[k]
+							st := sRow[k*4]
 							if st&t1Sig == 0 {
 								continue
 							}
@@ -1907,7 +1898,9 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 							if v == 0 {
 								continue
 							}
-							if low := lRow[k]; low > 0 {
+							if uniformLow {
+								v |= midBit64
+							} else if low := lRow[k]; low > 0 {
 								v |= uint64(1) << (low - 1)
 							}
 							val := int64(v)
@@ -1918,7 +1911,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						}
 					}
 					for ; x < bw; x++ {
-						st := sRow[x]
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -1926,7 +1919,9 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						if v == 0 {
 							continue
 						}
-						if low := lRow[x]; low > 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lRow[x]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int64(v)
@@ -1950,17 +1945,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					break
 				}
 				srcRow := y * bw
-				sOff := (y+1)*stateStride + 1
-				sRow := states[sOff : sOff+bw]
+				sOff := (y>>2)*stripeStride + 4 + (y & 3)
+				sRow := states[sOff : sOff+(bw-1)*4+1]
 				mRow := mag64[srcRow : srcRow+bw]
 				lRow := lowest[srcRow : srcRow+bw]
 				dstOff := (dstBaseY+y)*stride + dstBaseX
 				dstRow := result.integers[dstOff : dstOff+bw]
-				_ = sRow[bw-1]
+				_ = sRow[(bw-1)*4]
 				_ = mRow[bw-1]
 				_ = lRow[bw-1]
 				_ = dstRow[bw-1]
-				for x, st := range sRow {
+				for x := range bw {
+					st := sRow[x*4]
 					if st&t1Sig == 0 {
 						continue
 					}
@@ -1968,7 +1964,9 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					if v == 0 {
 						continue
 					}
-					if low := lRow[x]; low > 0 {
+					if uniformLow {
+						v |= midBit64
+					} else if low := lRow[x]; low > 0 {
 						v |= uint64(1) << (low - 1)
 					}
 					val := int64(v)
@@ -1981,6 +1979,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 		}
 		return
 	}
+	commonHalf := halfExpTable[commonLow]
 	if result.float32s != nil {
 		if decoded.use32 {
 			mag32 := decoded.mag32
@@ -1994,23 +1993,62 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						break
 					}
 					srcRow := y * bw
-					sOff := (y+1)*stateStride + 1
-					sRow := states[sOff : sOff+bw]
+					sOff := (y>>2)*stripeStride + 4 + (y & 3)
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					mRow := mag32[srcRow : srcRow+bw]
-					lRow := lowest[srcRow : srcRow+bw]
 					dstOff := (dstBaseY+y)*stride + dstBaseX
 					dstRow := result.float32s[dstOff : dstOff+bw]
-					_ = sRow[bw-1]
+					_ = sRow[(bw-1)*4]
 					_ = mRow[bw-1]
-					_ = lRow[bw-1]
 					_ = dstRow[bw-1]
+					if uniformLow {
+						x := 0
+						for ; x+4 <= bw; x += 4 {
+							if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
+								continue
+							}
+							for k := x; k < x+4; k++ {
+								st := sRow[k*4]
+								if st&t1Sig == 0 {
+									continue
+								}
+								v := mRow[k]
+								if v == 0 {
+									continue
+								}
+								val := float32((float64(v) + commonHalf) * scale)
+								if st&t1Neg != 0 {
+									val = -val
+								}
+								dstRow[k] = val
+							}
+						}
+						for ; x < bw; x++ {
+							st := sRow[x*4]
+							if st&t1Sig == 0 {
+								continue
+							}
+							v := mRow[x]
+							if v == 0 {
+								continue
+							}
+							val := float32((float64(v) + commonHalf) * scale)
+							if st&t1Neg != 0 {
+								val = -val
+							}
+							dstRow[x] = val
+						}
+						continue
+					}
+					lRow := lowest[srcRow : srcRow+bw]
+					_ = lRow[bw-1]
 					x := 0
 					for ; x+4 <= bw; x += 4 {
-						if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 							continue
 						}
 						for k := x; k < x+4; k++ {
-							st := sRow[k]
+							st := sRow[k*4]
 							if st&t1Sig == 0 {
 								continue
 							}
@@ -2026,7 +2064,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						}
 					}
 					for ; x < bw; x++ {
-						st := sRow[x]
+						st := sRow[x*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -2055,17 +2093,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					break
 				}
 				srcRow := y * bw
-				sOff := (y+1)*stateStride + 1
-				sRow := states[sOff : sOff+bw]
+				sOff := (y>>2)*stripeStride + 4 + (y & 3)
+				sRow := states[sOff : sOff+(bw-1)*4+1]
 				mRow := mag64[srcRow : srcRow+bw]
 				lRow := lowest[srcRow : srcRow+bw]
 				dstOff := (dstBaseY+y)*stride + dstBaseX
 				dstRow := result.float32s[dstOff : dstOff+bw]
-				_ = sRow[bw-1]
+				_ = sRow[(bw-1)*4]
 				_ = mRow[bw-1]
 				_ = lRow[bw-1]
 				_ = dstRow[bw-1]
-				for x, st := range sRow {
+				for x := range bw {
+					st := sRow[x*4]
 					if st&t1Sig == 0 {
 						continue
 					}
@@ -2073,7 +2112,11 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					if v == 0 {
 						continue
 					}
-					val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
+					half := commonHalf
+					if !uniformLow {
+						half = halfExpTable[lRow[x]]
+					}
+					val := float32((float64(v) + half) * scale)
 					if st&t1Neg != 0 {
 						val = -val
 					}
@@ -2095,23 +2138,23 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					break
 				}
 				srcRow := y * bw
-				sOff := (y+1)*stateStride + 1
-				sRow := states[sOff : sOff+bw]
+				sOff := (y>>2)*stripeStride + 4 + (y & 3)
+				sRow := states[sOff : sOff+(bw-1)*4+1]
 				mRow := mag32[srcRow : srcRow+bw]
 				lRow := lowest[srcRow : srcRow+bw]
 				dstOff := (dstBaseY+y)*stride + dstBaseX
 				dstRow := result.floats[dstOff : dstOff+bw]
-				_ = sRow[bw-1]
+				_ = sRow[(bw-1)*4]
 				_ = mRow[bw-1]
 				_ = lRow[bw-1]
 				_ = dstRow[bw-1]
 				x := 0
 				for ; x+4 <= bw; x += 4 {
-					if (sRow[x]|sRow[x+1]|sRow[x+2]|sRow[x+3])&t1Sig == 0 {
+					if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
 						continue
 					}
 					for k := x; k < x+4; k++ {
-						st := sRow[k]
+						st := sRow[k*4]
 						if st&t1Sig == 0 {
 							continue
 						}
@@ -2119,7 +2162,11 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 						if v == 0 {
 							continue
 						}
-						val := (float64(v) + halfExpTable[lRow[k]]) * scale
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lRow[k]]
+						}
+						val := (float64(v) + half) * scale
 						if st&t1Neg != 0 {
 							val = -val
 						}
@@ -2127,7 +2174,7 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					}
 				}
 				for ; x < bw; x++ {
-					st := sRow[x]
+					st := sRow[x*4]
 					if st&t1Sig == 0 {
 						continue
 					}
@@ -2135,7 +2182,11 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 					if v == 0 {
 						continue
 					}
-					val := (float64(v) + halfExpTable[lRow[x]]) * scale
+					half := commonHalf
+					if !uniformLow {
+						half = halfExpTable[lRow[x]]
+					}
+					val := (float64(v) + half) * scale
 					if st&t1Neg != 0 {
 						val = -val
 					}
@@ -2156,17 +2207,18 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 				break
 			}
 			srcRow := y * bw
-			sOff := (y+1)*stateStride + 1
-			sRow := states[sOff : sOff+bw]
+			sOff := (y>>2)*stripeStride + 4 + (y & 3)
+			sRow := states[sOff : sOff+(bw-1)*4+1]
 			mRow := mag64[srcRow : srcRow+bw]
 			lRow := lowest[srcRow : srcRow+bw]
 			dstOff := (dstBaseY+y)*stride + dstBaseX
 			dstRow := result.floats[dstOff : dstOff+bw]
-			_ = sRow[bw-1]
+			_ = sRow[(bw-1)*4]
 			_ = mRow[bw-1]
 			_ = lRow[bw-1]
 			_ = dstRow[bw-1]
-			for x, st := range sRow {
+			for x := range bw {
+				st := sRow[x*4]
 				if st&t1Sig == 0 {
 					continue
 				}
@@ -2174,7 +2226,11 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 				if v == 0 {
 					continue
 				}
-				val := (float64(v) + halfExpTable[lRow[x]]) * scale
+				half := commonHalf
+				if !uniformLow {
+					half = halfExpTable[lRow[x]]
+				}
+				val := (float64(v) + half) * scale
 				if st&t1Neg != 0 {
 					val = -val
 				}

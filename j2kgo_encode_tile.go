@@ -468,7 +468,7 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int, bandBounds, blockBounds image.Rectangle, xOffset, yOffset int, reversible bool, scale float64, limit int64, shift uint8, needRates bool) (int, float64, float64, error) {
 	b.roi = shift
 	bw := blockBounds.Dx()
-	stateStride := b.stateStride
+	stripeStride := b.stripeStride
 	planes := 0
 	var initBase, initROI float64
 	if b.use32 && mask == nil && shift == 0 {
@@ -482,18 +482,18 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					by := y - blockBounds.Min.Y
 					srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
 					dstOff := by * bw
-					sOff := (by+1)*stateStride + 1
+					sOff := (by>>2)*stripeStride + 4 + (by & 3)
 					srcRow := int32s[srcOff : srcOff+bw]
 					mRow := mag32[dstOff : dstOff+bw]
-					sRow := states[sOff : sOff+bw]
+					sRow := states[sOff : sOff+(bw-1)*4+1]
 					_ = mRow[bw-1]
-					_ = sRow[bw-1]
+					_ = sRow[(bw-1)*4]
 					for x, value := range srcRow {
 						if value <= -limit32 || value >= limit32 {
 							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 						}
 						if value < 0 {
-							sRow[x] = t1Neg
+							sRow[x*4] = t1Neg
 							value = -value
 						}
 						mag := uint32(value)
@@ -514,18 +514,18 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				by := y - blockBounds.Min.Y
 				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
 				dstOff := by * bw
-				sOff := (by+1)*stateStride + 1
+				sOff := (by>>2)*stripeStride + 4 + (by & 3)
 				srcRow := integers[srcOff : srcOff+bw]
 				mRow := mag32[dstOff : dstOff+bw]
-				sRow := states[sOff : sOff+bw]
+				sRow := states[sOff : sOff+(bw-1)*4+1]
 				_ = mRow[bw-1]
-				_ = sRow[bw-1]
+				_ = sRow[(bw-1)*4]
 				for x, value := range srcRow {
 					if value <= -limit || value >= limit {
 						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 					}
 					if value < 0 {
-						sRow[x] = t1Neg
+						sRow[x*4] = t1Neg
 						value = -value
 					}
 					mag := uint32(value)
@@ -546,12 +546,12 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			by := y - blockBounds.Min.Y
 			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
 			dstOff := by * bw
-			sOff := (by+1)*stateStride + 1
+			sOff := (by>>2)*stripeStride + 4 + (by & 3)
 			srcRow := floats[srcOff : srcOff+bw]
 			mRow := mag32[dstOff : dstOff+bw]
-			sRow := states[sOff : sOff+bw]
+			sRow := states[sOff : sOff+(bw-1)*4+1]
 			_ = mRow[bw-1]
-			_ = sRow[bw-1]
+			_ = sRow[(bw-1)*4]
 			for x, sv := range srcRow {
 				v := sv / scale
 				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
@@ -562,7 +562,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 				}
 				if value < 0 {
-					sRow[x] = t1Neg
+					sRow[x*4] = t1Neg
 					value = -value
 				}
 				mag := uint32(value)
@@ -582,12 +582,12 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 		by := y - blockBounds.Min.Y
 		srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
 		dstRow := by * bw
-		sRowOff := (by+1)*stateStride + 1
+		sRowOff := (by>>2)*stripeStride + 4 + (by & 3)
 		for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
 			bx := x - blockBounds.Min.X
 			source := srcRow + x
 			target := dstRow + bx
-			si := sRowOff + bx
+			si := sRowOff + bx*4
 			var value int64
 			if reversible {
 				if samples.int32s != nil {
@@ -624,7 +624,7 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			}
 			isROI := mask != nil && mask[source] && shift != 0
 			if isROI {
-				b.states[si] |= t1ROI
+				b.setROI(target)
 				if depth != 0 {
 					depth += int(shift)
 				}
