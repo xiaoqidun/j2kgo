@@ -27,6 +27,7 @@ type windowBlockTask struct {
 	block        *packetBlock
 	intersection image.Rectangle
 	orientation  bandOrientation
+	comp         uint16
 	precision    int
 	scale        float64
 	memory       uint64
@@ -278,6 +279,680 @@ func reconstructRegion(ctx context.Context, source *inputSource, layout *compone
 	}
 	result.pooled = true
 	return result, nil
+}
+
+// reconstructRegionsMulti 合并同构多分量区域窗口重建，统一同级码块解码与小波逆变换并发队列
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 是否使用32位样本缓冲, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 返回: [4]tileSamples 各分量区域样本, error 错误信息
+func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 bool, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4]tileSamples, error) {
+	var results [4]tileSamples
+	if err := ctx.Err(); err != nil {
+		return results, err
+	}
+	numComps := len(layouts)
+	if numComps == 0 {
+		return results, nil
+	}
+	bounds := region.Intersect(layouts[0].bounds)
+	for c := range numComps {
+		if precisions[c] < 1 || precisions[c] > 38 || (layouts[c].coding.reversible && quants[c].kind != 0) {
+			return results, FormatError("component precision or quantization")
+		}
+		results[c].bounds = bounds
+	}
+	if bounds.Empty() {
+		return results, nil
+	}
+	limits = limits.normalized()
+	level := layouts[0].coding.levels
+	if layouts[0].coding.reversible {
+		if use32 {
+			planes, err := reconstructWindow53Multi[int32](ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+			if err != nil {
+				return results, err
+			}
+			for c := range numComps {
+				results[c].int32s = planes[c]
+				results[c].pooled = true
+			}
+			return results, nil
+		}
+		planes, err := reconstructWindow53Multi[int64](ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+		if err != nil {
+			return results, err
+		}
+		for c := range numComps {
+			results[c].integers = planes[c]
+			results[c].pooled = true
+		}
+		return results, nil
+	}
+	if use32 {
+		planes, err := reconstructWindow97F32Multi(ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+		if err != nil {
+			return results, err
+		}
+		for c := range numComps {
+			results[c].float32s = planes[c]
+			results[c].pooled = true
+		}
+		return results, nil
+	}
+	planes, err := reconstructWindow97Multi(ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+	if err != nil {
+		return results, err
+	}
+	for c := range numComps {
+		results[c].floats = planes[c]
+		results[c].pooled = true
+	}
+	return results, nil
+}
+
+// scatterWindowLow 将上一级低频窗口原地搬移到当前级偶坐标并清空其余位置
+// 入参: ctx Context, work 当前窗口缓冲, low 上一级低频边界, window 当前窗口边界
+// 返回: error 错误信息
+func scatterWindowLow[T waveletSample](ctx context.Context, work []T, low, window image.Rectangle) error {
+	clear(work[low.Dx()*low.Dy():])
+	lowW := low.Dx()
+	winW := window.Dx()
+	for y := low.Max.Y - 1; y >= low.Min.Y; y-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		srcBase := (y - low.Min.Y) * lowW
+		dstBase := (2*y - window.Min.Y) * winW
+		for x := low.Max.X - 1; x >= low.Min.X; x-- {
+			from := srcBase + x - low.Min.X
+			to := dstBase + 2*x - window.Min.X
+			value := work[from]
+			work[from] = 0
+			work[to] = value
+		}
+	}
+	return nil
+}
+
+// cropWindowArea 将小波重建窗口裁剪为紧凑的目标区域行布局
+// 入参: ctx Context, work 窗口样本缓冲, window 重建窗口, area 目标区域
+// 返回: error 错误信息
+func cropWindowArea[T waveletSample](ctx context.Context, work []T, window, area image.Rectangle) error {
+	if window == area {
+		return nil
+	}
+	winW := window.Dx()
+	areaW := area.Dx()
+	xShift := area.Min.X - window.Min.X
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		from := (y-window.Min.Y)*winW + xShift
+		to := (y - area.Min.Y) * areaW
+		copy(work[to:to+areaW], work[from:from+areaW])
+	}
+	return nil
+}
+
+// reconstructWindow53Multi 合并同构多分量逐级执行行主序原地5/3可逆窗口重建
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 返回: [4][]T 各分量区域样本, error 错误信息
+func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]T, error) {
+	var planes [4][]T
+	if err := ctx.Err(); err != nil {
+		return planes, err
+	}
+	if region.Empty() {
+		return planes, nil
+	}
+	numComps := len(layouts)
+	var regions [33]image.Rectangle
+	count, maxW, maxH := uint64(0), 0, 0
+	elemBytes := sampleElemBytes[T]()
+	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
+		regions[current] = area
+		window := area
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), true)
+			maxW = max(maxW, window.Dx())
+			maxH = max(maxH, window.Dy())
+		}
+		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
+		if err != nil {
+			return planes, err
+		}
+		count = max(count, samples)
+		area = reduceBounds(window, 1)
+	}
+	oneMem, err := checkedProduct("region wavelet memory", count, elemBytes, limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	if dataMem >= limits.MaxMemoryBytes {
+		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
+	}
+	bandBudget := limits.MaxMemoryBytes - dataMem
+	nWorkers := 1
+	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
+		nWorkers = resolveWorkers(workers)
+	}
+	success := false
+	defer func() {
+		if !success {
+			for c := range numComps {
+				if planes[c] != nil {
+					releaseWaveletWork(planes[c])
+					planes[c] = nil
+				}
+			}
+		}
+	}()
+	for c := range numComps {
+		planes[c] = acquireWaveletWork[T](int(count))
+	}
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	var works [4][]T
+	for current := 0; current <= level; current++ {
+		area := regions[current]
+		if area.Empty() {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return planes, err
+		}
+		window := area
+		var low image.Rectangle
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), true)
+			low = reduceBounds(window, 1)
+		}
+		winN := window.Dx() * window.Dy()
+		for c := range numComps {
+			works[c] = planes[c][:winN]
+		}
+		if current > 0 && numComps >= 2 && nWorkers >= 2 && uint64(winN) >= 4096 {
+			if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+				for c := start; c < end; c++ {
+					if err := scatterWindowLow(wctx, works[c], low, window); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return planes, err
+			}
+		} else {
+			for c := range numComps {
+				if err := scatterWindowLow(ctx, works[c], low, window); err != nil {
+					return planes, err
+				}
+			}
+		}
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+			return planes, err
+		}
+		if current > 0 {
+			if uint64(winN) < waveletParallelSamples && nWorkers >= 2 && numComps >= 2 && uint64(numComps)*uint64(winN) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := inverseWindow53(wctx, nil, works[c], window, 1); err != nil {
+							return err
+						}
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+				continue
+			}
+			stageWorkers := 1
+			if nWorkers > 1 && uint64(numComps)*uint64(winN) >= waveletParallelSamples {
+				stageWorkers = nWorkers
+			}
+			if err := inverseWindow53Multi(ctx, pool, works[:numComps], window, stageWorkers); err != nil {
+				return planes, err
+			}
+		}
+		if window != area {
+			if numComps >= 2 && nWorkers >= 2 && uint64(area.Dx())*uint64(area.Dy()) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+			} else {
+				for c := range numComps {
+					if err := cropWindowArea(ctx, works[c], window, area); err != nil {
+						return planes, err
+					}
+				}
+			}
+		}
+	}
+	regN := region.Dx() * region.Dy()
+	for c := range numComps {
+		planes[c] = planes[c][:regN]
+	}
+	success = true
+	return planes, nil
+}
+
+// reconstructWindow97F32Multi 合并同构多分量逐级执行行主序原地float32 9/7不可逆窗口重建
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 返回: [4][]float32 各分量区域样本, error 错误信息
+func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float32, error) {
+	var planes [4][]float32
+	if err := ctx.Err(); err != nil {
+		return planes, err
+	}
+	if region.Empty() {
+		return planes, nil
+	}
+	numComps := len(layouts)
+	var regions [33]image.Rectangle
+	count, maxW, maxH := uint64(0), 0, 0
+	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
+		regions[current] = area
+		window := area
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), false)
+			maxW = max(maxW, window.Dx())
+			maxH = max(maxH, window.Dy())
+		}
+		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/4))
+		if err != nil {
+			return planes, err
+		}
+		count = max(count, samples)
+		area = reduceBounds(window, 1)
+	}
+	oneMem, err := checkedProduct("region wavelet memory", count, 4, limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	if dataMem >= limits.MaxMemoryBytes {
+		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
+	}
+	bandBudget := limits.MaxMemoryBytes - dataMem
+	nWorkers := 1
+	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
+		nWorkers = resolveWorkers(workers)
+	}
+	success := false
+	defer func() {
+		if !success {
+			for c := range numComps {
+				if planes[c] != nil {
+					releaseFloat32Slice(planes[c])
+					planes[c] = nil
+				}
+			}
+		}
+	}()
+	for c := range numComps {
+		planes[c] = acquireFloat32Slice(int(count), false)
+	}
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	var works [4][]float32
+	for current := 0; current <= level; current++ {
+		area := regions[current]
+		if area.Empty() {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return planes, err
+		}
+		window := area
+		var low image.Rectangle
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), false)
+			low = reduceBounds(window, 1)
+		}
+		winN := window.Dx() * window.Dy()
+		for c := range numComps {
+			works[c] = planes[c][:winN]
+		}
+		if current > 0 && numComps >= 2 && nWorkers >= 2 && uint64(winN) >= 4096 {
+			if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+				for c := start; c < end; c++ {
+					if err := scatterWindowLow(wctx, works[c], low, window); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return planes, err
+			}
+		} else {
+			for c := range numComps {
+				if err := scatterWindowLow(ctx, works[c], low, window); err != nil {
+					return planes, err
+				}
+			}
+		}
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+			return planes, err
+		}
+		if current > 0 {
+			if uint64(winN) < waveletParallelSamples && nWorkers >= 2 && numComps >= 2 && uint64(numComps)*uint64(winN) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := inverseWindow97F32(wctx, nil, works[c], window, 1); err != nil {
+							return err
+						}
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+				continue
+			}
+			stageWorkers := 1
+			if nWorkers > 1 && uint64(numComps)*uint64(winN) >= waveletParallelSamples {
+				stageWorkers = nWorkers
+			}
+			if err := inverseWindow97F32Multi(ctx, pool, works[:numComps], window, stageWorkers); err != nil {
+				return planes, err
+			}
+		}
+		if window != area {
+			if numComps >= 2 && nWorkers >= 2 && uint64(area.Dx())*uint64(area.Dy()) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+			} else {
+				for c := range numComps {
+					if err := cropWindowArea(ctx, works[c], window, area); err != nil {
+						return planes, err
+					}
+				}
+			}
+		}
+	}
+	regN := region.Dx() * region.Dy()
+	for c := range numComps {
+		planes[c] = planes[c][:regN]
+	}
+	success = true
+	return planes, nil
+}
+
+// reconstructWindow97Multi 合并同构多分量逐级执行行主序原地float64 9/7不可逆窗口重建
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 返回: [4][]float64 各分量区域样本, error 错误信息
+func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float64, error) {
+	var planes [4][]float64
+	if err := ctx.Err(); err != nil {
+		return planes, err
+	}
+	if region.Empty() {
+		return planes, nil
+	}
+	numComps := len(layouts)
+	var regions [33]image.Rectangle
+	count, maxW, maxH := uint64(0), 0, 0
+	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
+		regions[current] = area
+		window := area
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), false)
+			maxW = max(maxW, window.Dx())
+			maxH = max(maxH, window.Dy())
+		}
+		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/8))
+		if err != nil {
+			return planes, err
+		}
+		count = max(count, samples)
+		area = reduceBounds(window, 1)
+	}
+	oneMem, err := checkedProduct("region wavelet memory", count, 8, limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
+	if err != nil {
+		return planes, err
+	}
+	if dataMem >= limits.MaxMemoryBytes {
+		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
+	}
+	bandBudget := limits.MaxMemoryBytes - dataMem
+	nWorkers := 1
+	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
+		nWorkers = resolveWorkers(workers)
+	}
+	success := false
+	defer func() {
+		if !success {
+			for c := range numComps {
+				if planes[c] != nil {
+					releaseWaveletWork(planes[c])
+					planes[c] = nil
+				}
+			}
+		}
+	}()
+	for c := range numComps {
+		planes[c] = acquireWaveletWork[float64](int(count))
+	}
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	var works [4][]float64
+	for current := 0; current <= level; current++ {
+		area := regions[current]
+		if area.Empty() {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return planes, err
+		}
+		window := area
+		var low image.Rectangle
+		if current > 0 {
+			window = waveletWindow(area, reduceBounds(layouts[0].bounds, layouts[0].coding.levels-current), false)
+			low = reduceBounds(window, 1)
+		}
+		winN := window.Dx() * window.Dy()
+		for c := range numComps {
+			works[c] = planes[c][:winN]
+		}
+		if current > 0 && numComps >= 2 && nWorkers >= 2 && uint64(winN) >= 4096 {
+			if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+				for c := start; c < end; c++ {
+					if err := scatterWindowLow(wctx, works[c], low, window); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return planes, err
+			}
+		} else {
+			for c := range numComps {
+				if err := scatterWindowLow(ctx, works[c], low, window); err != nil {
+					return planes, err
+				}
+			}
+		}
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+			return planes, err
+		}
+		if current > 0 {
+			if uint64(winN) < waveletParallelSamples && nWorkers >= 2 && numComps >= 2 && uint64(numComps)*uint64(winN) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := inverseWindow97(wctx, nil, works[c], window, 1); err != nil {
+							return err
+						}
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+				continue
+			}
+			stageWorkers := 1
+			if nWorkers > 1 && uint64(numComps)*uint64(winN) >= waveletParallelSamples {
+				stageWorkers = nWorkers
+			}
+			if err := inverseWindow97Multi(ctx, pool, works[:numComps], window, stageWorkers); err != nil {
+				return planes, err
+			}
+		}
+		if window != area {
+			if numComps >= 2 && nWorkers >= 2 && uint64(area.Dx())*uint64(area.Dy()) >= 4096 {
+				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
+					for c := start; c < end; c++ {
+						if err := cropWindowArea(wctx, works[c], window, area); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					return planes, err
+				}
+			} else {
+				for c := range numComps {
+					if err := cropWindowArea(ctx, works[c], window, area); err != nil {
+						return planes, err
+					}
+				}
+			}
+		}
+	}
+	regN := region.Dx() * region.Dy()
+	for c := range numComps {
+		planes[c] = planes[c][:regN]
+	}
+	success = true
+	return planes, nil
+}
+
+// loadWindowBandsMulti 将多分量当前分辨率级与窗口相交的码块合并为单一并发任务队列解码写回
+// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, window 重建窗口, works 各分量样本缓冲, memory 码块内存预算, workers 并发上限, pool 持久化工作池，可为nil, blockCache 可选低频码块缓存
+// 返回: error 错误信息
+func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, window image.Rectangle, works [][]T, memory uint64, workers int, pool *waveletPool, blockCache *regionBlockCache) error {
+	var work decodeWork
+	var taskBuf [96]windowBlockTask
+	tasks := taskBuf[:0]
+	elemBytes := sampleElemBytes[T]()
+	topLevel := layouts[0].coding.levels
+	for c := range layouts {
+		layout := &layouts[c]
+		quant := quants[c]
+		precision := precisions[c]
+		data := works[c]
+		for _, precinct := range layout.resolutions[level].precincts {
+			for _, band := range precinct.bands {
+				area := window
+				index := 0
+				if level > 0 {
+					area = subbandBounds(window, 0, band.orientation)
+					index = 3*(level-1) + int(band.orientation)
+				}
+				step, err := quant.step(index, topLevel)
+				if err != nil {
+					return err
+				}
+				scale := quantizationScale(precision, band.orientation, step)
+				bandPrec := band.maxPlanes - int(layout.roi)
+				for i := range band.blocks {
+					if i&63 == 63 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					block := &band.blocks[i]
+					intersection := block.bounds.Intersect(area)
+					if intersection.Empty() || len(block.segments) == 0 || block.segments[0].retained == 0 {
+						continue
+					}
+					if blockCache != nil {
+						if cached, ok := blockCache.get(block); ok {
+							copyCachedWindowBlock(cached, block.bounds, intersection, level, band.orientation, window, data)
+							continue
+						}
+					}
+					need, err := work.add(source, block, memory)
+					if err != nil {
+						return err
+					}
+					blockBytes := uint64(block.bounds.Dx()*block.bounds.Dy()) * elemBytes
+					cacheable := blockCache != nil && level < topLevel && blockCache.canAccept(level, blockBytes)
+					tasks = append(tasks, windowBlockTask{
+						block:        block,
+						intersection: intersection,
+						orientation:  band.orientation,
+						comp:         uint16(c),
+						precision:    bandPrec,
+						scale:        scale,
+						memory:       need,
+						cacheable:    cacheable,
+					})
+				}
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		c := int(task.comp)
+		layout := &layouts[c]
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, layout.coding.style, layout.roi, task.precision, task.memory, scratch, reuseBlock)
+		if err != nil {
+			return err
+		}
+		if task.cacheable && blockCache.canAccept(level, uint64(decoded.width*decoded.height)*elemBytes) {
+			entry := buildCachedBlock[T](decoded, level, task.scale)
+			copyCachedWindowBlock(entry, task.block.bounds, task.intersection, level, task.orientation, window, works[c])
+			if !blockCache.put(task.block, entry) {
+				entry.release()
+			}
+			return nil
+		}
+		storeWindowBlockCoefficients(decoded, task.block.bounds, task.intersection, level, task.orientation, window, layout.coding.reversible, task.scale, works[c])
+		return nil
+	})
 }
 
 // waveletWindow 扩展目标区域，包含小波提升计算所需的相邻样本
@@ -1775,6 +2450,329 @@ func inverseWindow97(ctx context.Context, pool *waveletPool, data []float64, win
 			}
 			liftCols97PairF64(data[x0:], w, cols, h, even, -liftDelta, -liftGamma)
 			liftCols97PairF64(data[x0:], w, cols, h, even, -liftBeta, -liftAlpha)
+		}
+		return wctx.Err()
+	})
+}
+
+// inverseWindow53Multi 合并多分量交错窗口单级二维5/3逆变换，减少行列同步屏障并放大并行条带数
+// 入参: ctx Context, pool 持久化工作池, planes 各分量交错窗口样本, window 窗口, workers 并发数
+// 返回: error 错误信息
+func inverseWindow53Multi[T int32 | int64](ctx context.Context, pool *waveletPool, planes [][]T, window image.Rectangle, workers int) error {
+	count := len(planes)
+	w, h := window.Dx(), window.Dy()
+	originX, originY := window.Min.X, window.Min.Y
+	_, isI32 := any(planes[0]).([]int32)
+	if w > 1 || originX&1 != 0 {
+		totalRows := count * h
+		active := min(workers, max(1, totalRows/4))
+		if isI32 && w >= 16 {
+			slots := 1
+			if active > 1 && totalRows > 1 && pool != nil {
+				slots = min(active, totalRows, pool.capacity())
+			}
+			work := acquireInt32Slice(slots*w, false)
+			defer releaseInt32Slice(work)
+			if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				c, y := start/h, start%h
+				for rem := end - start; rem > 0; {
+					take := min(rem, h-y)
+					d32 := any(planes[c]).([]int32)
+					for k := range take {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						rowY := y + k
+						waveletRow53InverseInterleavedI32(d32[rowY*w:(rowY+1)*w], scratch, originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, _, start, end int) error {
+			c, y := start/h, start%h
+			for rem := end - start; rem > 0; {
+				take := min(rem, h-y)
+				data := planes[c]
+				for k := range take {
+					if k&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					rowY := y + k
+					wavelet53Inverse(data[rowY*w:(rowY+1)*w], originX)
+				}
+				rem -= take
+				c++
+				y = 0
+			}
+			return wctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	if h == 1 && originY&1 == 0 {
+		return ctx.Err()
+	}
+	colStrip := min(max(64, (((count*w)/max(1, workers))+15)&^15), 256, w)
+	blocks := (w + colStrip - 1) / colStrip
+	totalBlocks := count * blocks
+	return pool.dispatchPure(ctx, min(workers, totalBlocks), totalBlocks, func(wctx context.Context, _, start, end int) error {
+		c, blk := start/blocks, start%blocks
+		for rem := end - start; rem > 0; {
+			take := min(rem, blocks-blk)
+			data := planes[c]
+			for k := range take {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				x0 := (blk + k) * colStrip
+				cols := min(colStrip, w-x0)
+				if isI32 {
+					liftCols53InverseI32(any(data).([]int32)[x0:], w, cols, h, originY)
+				} else {
+					liftCols53RowMajorI64(any(data).([]int64)[x0:], w, cols, h, originY, true)
+				}
+			}
+			rem -= take
+			c++
+			blk = 0
+		}
+		return wctx.Err()
+	})
+}
+
+// inverseWindow97F32Multi 合并多分量交错窗口单级float32二维9/7逆变换，减少行列同步屏障并放大并行条带数
+// 入参: ctx Context, pool 持久化工作池, planes 各分量交错窗口样本, window 窗口, workers 并发数
+// 返回: error 错误信息
+func inverseWindow97F32Multi(ctx context.Context, pool *waveletPool, planes [][]float32, window image.Rectangle, workers int) error {
+	count := len(planes)
+	w, h := window.Dx(), window.Dy()
+	originX, originY := window.Min.X, window.Min.Y
+	if w > 1 || originX&1 != 0 {
+		totalRows := count * h
+		active := min(workers, max(1, totalRows/4))
+		if w >= 16 {
+			slots := 1
+			if active > 1 && totalRows > 1 && pool != nil {
+				slots = min(active, totalRows, pool.capacity())
+			}
+			work := acquireFloat32Slice(slots*w, false)
+			defer releaseFloat32Slice(work)
+			if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				c, y := start/h, start%h
+				for rem := end - start; rem > 0; {
+					take := min(rem, h-y)
+					data := planes[c]
+					for k := range take {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						rowY := y + k
+						waveletRow97InverseInterleavedF32(data[rowY*w:(rowY+1)*w], scratch, originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, _, start, end int) error {
+			c, y := start/h, start%h
+			for rem := end - start; rem > 0; {
+				take := min(rem, h-y)
+				data := planes[c]
+				for k := range take {
+					if k&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					rowY := y + k
+					wavelet97InverseF32(data[rowY*w:(rowY+1)*w], originX)
+				}
+				rem -= take
+				c++
+				y = 0
+			}
+			return wctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	if h == 1 {
+		if originY&1 == 0 {
+			return ctx.Err()
+		}
+		for c := range count {
+			data := planes[c]
+			for x := range w {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				data[x] *= 0.5
+			}
+		}
+		return ctx.Err()
+	}
+	colStrip := min(max(64, (((count*w)/max(1, workers))+15)&^15), 256, w)
+	blocks := (w + colStrip - 1) / colStrip
+	totalBlocks := count * blocks
+	even := originY & 1
+	return pool.dispatchPure(ctx, min(workers, totalBlocks), totalBlocks, func(wctx context.Context, _, start, end int) error {
+		c, blk := start/blocks, start%blocks
+		for rem := end - start; rem > 0; {
+			take := min(rem, blocks-blk)
+			data := planes[c]
+			for k := range take {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				x0 := (blk + k) * colStrip
+				cols := min(colStrip, w-x0)
+				for y := range h {
+					scale := liftScale32
+					if (y&1)^even != 0 {
+						scale = invLiftScale32
+					}
+					row := data[y*w+x0 : y*w+x0+cols]
+					simdScaleCopyRowF32(row, row, scale)
+				}
+				liftCols97PairF32(data[x0:], w, cols, h, even, -liftDelta32, -liftGamma32)
+				liftCols97PairF32(data[x0:], w, cols, h, even, -liftBeta32, -liftAlpha32)
+			}
+			rem -= take
+			c++
+			blk = 0
+		}
+		return wctx.Err()
+	})
+}
+
+// inverseWindow97Multi 合并多分量交错窗口单级float64二维9/7逆变换，减少行列同步屏障并放大并行条带数
+// 入参: ctx Context, pool 持久化工作池, planes 各分量交错窗口样本, window 窗口, workers 并发数
+// 返回: error 错误信息
+func inverseWindow97Multi(ctx context.Context, pool *waveletPool, planes [][]float64, window image.Rectangle, workers int) error {
+	count := len(planes)
+	w, h := window.Dx(), window.Dy()
+	originX, originY := window.Min.X, window.Min.Y
+	if w > 1 || originX&1 != 0 {
+		totalRows := count * h
+		active := min(workers, max(1, totalRows/4))
+		if w >= 8 {
+			slots := 1
+			if active > 1 && totalRows > 1 && pool != nil {
+				slots = min(active, totalRows, pool.capacity())
+			}
+			work := acquireFloat64Slice(slots*w, false)
+			defer releaseFloat64Slice(work)
+			if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+				scratch := work[id*w : (id+1)*w]
+				c, y := start/h, start%h
+				for rem := end - start; rem > 0; {
+					take := min(rem, h-y)
+					data := planes[c]
+					for k := range take {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						rowY := y + k
+						waveletRow97InverseInterleavedF64(data[rowY*w:(rowY+1)*w], scratch, originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, _, start, end int) error {
+			c, y := start/h, start%h
+			for rem := end - start; rem > 0; {
+				take := min(rem, h-y)
+				data := planes[c]
+				for k := range take {
+					if k&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					rowY := y + k
+					wavelet97Inverse(data[rowY*w:(rowY+1)*w], originX)
+				}
+				rem -= take
+				c++
+				y = 0
+			}
+			return wctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	if h == 1 {
+		if originY&1 == 0 {
+			return ctx.Err()
+		}
+		for c := range count {
+			data := planes[c]
+			for x := range w {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				wavelet97Inverse(data[x:x+1], originY)
+			}
+		}
+		return ctx.Err()
+	}
+	colStrip := min(max(64, (((count*w)/max(1, workers))+15)&^15), 256, w)
+	blocks := (w + colStrip - 1) / colStrip
+	totalBlocks := count * blocks
+	even := originY & 1
+	return pool.dispatchPure(ctx, min(workers, totalBlocks), totalBlocks, func(wctx context.Context, _, start, end int) error {
+		c, blk := start/blocks, start%blocks
+		for rem := end - start; rem > 0; {
+			take := min(rem, blocks-blk)
+			data := planes[c]
+			for k := range take {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				x0 := (blk + k) * colStrip
+				cols := min(colStrip, w-x0)
+				for y := range h {
+					scale := liftScale
+					if (y&1)^even != 0 {
+						scale = invLiftScale
+					}
+					row := data[y*w+x0 : y*w+x0+cols]
+					simdScaleCopyRowF64(row, row, scale)
+				}
+				liftCols97PairF64(data[x0:], w, cols, h, even, -liftDelta, -liftGamma)
+				liftCols97PairF64(data[x0:], w, cols, h, even, -liftBeta, -liftAlpha)
+			}
+			rem -= take
+			c++
+			blk = 0
 		}
 		return wctx.Err()
 	})

@@ -73,6 +73,14 @@ type tileSamples struct {
 	pooled   bool
 }
 
+// compBandMeta 保存多分量合并码块解码时各分量的写回参数
+type compBandMeta struct {
+	stride     int
+	reversible bool
+	style      CodeBlockStyle
+	roi        uint8
+}
+
 // init 向image包注册JP2和J2K解码器
 func init() {
 	image.RegisterFormat("jp2", "\x00\x00\x00\x0cjP  \r\n\x87\n", Decode, DecodeConfig)
@@ -748,80 +756,235 @@ func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, resul
 	return d.reconstructTileWorkers(ctx, tile, result, limits, d.options.Workers, d.ensureWaveletPool(d.options.Workers))
 }
 
-// reconstructTileWorkers 按指定并发上限和小波工作池重建目标分量并执行分量逆变换
+// reconstructTileWorkers 按指定并发上限和小波工作池合并多分量并发重建并写入原始分量
 // 入参: ctx Context, tile 瓦片解码状态, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
 func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
-	var err error
 	for first := 0; first < len(layouts); {
-		count := 1
+		minCount := 1
 		if first == 0 && params.defaults.mct {
-			count = 3
+			minCount = 3
 		}
-		var samples [3]tileSamples
+		maxCount := min(4, len(layouts)-first)
+		var windows [4]image.Rectangle
+		var precisions [4]uint8
+		for c := range maxCount {
+			windows[c] = result.components[first+c].storage
+			precisions[c] = d.info.Components[first+c].Precision
+		}
+		if minCount == 3 {
+			mctWin := windows[0].Union(windows[1]).Union(windows[2])
+			windows[0], windows[1], windows[2] = mctWin, mctWin, mctWin
+		}
+		samples, count, err := d.reconstructTileBatch(ctx, tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount], limits, workers, pool)
+		if err != nil {
+			return err
+		}
 		releaseSamples := func() {
 			for c := range count {
 				samples[c].release()
 			}
 		}
-		remaining := limits
-		window := result.components[first].storage
-		for c := 1; c < count; c++ {
-			window = window.Union(result.components[first+c].storage)
-		}
-		use32 := params.styles[first].reversible
-		useFloat32 := !params.styles[first].reversible
-		var compLayouts [3]componentLayout
-		for c := range count {
-			layout := layouts[first+c]
-			layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
-			layout.coding.levels -= d.options.Reduce
-			layout.resolutions = layout.resolutions[:layout.coding.levels+1]
-			compLayouts[c] = layout
-			if use32 && !canUseInt32Wavelet(&compLayouts[c], d.info.Components[first+c].Precision) {
-				use32 = false
-			}
-			if useFloat32 && d.info.Components[first+c].Precision > 12 {
-				useFloat32 = false
-			}
-		}
-		useCompact := use32 || useFloat32
-		for c := range count {
-			layout := &compLayouts[c]
-			area := layout.bounds.Intersect(window)
-			if area == layout.bounds {
-				samples[c], err = reconstructComponent(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useCompact, remaining, workers, pool)
+		stored := 0
+		if minCount == 3 {
+			c0, c1, c2 := &result.components[first], &result.components[first+1], &result.components[first+2]
+			if canFuseMCTStoreU8(c0, c1, c2, samples[0], samples[1], samples[2]) {
+				if err := storeMCTTileSamplesU8Workers(ctx, pool, c0, c1, c2, samples[0], samples[1], samples[2], params.styles[0].reversible, workers); err != nil {
+					releaseSamples()
+					return err
+				}
+				stored = 3
 			} else {
-				samples[c], err = reconstructRegion(ctx, d.source, layout, params.quant[first+c], d.info.Components[first+c].Precision, useCompact, area, remaining, workers, pool, tile.blockCache)
-			}
-			if err != nil {
-				releaseSamples()
-				return err
-			}
-			used := uint64(len(samples[c].int32s)+len(samples[c].float32s))*4 + uint64(len(samples[c].integers)+len(samples[c].floats))*8
-			if used >= remaining.MaxMemoryBytes {
-				releaseSamples()
-				return &LimitError{Resource: "tile samples", Limit: remaining.MaxMemoryBytes, Required: used + 1}
-			}
-			remaining.MaxMemoryBytes -= used
-		}
-		if count == 3 {
-			if err := applyColorTransformWithPool(ctx, pool, samples, params.styles[0].reversible, true, workers); err != nil {
-				releaseSamples()
-				return err
+				if err := applyColorTransformWithPool(ctx, pool, [3]tileSamples{samples[0], samples[1], samples[2]}, params.styles[0].reversible, true, workers); err != nil {
+					releaseSamples()
+					return err
+				}
 			}
 		}
-		for c := range count {
-			if err := storeTileSamplesWorkers(ctx, pool, &result.components[first+c], samples[c], workers); err != nil {
+		if count-stored >= 2 && canBatchStoreTileSamples(result.components[first+stored:first+count], samples[stored:count]) {
+			if err := storeTileSamplesBatchWorkers(ctx, pool, result.components[first+stored:first+count], samples[stored:count], workers); err != nil {
 				releaseSamples()
 				return err
+			}
+		} else {
+			for c := stored; c < count; c++ {
+				if err := storeTileSamplesWorkers(ctx, pool, &result.components[first+c], samples[c], workers); err != nil {
+					releaseSamples()
+					return err
+				}
 			}
 		}
 		releaseSamples()
 		first += count
 	}
 	return nil
+}
+
+// reconstructTileBatch 按内存预算合并同瓦片多分量，统一并发执行码块解码与小波逆变换
+// 入参: ctx Context, tile 瓦片解码状态, first 起始分量索引, minCount 最小合批分量数, maxCount 最大合批分量数, windows 各分量目标窗口, precisions 各分量精度, limits 可用资源限制, workers 并发上限, pool 可复用工作池
+// 返回: [4]tileSamples 各分量重建样本, int 实际合批分量数, error 错误信息
+func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, first, minCount, maxCount int, windows []image.Rectangle, precisions []uint8, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, int, error) {
+	var samples [4]tileSamples
+	params, layouts := tile.params, tile.layouts
+	var compLayouts [4]componentLayout
+	var areas [4]image.Rectangle
+	var useCompact [4]bool
+	var quants [4]quantization
+	for c := range maxCount {
+		layout := layouts[first+c]
+		layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
+		layout.coding.levels -= d.options.Reduce
+		layout.resolutions = layout.resolutions[:layout.coding.levels+1]
+		compLayouts[c] = layout
+		areas[c] = layout.bounds.Intersect(windows[c])
+		quants[c] = params.quant[first+c]
+	}
+	if minCount == 3 {
+		use32 := params.styles[first].reversible
+		useF32 := !params.styles[first].reversible
+		for c := range 3 {
+			if use32 && !canUseInt32Wavelet(&compLayouts[c], precisions[c]) {
+				use32 = false
+			}
+			if useF32 && precisions[c] > 12 {
+				useF32 = false
+			}
+		}
+		compact := use32 || useF32
+		useCompact[0], useCompact[1], useCompact[2] = compact, compact, compact
+		for c := 3; c < maxCount; c++ {
+			if params.styles[first+c].reversible {
+				useCompact[c] = canUseInt32Wavelet(&compLayouts[c], precisions[c])
+			} else {
+				useCompact[c] = precisions[c] <= 12
+			}
+		}
+	} else {
+		for c := range maxCount {
+			if params.styles[first+c].reversible {
+				useCompact[c] = canUseInt32Wavelet(&compLayouts[c], precisions[c])
+			} else {
+				useCompact[c] = precisions[c] <= 12
+			}
+		}
+	}
+	count := maxCount
+	if count > minCount {
+		normLimits := limits.normalized()
+		for count > minCount {
+			var sampleMem, maxScratch uint64
+			overflow := false
+			for c := range count {
+				elem := uint64(8)
+				if useCompact[c] {
+					elem = 4
+				}
+				area := areas[c]
+				var n uint64
+				if area == compLayouts[c].bounds {
+					n = uint64(area.Dx()) * uint64(area.Dy())
+					sc := uint64(max(area.Dx(), area.Dy())) * 2 * elem
+					if sc > maxScratch {
+						maxScratch = sc
+					}
+				} else {
+					for cur, a := compLayouts[c].coding.levels, area; cur >= 0 && !a.Empty(); cur-- {
+						win := a
+						if cur > 0 {
+							win = waveletWindow(a, reduceBounds(compLayouts[c].bounds, compLayouts[c].coding.levels-cur), compLayouts[c].coding.reversible)
+						}
+						wn := uint64(win.Dx()) * uint64(win.Dy())
+						if wn > n {
+							n = wn
+						}
+						a = reduceBounds(win, 1)
+					}
+				}
+				mem := n * elem
+				if mem > normLimits.MaxMemoryBytes || sampleMem > normLimits.MaxMemoryBytes-mem {
+					overflow = true
+					break
+				}
+				sampleMem += mem
+			}
+			headroom := maxScratch + 262144
+			if !overflow && sampleMem < normLimits.MaxMemoryBytes && normLimits.MaxMemoryBytes-sampleMem > headroom {
+				break
+			}
+			count--
+		}
+	}
+	runBatch := func(n int) ([4]tileSamples, error) {
+		var out [4]tileSamples
+		releaseOut := func() {
+			for c := range n {
+				out[c].release()
+			}
+		}
+		if n >= 2 {
+			allFull := true
+			for c := range n {
+				if areas[c] != compLayouts[c].bounds {
+					allFull = false
+					break
+				}
+			}
+			if allFull {
+				return reconstructComponentsFull(ctx, d.source, compLayouts[:n], quants[:n], precisions[:n], useCompact[:n], limits, workers, pool)
+			}
+			sameWindow := areas[0] != compLayouts[0].bounds && !areas[0].Empty()
+			if sameWindow {
+				for c := 1; c < n; c++ {
+					if compLayouts[c].bounds != compLayouts[0].bounds || areas[c] != areas[0] ||
+						compLayouts[c].coding.levels != compLayouts[0].coding.levels ||
+						compLayouts[c].coding.reversible != compLayouts[0].coding.reversible ||
+						useCompact[c] != useCompact[0] {
+						sameWindow = false
+						break
+					}
+				}
+			}
+			if sameWindow {
+				return reconstructRegionsMulti(ctx, d.source, compLayouts[:n], quants[:n], precisions[:n], useCompact[0], areas[0], limits, workers, pool, tile.blockCache)
+			}
+		}
+		remaining := limits
+		var err error
+		for c := range n {
+			layout := &compLayouts[c]
+			area := areas[c]
+			if area == layout.bounds {
+				out[c], err = reconstructComponent(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], remaining, workers, pool)
+			} else {
+				out[c], err = reconstructRegion(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], area, remaining, workers, pool, tile.blockCache)
+			}
+			if err != nil {
+				releaseOut()
+				return out, err
+			}
+			used := uint64(len(out[c].int32s)+len(out[c].float32s))*4 + uint64(len(out[c].integers)+len(out[c].floats))*8
+			if used >= remaining.MaxMemoryBytes {
+				releaseOut()
+				return out, &LimitError{Resource: "tile samples", Limit: remaining.MaxMemoryBytes, Required: used + 1}
+			}
+			remaining.MaxMemoryBytes -= used
+		}
+		return out, nil
+	}
+	var err error
+	samples, err = runBatch(count)
+	if err != nil && count > minCount {
+		var limitErr *LimitError
+		if errors.As(err, &limitErr) {
+			count = minCount
+			samples, err = runBatch(count)
+		}
+	}
+	if err != nil {
+		return [4]tileSamples{}, 0, err
+	}
+	return samples, count, nil
 }
 
 // readTilePackets 顺序读取各瓦片分段的数据包，按分段复用流式缓冲和贡献切片
@@ -1442,6 +1605,191 @@ func storeTileSamplesWorkers(ctx context.Context, pool *waveletPool, target *Com
 	return nil
 }
 
+// canFuseMCTStoreU8 判断前三分量是否满足单趟融合RCT/ICT并写出8位分量平面的条件
+// 入参: c0 R分量, c1 G分量, c2 B分量, s0 亮度样本, s1 蓝差样本, s2 红差样本
+// 返回: bool 是否可走单趟融合写出路径
+func canFuseMCTStoreU8(c0, c1, c2 *Component, s0, s1, s2 tileSamples) bool {
+	if c0.width != 1 || c1.width != 1 || c2.width != 1 {
+		return false
+	}
+	if c0.info.Precision != c1.info.Precision || c0.info.Precision != c2.info.Precision || c0.info.Signed != c1.info.Signed || c0.info.Signed != c2.info.Signed {
+		return false
+	}
+	if c0.storage != c1.storage || c0.storage != c2.storage || s0.bounds != s1.bounds || s0.bounds != s2.bounds {
+		return false
+	}
+	return (s0.int32s != nil && s1.int32s != nil && s2.int32s != nil) || (s0.float32s != nil && s1.float32s != nil && s2.float32s != nil)
+}
+
+// storeMCTTileSamplesU8Workers 单趟融合执行RCT或ICT分量逆变换并将裁剪偏移后的8位样本直接写入三个分量平面
+// 入参: ctx Context, pool 持久化工作池，可为nil, c0 R分量, c1 G分量, c2 B分量, s0 亮度样本, s1 蓝差样本, s2 红差样本, reversible 是否可逆变换, workers 并发上限
+// 返回: error 错误信息
+func storeMCTTileSamplesU8Workers(ctx context.Context, pool *waveletPool, c0, c1, c2 *Component, s0, s1, s2 tileSamples, reversible bool, workers int) error {
+	if reversible {
+		if len(s0.int32s) != len(s1.int32s) || len(s0.int32s) != len(s2.int32s) {
+			return FormatError("component transform dimensions")
+		}
+	} else if len(s0.float32s) != len(s1.float32s) || len(s0.float32s) != len(s2.float32s) {
+		return FormatError("component transform dimensions")
+	}
+	bounds := s0.bounds.Intersect(c0.storage)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	lo, hi := sampleRange(c0.info)
+	offset := int64(0)
+	if !c0.info.Signed {
+		offset = int64(1) << (c0.info.Precision - 1)
+	}
+	srcStride := s0.bounds.Dx()
+	dstStride := c0.storage.Dx()
+	width, height := bounds.Dx(), bounds.Dy()
+	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
+	xShiftDst := bounds.Min.X - c0.storage.Min.X
+	yMin := bounds.Min.Y
+	minRows := max(16, (colorParallelSamples/3)/max(1, width))
+	if reversible {
+		lo32, hi32, off32 := int32(lo-offset), int32(hi-offset), int32(offset)
+		return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+			for dy := start; dy < end; dy++ {
+				if (dy-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				y := yMin + dy
+				srcOff := (y-s0.bounds.Min.Y)*srcStride + xShiftSrc
+				dstOff := (y-c0.storage.Min.Y)*dstStride + xShiftDst
+				simdRCTStoreU8(
+					c0.data[dstOff:dstOff+width],
+					c1.data[dstOff:dstOff+width],
+					c2.data[dstOff:dstOff+width],
+					s0.int32s[srcOff:srcOff+width],
+					s1.int32s[srcOff:srcOff+width],
+					s2.int32s[srcOff:srcOff+width],
+					lo32, hi32, off32,
+				)
+			}
+			return nil
+		})
+	}
+	fLo, fHi, fOff := float32(lo), float32(hi), float32(offset)
+	bias32 := int32(-lo)
+	fBias := float32(bias32)
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			y := yMin + dy
+			srcOff := (y-s0.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (y-c0.storage.Min.Y)*dstStride + xShiftDst
+			simdICTStoreU8(
+				c0.data[dstOff:dstOff+width],
+				c1.data[dstOff:dstOff+width],
+				c2.data[dstOff:dstOff+width],
+				s0.float32s[srcOff:srcOff+width],
+				s1.float32s[srcOff:srcOff+width],
+				s2.float32s[srcOff:srcOff+width],
+				fLo, fHi, fOff, fBias, bias32,
+			)
+		}
+		return nil
+	})
+}
+
+// canBatchStoreTileSamples 判断多个无分量变换的同构分量是否可合并为单次并行写回屏障
+// 入参: targets 目标分量切片, sources 样本切片
+// 返回: bool 是否可合并写回
+func canBatchStoreTileSamples(targets []Component, sources []tileSamples) bool {
+	if len(targets) < 2 {
+		return false
+	}
+	w0 := targets[0].width
+	if w0 != 1 && w0 != 2 {
+		return false
+	}
+	b0 := sources[0].bounds.Intersect(targets[0].storage)
+	if b0.Empty() {
+		return false
+	}
+	for i := 1; i < len(targets); i++ {
+		if targets[i].width != w0 || sources[i].bounds.Intersect(targets[i].storage) != b0 {
+			return false
+		}
+		if (sources[i].int32s != nil) != (sources[0].int32s != nil) || (sources[i].float32s != nil) != (sources[0].float32s != nil) {
+			return false
+		}
+	}
+	return sources[0].int32s != nil || sources[0].float32s != nil
+}
+
+// storeTileSamplesBatchWorkers 在单次工作池屏障内并行将多个同构分量样本写入目标分量平面
+// 入参: ctx Context, pool 持久化工作池，可为nil, targets 目标分量切片, sources 重建样本切片, workers 并发上限
+// 返回: error 错误信息
+func storeTileSamplesBatchWorkers(ctx context.Context, pool *waveletPool, targets []Component, sources []tileSamples, workers int) error {
+	count := len(targets)
+	bounds := sources[0].bounds.Intersect(targets[0].storage)
+	width, height := bounds.Dx(), bounds.Dy()
+	totalRows := count * height
+	minRows := max(16, colorParallelSamples/max(1, width))
+	var lo32, hi32, off32, bias32 [4]int32
+	var fLo, fHi, fOff, fBias [4]float32
+	for c := range count {
+		lo, hi := sampleRange(targets[c].info)
+		offset := int64(0)
+		if !targets[c].info.Signed {
+			offset = int64(1) << (targets[c].info.Precision - 1)
+		}
+		lo32[c], hi32[c], off32[c] = int32(lo-offset), int32(hi-offset), int32(offset)
+		fLo[c], fHi[c], fOff[c] = float32(lo), float32(hi), float32(offset)
+		bias32[c] = int32(-lo)
+		fBias[c] = float32(bias32[c])
+	}
+	yMin := bounds.Min.Y
+	wBytes := targets[0].width
+	isI32 := sources[0].int32s != nil
+	return runStripeWorkersWithPool(ctx, pool, workers, totalRows, minRows, true, func(wctx context.Context, start, end int) error {
+		c, dy := start/height, start%height
+		for rem := end - start; rem > 0; {
+			take := min(rem, height-dy)
+			target := &targets[c]
+			src := sources[c]
+			srcStride := src.bounds.Dx()
+			dstStride := target.storage.Dx()
+			xShiftSrc := bounds.Min.X - src.bounds.Min.X
+			xShiftDst := bounds.Min.X - target.storage.Min.X
+			for k := range take {
+				if k&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				y := yMin + dy + k
+				srcOff := (y-src.bounds.Min.Y)*srcStride + xShiftSrc
+				dstOff := ((y-target.storage.Min.Y)*dstStride + xShiftDst) * wBytes
+				if isI32 {
+					if wBytes == 1 {
+						simdStoreComponentI32ToU8(target.data[dstOff:dstOff+width], src.int32s[srcOff:srcOff+width], lo32[c], hi32[c], off32[c])
+					} else {
+						simdStoreComponentI32ToU16(target.data[dstOff:dstOff+width*2], src.int32s[srcOff:srcOff+width], lo32[c], hi32[c], off32[c])
+					}
+				} else if wBytes == 1 {
+					simdStoreComponentF32ToU8(target.data[dstOff:dstOff+width], src.float32s[srcOff:srcOff+width], fLo[c], fHi[c], fOff[c], fBias[c], bias32[c])
+				} else {
+					simdStoreComponentF32ToU16(target.data[dstOff:dstOff+width*2], src.float32s[srcOff:srcOff+width], fLo[c], fHi[c], fOff[c], fBias[c], bias32[c])
+				}
+			}
+			rem -= take
+			c++
+			dy = 0
+		}
+		return nil
+	})
+}
+
 // reduction 根据有效编码参数和分量网格选择缩减级数，调用前须持有解码器锁
 // 入参: size 目标参考网格尺寸
 // 返回: int 分辨率缩减级数, error 参数或解码器状态错误
@@ -1599,6 +1947,265 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 		return tileSamples{}, err
 	}
 	return result, nil
+}
+
+// reconstructComponentsFull 合并同瓦片多分量完整重建，统一码块并发解码队列与多分量小波逆变换
+// 入参: ctx Context, source 输入源, layouts 分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 各分量是否使用32位缓冲, limits 可用资源限制, workers 并发上限, pool 可复用工作池
+// 返回: [4]tileSamples 各分量样本, error 错误信息
+func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 []bool, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, error) {
+	var results [4]tileSamples
+	if err := ctx.Err(); err != nil {
+		return results, err
+	}
+	numComps := len(layouts)
+	limits = limits.normalized()
+	var counts [4]uint64
+	var totalMem, maxScratch uint64
+	for c := range numComps {
+		if precisions[c] < 1 || precisions[c] > 38 || (layouts[c].coding.reversible && quants[c].kind != 0) {
+			return results, FormatError("component precision or quantization")
+		}
+		results[c].bounds = layouts[c].bounds
+		if layouts[c].bounds.Empty() {
+			continue
+		}
+		n, err := checkedProduct("samples", uint64(layouts[c].bounds.Dx()), uint64(layouts[c].bounds.Dy()), limits.MaxSamples)
+		if err != nil {
+			return results, err
+		}
+		counts[c] = n
+		elemBytes := uint64(8)
+		if use32[c] {
+			elemBytes = 4
+		}
+		mem, err := checkedProduct("wavelet memory", n, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
+		if err != nil {
+			return results, err
+		}
+		totalMem, err = checkTotal("wavelet memory", totalMem, mem, limits.MaxMemoryBytes)
+		if err != nil {
+			return results, err
+		}
+		scratchBytes := uint64(max(layouts[c].bounds.Dx(), layouts[c].bounds.Dy())) * 2 * elemBytes
+		if scratchBytes > maxScratch {
+			maxScratch = scratchBytes
+		}
+	}
+	needed, err := checkTotal("wavelet memory", totalMem, maxScratch, limits.MaxMemoryBytes)
+	if err != nil {
+		return results, err
+	}
+	if totalMem >= limits.MaxMemoryBytes {
+		return results, &LimitError{Resource: "tile samples", Limit: limits.MaxMemoryBytes, Required: totalMem + 1}
+	}
+	available := limits.MaxMemoryBytes - needed
+	releaseAll := func() {
+		for c := range numComps {
+			results[c].release()
+		}
+	}
+	for c := range numComps {
+		if counts[c] == 0 {
+			continue
+		}
+		results[c].pooled = true
+		if layouts[c].coding.reversible {
+			if use32[c] {
+				results[c].int32s = acquireInt32Slice(int(counts[c]), true)
+			} else {
+				results[c].integers = acquireInt64Slice(int(counts[c]), true)
+			}
+		} else if use32[c] {
+			results[c].float32s = acquireFloat32Slice(int(counts[c]), true)
+		} else {
+			results[c].floats = acquireFloat64Slice(int(counts[c]), true)
+		}
+	}
+	if err := loadComponentsBands(ctx, source, layouts, quants, precisions, results[:numComps], available, workers, pool); err != nil {
+		releaseAll()
+		return [4]tileSamples{}, err
+	}
+	waveletBudget := available + maxScratch
+	waveletWorkers := resolveWorkers(workers)
+	if err := transformComponentsWavelet(ctx, pool, layouts, use32, results[:numComps], waveletBudget, waveletWorkers); err != nil {
+		releaseAll()
+		return [4]tileSamples{}, err
+	}
+	return results, nil
+}
+
+// loadComponentsBands 将多分量全部非空码块合并为单一平坦并发队列，单次工作池调度无锁解码写回
+// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, results 各分量系数缓冲, memory 可用内存, workers 并发上限, pool 持久化工作池，可为nil
+// 返回: error 错误信息
+func loadComponentsBands(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, results []tileSamples, memory uint64, workers int, pool *waveletPool) error {
+	var work decodeWork
+	totalBlocks := 0
+	var metas [4]compBandMeta
+	for c := range layouts {
+		layout := &layouts[c]
+		metas[c] = compBandMeta{
+			stride:     layout.bounds.Dx(),
+			reversible: layout.coding.reversible,
+			style:      layout.coding.style,
+			roi:        layout.roi,
+		}
+		if layout.bounds.Empty() {
+			continue
+		}
+		for _, resolution := range layout.resolutions {
+			for _, precinct := range resolution.precincts {
+				for _, band := range precinct.bands {
+					totalBlocks += len(band.blocks)
+				}
+			}
+		}
+	}
+	if totalBlocks == 0 {
+		return ctx.Err()
+	}
+	tasks := acquireBlockTasks(totalBlocks)
+	defer func() { releaseBlockTasks(tasks) }()
+	for c := range layouts {
+		layout := &layouts[c]
+		if layout.bounds.Empty() {
+			continue
+		}
+		quant := quants[c]
+		precision := precisions[c]
+		for level, resolution := range layout.resolutions {
+			low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
+			for _, precinct := range resolution.precincts {
+				for _, band := range precinct.bands {
+					index := 0
+					if level > 0 {
+						index = 3*(level-1) + int(band.orientation)
+					}
+					step, err := quant.step(index, layout.coding.levels)
+					if err != nil {
+						return err
+					}
+					scale := quantizationScale(precision, band.orientation, step)
+					xOffset, yOffset := 0, 0
+					if band.orientation&1 != 0 {
+						xOffset = low.Dx()
+					}
+					if band.orientation&2 != 0 {
+						yOffset = low.Dy()
+					}
+					bandPrec := band.maxPlanes - int(layout.roi)
+					for i := range band.blocks {
+						if i&63 == 63 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						block := &band.blocks[i]
+						if len(block.segments) == 0 || block.segments[0].retained == 0 {
+							continue
+						}
+						need, err := work.add(source, block, memory)
+						if err != nil {
+							return err
+						}
+						tasks = append(tasks, blockTask{
+							block:       block,
+							bandBounds:  band.bounds,
+							xOffset:     xOffset,
+							yOffset:     yOffset,
+							orientation: band.orientation,
+							comp:        uint16(c),
+							precision:   bandPrec,
+							scale:       scale,
+							memory:      need,
+						})
+					}
+				}
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+		task := &tasks[idx]
+		c := int(task.comp)
+		meta := &metas[c]
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, meta.style, meta.roi, task.precision, task.memory, scratch, reuseBlock)
+		if err != nil {
+			return err
+		}
+		storeBlockCoefficients(decoded, task.block.bounds, task.bandBounds, task.xOffset, task.yOffset, meta.stride, meta.reversible, task.scale, results[c])
+		return nil
+	})
+}
+
+// transformComponentsWavelet 按同构分组批处理多分量逆小波变换，共享单份工作缓冲并减少同步屏障
+// 入参: ctx Context, pool 持久化工作池，可为nil, layouts 各分量分区, use32 各分量是否使用32位缓冲, results 各分量系数缓冲, budget 可用工作内存, workers 并发上限
+// 返回: error 错误信息
+func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts []componentLayout, use32 []bool, results []tileSamples, budget uint64, workers int) error {
+	numComps := len(layouts)
+	var done [4]bool
+	for c := range numComps {
+		if done[c] || layouts[c].bounds.Empty() || layouts[c].coding.levels == 0 {
+			continue
+		}
+		done[c] = true
+		var group [4]int
+		group[0] = c
+		gn := 1
+		for k := c + 1; k < numComps; k++ {
+			if done[k] {
+				continue
+			}
+			if layouts[k].bounds == layouts[c].bounds && layouts[k].coding.levels == layouts[c].coding.levels &&
+				layouts[k].coding.reversible == layouts[c].coding.reversible && use32[k] == use32[c] {
+				done[k] = true
+				group[gn] = k
+				gn++
+			}
+		}
+		bounds := layouts[c].bounds
+		stride := bounds.Dx()
+		levels := layouts[c].coding.levels
+		if layouts[c].coding.reversible {
+			if use32[c] {
+				var planes [4][]int32
+				for i := range gn {
+					planes[i] = results[group[i]].int32s
+				}
+				if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+					return err
+				}
+				continue
+			}
+			var planes [4][]int64
+			for i := range gn {
+				planes[i] = results[group[i]].integers
+			}
+			if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+				return err
+			}
+			continue
+		}
+		if use32[c] {
+			var planes [4][]float32
+			for i := range gn {
+				planes[i] = results[group[i]].float32s
+			}
+			if err := transformWavelet97F32MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+				return err
+			}
+			continue
+		}
+		var planes [4][]float64
+		for i := range gn {
+			planes[i] = results[group[i]].floats
+		}
+		if err := transformWavelet97MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // loadComponentBands 单次收集平坦码块任务并复用持久化工作池并行解码写回系数缓冲

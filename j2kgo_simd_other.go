@@ -207,3 +207,63 @@ func simdPackRGBI32ToRGBAOpaque(dst []byte, r, g, b []int32) {
 func simdPackRGBF32ToRGBAOpaque(dst []byte, r, g, b []float32) {
 	packRGBF32ToRGBAOpaqueGeneric(dst, r, g, b)
 }
+
+// simdPackRGBAI32ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func simdPackRGBAI32ToRGBA(dst []byte, r, g, b, a []int32) {
+	packRGBAI32ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdPackRGBAF32ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func simdPackRGBAF32ToRGBA(dst []byte, r, g, b, a []float32) {
+	packRGBAF32ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdRCTPackI32ToRGBAOpaque 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func simdRCTPackI32ToRGBAOpaque(dst []byte, y, cb, cr []int32) {
+	rctPackI32ToRGBAOpaqueGeneric(dst, y, cb, cr)
+}
+
+// simdRCTPackI32ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, a 透明通道样本
+func simdRCTPackI32ToRGBA(dst []byte, y, cb, cr, a []int32) {
+	rctPackI32ToRGBAGeneric(dst, y, cb, cr, a)
+}
+
+// simdICTPackF32ToRGBAOpaque 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func simdICTPackF32ToRGBAOpaque(dst []byte, y, cb, cr []float32) {
+	ictPackF32ToRGBAOpaqueGeneric(dst, y, cb, cr)
+}
+
+// simdICTPackF32ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, a 透明通道样本
+func simdICTPackF32ToRGBA(dst []byte, y, cb, cr, a []float32) {
+	ictPackF32ToRGBAGeneric(dst, y, cb, cr, a)
+}
+
+// simdRCTStoreU8 在非SIMD平台回退至纯Go实现
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func simdRCTStoreU8(dst0, dst1, dst2 []byte, y, cb, cr []int32, lo, hi, off int32) {
+	rctStoreU8Generic(dst0, dst1, dst2, y, cb, cr, lo, hi, off)
+}
+
+// simdICTStoreU8 在非SIMD平台回退至纯Go实现
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func simdICTStoreU8(dst0, dst1, dst2 []byte, y, cb, cr []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	ictStoreU8Generic(dst0, dst1, dst2, y, cb, cr, fLo, fHi, fOff, fBias, bias32)
+}
+
+// simdPackRGBU8ToRGBAOpaque 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行
+func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
+	packRGBU8ToRGBAOpaqueGeneric(dst, r, g, b)
+}
+
+// simdPackRGBAU8ToRGBA 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行, a 透明通道行
+func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
+	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
+}

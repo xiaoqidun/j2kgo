@@ -183,6 +183,56 @@ func packRGBI32ToRGBAOpaqueAVX2(dst *byte, rp, gp, bp *int32, n int)
 //go:noescape
 func packRGBF32ToRGBAOpaqueAVX2(dst *byte, rp, gp, bp *float32, n int)
 
+// packRGBAI32ToRGBAAVX2 使用AVX2处理8对齐长度的int32 RGBA打包
+//
+//go:noescape
+func packRGBAI32ToRGBAAVX2(dst *byte, rp, gp, bp, ap *int32, n int)
+
+// packRGBAF32ToRGBAAVX2 使用AVX2处理8对齐长度的float32 RGBA打包
+//
+//go:noescape
+func packRGBAF32ToRGBAAVX2(dst *byte, rp, gp, bp, ap *float32, n int)
+
+// rctPackI32ToRGBAOpaqueAVX2 使用AVX2单趟融合执行8对齐长度的int32 RCT逆变换与不透明RGBA8打包
+//
+//go:noescape
+func rctPackI32ToRGBAOpaqueAVX2(dst *byte, y, cb, cr *int32, n int)
+
+// rctPackI32ToRGBAAVX2 使用AVX2单趟融合执行8对齐长度的int32 RCT逆变换与带Alpha的RGBA8打包
+//
+//go:noescape
+func rctPackI32ToRGBAAVX2(dst *byte, y, cb, cr, a *int32, n int)
+
+// ictPackF32ToRGBAOpaqueAVX2 使用AVX2单趟融合执行8对齐长度的float32 ICT逆变换与不透明RGBA8打包
+//
+//go:noescape
+func ictPackF32ToRGBAOpaqueAVX2(dst *byte, y, cb, cr *float32, n int)
+
+// ictPackF32ToRGBAAVX2 使用AVX2单趟融合执行8对齐长度的float32 ICT逆变换与带Alpha的RGBA8打包
+//
+//go:noescape
+func ictPackF32ToRGBAAVX2(dst *byte, y, cb, cr, a *float32, n int)
+
+// rctStoreU8AVX2 使用AVX2单趟融合执行8对齐长度的int32 RCT逆变换并写出三个8位分量行
+//
+//go:noescape
+func rctStoreU8AVX2(dst0, dst1, dst2 *byte, y, cb, cr *int32, n int, lo, hi, off int32)
+
+// ictStoreU8AVX2 使用AVX2单趟融合执行8对齐长度的float32 ICT逆变换并写出三个8位分量行
+//
+//go:noescape
+func ictStoreU8AVX2(dst0, dst1, dst2 *byte, y, cb, cr *float32, n int, fLo, fHi, fOff, fBias float32, bias32 int32)
+
+// packRGBU8ToRGBAOpaqueAVX2 使用AVX2处理16对齐长度的8位RGB字节到不透明RGBA打包
+//
+//go:noescape
+func packRGBU8ToRGBAOpaqueAVX2(dst, rp, gp, bp *byte, n int)
+
+// packRGBAU8ToRGBAAVX2 使用AVX2处理16对齐长度的8位RGBA字节打包
+//
+//go:noescape
+func packRGBAU8ToRGBAAVX2(dst, rp, gp, bp, ap *byte, n int)
+
 // simdLift53InvPredictRowI32 优先通过AVX2执行单行5/3垂直逆变换偶位预测，不足8元素部分回退纯Go
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53InvPredictRowI32(dst, a, b []int32) {
@@ -843,4 +893,223 @@ func simdPackRGBF32ToRGBAOpaque(dst []byte, r, g, b []float32) {
 		return
 	}
 	packRGBF32ToRGBAOpaqueGeneric(dst, r, g, b)
+}
+
+// simdPackRGBAI32ToRGBA 优先通过AVX2将8位无符号偏置int32四分量样本直写RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func simdPackRGBAI32ToRGBA(dst []byte, r, g, b, a []int32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		packRGBAI32ToRGBAAVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n8)
+		if n8 < n {
+			packRGBAI32ToRGBAGeneric(dst[n8*4:], r[n8:], g[n8:], b[n8:], a[n8:])
+		}
+		return
+	}
+	packRGBAI32ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdPackRGBAF32ToRGBA 优先通过AVX2将8位无符号偏置float32四分量样本直写RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func simdPackRGBAF32ToRGBA(dst []byte, r, g, b, a []float32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		packRGBAF32ToRGBAAVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n8)
+		if n8 < n {
+			packRGBAF32ToRGBAGeneric(dst[n8*4:], r[n8:], g[n8:], b[n8:], a[n8:])
+		}
+		return
+	}
+	packRGBAF32ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdRCTPackI32ToRGBAOpaque 优先通过AVX2单趟融合执行int32 RCT逆变换与不透明RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func simdRCTPackI32ToRGBAOpaque(dst []byte, y, cb, cr []int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		rctPackI32ToRGBAOpaqueAVX2(&dst[0], &y[0], &cb[0], &cr[0], n8)
+		if n8 < n {
+			rctPackI32ToRGBAOpaqueGeneric(dst[n8*4:], y[n8:], cb[n8:], cr[n8:])
+		}
+		return
+	}
+	rctPackI32ToRGBAOpaqueGeneric(dst, y, cb, cr)
+}
+
+// simdRCTPackI32ToRGBA 优先通过AVX2单趟融合执行int32 RCT逆变换与带Alpha的RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, a 透明通道样本
+func simdRCTPackI32ToRGBA(dst []byte, y, cb, cr, a []int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	_ = a[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		rctPackI32ToRGBAAVX2(&dst[0], &y[0], &cb[0], &cr[0], &a[0], n8)
+		if n8 < n {
+			rctPackI32ToRGBAGeneric(dst[n8*4:], y[n8:], cb[n8:], cr[n8:], a[n8:])
+		}
+		return
+	}
+	rctPackI32ToRGBAGeneric(dst, y, cb, cr, a)
+}
+
+// simdICTPackF32ToRGBAOpaque 优先通过AVX2单趟融合执行float32 ICT逆变换与不透明RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func simdICTPackF32ToRGBAOpaque(dst []byte, y, cb, cr []float32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		ictPackF32ToRGBAOpaqueAVX2(&dst[0], &y[0], &cb[0], &cr[0], n8)
+		if n8 < n {
+			ictPackF32ToRGBAOpaqueGeneric(dst[n8*4:], y[n8:], cb[n8:], cr[n8:])
+		}
+		return
+	}
+	ictPackF32ToRGBAOpaqueGeneric(dst, y, cb, cr)
+}
+
+// simdICTPackF32ToRGBA 优先通过AVX2单趟融合执行float32 ICT逆变换与带Alpha的RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, a 透明通道样本
+func simdICTPackF32ToRGBA(dst []byte, y, cb, cr, a []float32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	_ = a[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		ictPackF32ToRGBAAVX2(&dst[0], &y[0], &cb[0], &cr[0], &a[0], n8)
+		if n8 < n {
+			ictPackF32ToRGBAGeneric(dst[n8*4:], y[n8:], cb[n8:], cr[n8:], a[n8:])
+		}
+		return
+	}
+	ictPackF32ToRGBAGeneric(dst, y, cb, cr, a)
+}
+
+// simdRCTStoreU8 优先通过AVX2单趟融合执行int32 RCT逆变换并写出三个8位分量行
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func simdRCTStoreU8(dst0, dst1, dst2 []byte, y, cb, cr []int32, lo, hi, off int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		rctStoreU8AVX2(&dst0[0], &dst1[0], &dst2[0], &y[0], &cb[0], &cr[0], n8, lo, hi, off)
+		if n8 < n {
+			rctStoreU8Generic(dst0[n8:], dst1[n8:], dst2[n8:], y[n8:], cb[n8:], cr[n8:], lo, hi, off)
+		}
+		return
+	}
+	rctStoreU8Generic(dst0, dst1, dst2, y, cb, cr, lo, hi, off)
+}
+
+// simdICTStoreU8 优先通过AVX2单趟融合执行float32 ICT逆变换并写出三个8位分量行
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func simdICTStoreU8(dst0, dst1, dst2 []byte, y, cb, cr []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		ictStoreU8AVX2(&dst0[0], &dst1[0], &dst2[0], &y[0], &cb[0], &cr[0], n8, fLo, fHi, fOff, fBias, bias32)
+		if n8 < n {
+			ictStoreU8Generic(dst0[n8:], dst1[n8:], dst2[n8:], y[n8:], cb[n8:], cr[n8:], fLo, fHi, fOff, fBias, bias32)
+		}
+		return
+	}
+	ictStoreU8Generic(dst0, dst1, dst2, y, cb, cr, fLo, fHi, fOff, fBias, bias32)
+}
+
+// simdPackRGBU8ToRGBAOpaque 优先通过AVX2将8位三分量字节行打包写入不透明RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行
+func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGBU8ToRGBAOpaqueAVX2(&dst[0], &r[0], &g[0], &b[0], n16)
+		if n16 < n {
+			packRGBU8ToRGBAOpaqueGeneric(dst[n16*4:], r[n16:], g[n16:], b[n16:])
+		}
+		return
+	}
+	packRGBU8ToRGBAOpaqueGeneric(dst, r, g, b)
+}
+
+// simdPackRGBAU8ToRGBA 优先通过AVX2将8位四分量字节行打包写入RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行, a 透明通道行
+func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGBAU8ToRGBAAVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		if n16 < n {
+			packRGBAU8ToRGBAGeneric(dst[n16*4:], r[n16:], g[n16:], b[n16:], a[n16:])
+		}
+		return
+	}
+	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
 }

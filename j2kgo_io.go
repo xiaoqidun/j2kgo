@@ -157,6 +157,7 @@ type blockTask struct {
 	xOffset      int
 	yOffset      int
 	orientation  bandOrientation
+	comp         uint16
 	precision    int
 	scale        float64
 	memory       uint64

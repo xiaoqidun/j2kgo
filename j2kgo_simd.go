@@ -657,3 +657,305 @@ func packRGBF32ToRGBAOpaqueGeneric(dst []byte, r, g, b []float32) {
 		binary.LittleEndian.PutUint32(dst[i*4:], uint32(int32(rv+0.5))|uint32(int32(gv+0.5))<<8|uint32(int32(bv+0.5))<<16|0xff000000)
 	}
 }
+
+// packRGBAI32ToRGBAGeneric 纯Go将8位无符号偏置int32四分量样本直写RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func packRGBAI32ToRGBAGeneric(dst []byte, r, g, b, a []int32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	for i := range n {
+		rv := clampByteInt32(r[i] + 128)
+		gv := clampByteInt32(g[i] + 128)
+		bv := clampByteInt32(b[i] + 128)
+		av := clampByteInt32(a[i] + 128)
+		binary.LittleEndian.PutUint32(dst[i*4:], rv|gv<<8|bv<<16|av<<24)
+	}
+}
+
+// packRGBAF32ToRGBAGeneric 纯Go将8位无符号偏置float32四分量样本舍入裁剪直写RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道样本, g 绿通道样本, b 蓝通道样本, a 透明通道样本
+func packRGBAF32ToRGBAGeneric(dst []byte, r, g, b, a []float32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	for i := range n {
+		rv := r[i] + 128
+		if rv < 0 {
+			rv = 0
+		} else if rv > 255 {
+			rv = 255
+		}
+		gv := g[i] + 128
+		if gv < 0 {
+			gv = 0
+		} else if gv > 255 {
+			gv = 255
+		}
+		bv := b[i] + 128
+		if bv < 0 {
+			bv = 0
+		} else if bv > 255 {
+			bv = 255
+		}
+		av := a[i] + 128
+		if av < 0 {
+			av = 0
+		} else if av > 255 {
+			av = 255
+		}
+		binary.LittleEndian.PutUint32(dst[i*4:], uint32(int32(rv+0.5))|uint32(int32(gv+0.5))<<8|uint32(int32(bv+0.5))<<16|uint32(int32(av+0.5))<<24)
+	}
+}
+
+// rctPackI32ToRGBAOpaqueGeneric 纯Go单趟融合执行int32 RCT逆变换与不透明RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func rctPackI32ToRGBAOpaqueGeneric(dst []byte, y, cb, cr []int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		g := a - ((b + c) >> 2)
+		rv := clampByteInt32(c + g + 128)
+		gv := clampByteInt32(g + 128)
+		bv := clampByteInt32(b + g + 128)
+		binary.LittleEndian.PutUint32(dst[i*4:], rv|gv<<8|bv<<16|0xff000000)
+	}
+}
+
+// rctPackI32ToRGBAGeneric 纯Go单趟融合执行int32 RCT逆变换与带Alpha的RGBA8打包
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, alpha 透明通道样本
+func rctPackI32ToRGBAGeneric(dst []byte, y, cb, cr, alpha []int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	_ = alpha[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		g := a - ((b + c) >> 2)
+		rv := clampByteInt32(c + g + 128)
+		gv := clampByteInt32(g + 128)
+		bv := clampByteInt32(b + g + 128)
+		av := clampByteInt32(alpha[i] + 128)
+		binary.LittleEndian.PutUint32(dst[i*4:], rv|gv<<8|bv<<16|av<<24)
+	}
+}
+
+// ictPackF32ToRGBAOpaqueGeneric 纯Go单趟融合执行float32 ICT逆变换与不透明RGBA8打包，显式禁止FMA保证逐位一致
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本
+func ictPackF32ToRGBAOpaqueGeneric(dst []byte, y, cb, cr []float32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		r := (a + float32(ictCrR32*c)) + 128
+		if r < 0 {
+			r = 0
+		} else if r > 255 {
+			r = 255
+		}
+		g := ((a - float32(ictCbG32*b)) - float32(ictCrG32*c)) + 128
+		if g < 0 {
+			g = 0
+		} else if g > 255 {
+			g = 255
+		}
+		bl := (a + float32(ictCbB32*b)) + 128
+		if bl < 0 {
+			bl = 0
+		} else if bl > 255 {
+			bl = 255
+		}
+		binary.LittleEndian.PutUint32(dst[i*4:], uint32(int32(r+0.5))|uint32(int32(g+0.5))<<8|uint32(int32(bl+0.5))<<16|0xff000000)
+	}
+}
+
+// ictPackF32ToRGBAGeneric 纯Go单趟融合执行float32 ICT逆变换与带Alpha的RGBA8打包，显式禁止FMA保证逐位一致
+// 入参: dst 目标RGBA行字节, y 亮度样本, cb 蓝差样本, cr 红差样本, alpha 透明通道样本
+func ictPackF32ToRGBAGeneric(dst []byte, y, cb, cr, alpha []float32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	_ = alpha[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		r := (a + float32(ictCrR32*c)) + 128
+		if r < 0 {
+			r = 0
+		} else if r > 255 {
+			r = 255
+		}
+		g := ((a - float32(ictCbG32*b)) - float32(ictCrG32*c)) + 128
+		if g < 0 {
+			g = 0
+		} else if g > 255 {
+			g = 255
+		}
+		bl := (a + float32(ictCbB32*b)) + 128
+		if bl < 0 {
+			bl = 0
+		} else if bl > 255 {
+			bl = 255
+		}
+		av := alpha[i] + 128
+		if av < 0 {
+			av = 0
+		} else if av > 255 {
+			av = 255
+		}
+		binary.LittleEndian.PutUint32(dst[i*4:], uint32(int32(r+0.5))|uint32(int32(g+0.5))<<8|uint32(int32(bl+0.5))<<16|uint32(int32(av+0.5))<<24)
+	}
+}
+
+// rctStoreU8Generic 纯Go单趟融合执行int32 RCT逆变换并将结果裁剪偏移写入三个8位分量行
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
+func rctStoreU8Generic(dst0, dst1, dst2 []byte, y, cb, cr []int32, lo, hi, off int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		g := a - ((b + c) >> 2)
+		r := c + g
+		bl := b + g
+		if r < lo {
+			r = lo
+		} else if r > hi {
+			r = hi
+		}
+		if g < lo {
+			g = lo
+		} else if g > hi {
+			g = hi
+		}
+		if bl < lo {
+			bl = lo
+		} else if bl > hi {
+			bl = hi
+		}
+		dst0[i] = byte(r + off)
+		dst1[i] = byte(g + off)
+		dst2[i] = byte(bl + off)
+	}
+}
+
+// ictStoreU8Generic 纯Go单趟融合执行float32 ICT逆变换并将结果裁剪舍入写入三个8位分量行，显式禁止FMA保证逐位一致
+// 入参: dst0 R目标行, dst1 G目标行, dst2 B目标行, y 亮度源行, cb 蓝差源行, cr 红差源行, fLo 裁剪下界, fHi 裁剪上界, fOff 直流偏移, fBias 非负平移量, bias32 整数回移量
+func ictStoreU8Generic(dst0, dst1, dst2 []byte, y, cb, cr []float32, fLo, fHi, fOff, fBias float32, bias32 int32) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		r := (a + float32(ictCrR32*c)) + fOff
+		if r < fLo {
+			r = fLo
+		} else if r > fHi {
+			r = fHi
+		}
+		g := ((a - float32(ictCbG32*b)) - float32(ictCrG32*c)) + fOff
+		if g < fLo {
+			g = fLo
+		} else if g > fHi {
+			g = fHi
+		}
+		bl := (a + float32(ictCbB32*b)) + fOff
+		if bl < fLo {
+			bl = fLo
+		} else if bl > fHi {
+			bl = fHi
+		}
+		dst0[i] = byte(int32(r+fBias+0.5) - bias32)
+		dst1[i] = byte(int32(g+fBias+0.5) - bias32)
+		dst2[i] = byte(int32(bl+fBias+0.5) - bias32)
+	}
+}
+
+// packRGBU8ToRGBAOpaqueGeneric 纯Go将8位三分量字节行打包写入不透明RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行
+func packRGBU8ToRGBAOpaqueGeneric(dst, r, g, b []byte) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	x := 0
+	for ; x+4 <= n; x += 4 {
+		p0 := uint64(r[x]) | uint64(g[x])<<8 | uint64(b[x])<<16 | 0xff000000
+		p1 := uint64(r[x+1]) | uint64(g[x+1])<<8 | uint64(b[x+1])<<16 | 0xff000000
+		p2 := uint64(r[x+2]) | uint64(g[x+2])<<8 | uint64(b[x+2])<<16 | 0xff000000
+		p3 := uint64(r[x+3]) | uint64(g[x+3])<<8 | uint64(b[x+3])<<16 | 0xff000000
+		binary.LittleEndian.PutUint64(dst[x*4:], p0|p1<<32)
+		binary.LittleEndian.PutUint64(dst[x*4+8:], p2|p3<<32)
+	}
+	for ; x < n; x++ {
+		binary.LittleEndian.PutUint32(dst[x*4:], uint32(r[x])|uint32(g[x])<<8|uint32(b[x])<<16|0xff000000)
+	}
+}
+
+// packRGBAU8ToRGBAGeneric 纯Go将8位四分量字节行打包写入RGBA行
+// 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行, a 透明通道行
+func packRGBAU8ToRGBAGeneric(dst, r, g, b, a []byte) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = a[n-1]
+	x := 0
+	for ; x+4 <= n; x += 4 {
+		p0 := uint64(r[x]) | uint64(g[x])<<8 | uint64(b[x])<<16 | uint64(a[x])<<24
+		p1 := uint64(r[x+1]) | uint64(g[x+1])<<8 | uint64(b[x+1])<<16 | uint64(a[x+1])<<24
+		p2 := uint64(r[x+2]) | uint64(g[x+2])<<8 | uint64(b[x+2])<<16 | uint64(a[x+2])<<24
+		p3 := uint64(r[x+3]) | uint64(g[x+3])<<8 | uint64(b[x+3])<<16 | uint64(a[x+3])<<24
+		binary.LittleEndian.PutUint64(dst[x*4:], p0|p1<<32)
+		binary.LittleEndian.PutUint64(dst[x*4+8:], p2|p3<<32)
+	}
+	for ; x < n; x++ {
+		binary.LittleEndian.PutUint32(dst[x*4:], uint32(r[x])|uint32(g[x])<<8|uint32(b[x])<<16|uint32(a[x])<<24)
+	}
+}
