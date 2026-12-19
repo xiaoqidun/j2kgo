@@ -122,7 +122,21 @@ func initialMQStates() [19]uint8 {
 // newMQEncoder 初始化MQ编码器
 // 返回: mqEncoder 算术编码器
 func newMQEncoder() mqEncoder {
-	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: []byte{0}}
+	buf := make([]byte, 1, 256)
+	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: buf}
+}
+
+// newMQEncoderWithBuf 复用预分配字节缓冲初始化MQ编码器，消除倍增扩容开销
+// 入参: buf 可复用字节缓冲
+// 返回: mqEncoder 算术编码器
+func newMQEncoderWithBuf(buf []byte) mqEncoder {
+	if cap(buf) < 4096 {
+		buf = make([]byte, 1, 4096)
+	} else {
+		buf = buf[:1]
+		buf[0] = 0
+	}
+	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: buf}
 }
 
 // newMQDecoder 初始化只读MQ解码器，不覆盖输入末尾字节
@@ -157,33 +171,143 @@ func (e *mqEncoder) encode(context int, value uint8) {
 // 入参: context 上下文索引, value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器
 // 返回: uint32 更新后的区间长度, uint32 更新后的码寄存器
 func (e *mqEncoder) encodeSlowReg(context int, value, st uint8, t *mqTransition, a, c uint32) (uint32, uint32) {
-	var n int
+	nextSt, na, nc, nct := e.encodeSlowStateReg(value, st, t, a, c, uint32(e.ct))
+	e.states[context] = nextSt
+	e.ct = uint8(nct)
+	return na, nc
+}
+
+// encodeSlowStateReg 无上下文访存处理MQ编码慢路径状态转移与批量归一化，返回更新后的合并状态与寄存器
+// 入参: value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器, ct 剩余有效位数
+// 返回: uint8 更新后的合并状态, uint32 更新后的区间长度, uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
+func (e *mqEncoder) encodeSlowStateReg(value, st uint8, t *mqTransition, a, c, ct uint32) (uint8, uint32, uint32, uint32) {
+	var nextSt uint8
+	var n uint32
 	if value == st&1 {
 		if a < t.qe {
 			a = t.qe
-			n = int(t.qeShift)
+			n = uint32(t.qeShift) & 15
 		} else {
 			c += t.qe
-			n = 16 - bits.Len32(a)
+			n = (2 - (a >> 14)) & 3
 		}
-		e.states[context] = t.nmps
+		nextSt = t.nmps
 	} else {
 		if a < t.qe {
 			c += t.qe
-			n = 16 - bits.Len32(a)
+			n = (2 - (a >> 14)) & 3
 		} else {
 			a = t.qe
-			n = int(t.qeShift)
+			n = uint32(t.qeShift) & 15
 		}
-		e.states[context] = t.nlps
+		nextSt = t.nlps
 	}
-	if n < int(e.ct) {
-		e.ct -= uint8(n)
-		return a << n, c << n
+	if n < ct {
+		return nextSt, a << (n & 15), c << (n & 15), ct - n
 	}
-	e.a, e.c = a, c
-	e.renormalizeBits(n)
-	return e.a, e.c
+	a, c, ct = e.renormEncReg(a, c, ct, n)
+	return nextSt, a, c, ct
+}
+
+// encodeUniformMQReg 无状态内联编码永不转移的cx=18等概率上下文，零states与转移表访存
+// 入参: value 二值符号, a 当前区间长度, c 当前码寄存器, ct 剩余有效位数
+// 返回: uint32 更新后的区间长度, uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
+func (e *mqEncoder) encodeUniformMQReg(value uint8, a, c, ct uint32) (uint32, uint32, uint32) {
+	na := a - mqUniformQe
+	var n uint32
+	if value == 0 {
+		if na >= 0x8000 {
+			return na, c + mqUniformQe, ct
+		}
+		if na < mqUniformQe {
+			a = mqUniformQe
+			n = 1
+		} else {
+			a = na
+			c += mqUniformQe
+			n = (2 - (na >> 14)) & 3
+		}
+	} else if na < mqUniformQe {
+		a = na
+		c += mqUniformQe
+		n = (2 - (na >> 14)) & 3
+	} else {
+		a = mqUniformQe
+		n = 1
+	}
+	if n < ct {
+		return a << (n & 3), c << (n & 3), ct - n
+	}
+	return e.renormEncReg(a, c, ct, n)
+}
+
+// encodeZeroAggBatch 批量编码cx=17的连续全零聚合符号，与逐列标准编码逐比特等价
+// 入参: count 连续零列数量, st17 上下文17状态, t17 上下文17转移表项, a 当前区间长度, c 当前码寄存器, ct 剩余有效位数
+// 返回: uint8 更新后状态, *mqTransition 更新后转移表项, uint32 区间长度, uint32 码寄存器, uint32 剩余有效位数
+func (e *mqEncoder) encodeZeroAggBatch(count int, st17 uint8, t17 *mqTransition, a, c, ct uint32) (uint8, *mqTransition, uint32, uint32, uint32) {
+	for count > 0 {
+		qe := t17.qe
+		if st17&1 == 0 {
+			diff := a - 0x8000
+			if diff >= qe {
+				step := 1
+				if qe < 0x1000 {
+					step = min(count, int(diff/qe))
+				}
+				delta := uint32(step) * qe
+				a -= delta
+				c += delta
+				count -= step
+				continue
+			}
+		}
+		st17, a, c, ct = e.encodeSlowStateReg(0, st17, t17, a-qe, c, ct)
+		t17 = &mqTransitions[st17]
+		count--
+	}
+	return st17, t17, a, c, ct
+}
+
+// renormEncReg 以全寄存器参数处理跨字节边界的批量编码归一化与字节输出
+// 入参: a 区间长度, c 当前码寄存器, ct 剩余有效位数, n 待左移位数
+// 返回: uint32 更新后的区间长度, uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
+func (e *mqEncoder) renormEncReg(a, c, ct, n uint32) (uint32, uint32, uint32) {
+	a <<= n & 15
+	for {
+		s := min(n, ct)
+		c <<= s & 31
+		ct -= s
+		n -= s
+		if ct == 0 {
+			c, ct = e.byteOutReg(c)
+		}
+		if n == 0 {
+			return a, c, ct
+		}
+	}
+}
+
+// byteOutReg 处理进位与0xFF位填充并通过寄存器返回更新后的码寄存器和计数
+// 入参: c 当前码寄存器
+// 返回: uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
+func (e *mqEncoder) byteOutReg(c uint32) (uint32, uint32) {
+	e.bitsOut += int(e.ctInit)
+	data := e.data
+	last := len(data) - 1
+	b := data[last]
+	if b != 255 && c&0x08000000 != 0 {
+		b++
+		data[last] = b
+		c &= 0x07ffffff
+	}
+	if b == 255 {
+		e.data = append(data, byte(c>>20))
+		e.ctInit = 7
+		return c & 0x000fffff, 7
+	}
+	e.data = append(data, byte(c>>19))
+	e.ctInit = 8
+	return c & 0x0007ffff, 8
 }
 
 // shifts 返回编码器自初始化以来的累计归一化移位次数
@@ -315,10 +439,10 @@ func (d *mqDecoder) decodeSlowStateReg(st uint8, t *mqTransition, a uint32, c ui
 		} else {
 			nextSt = t.nmps
 		}
-		n = 2 - (a >> 14)
+		n = (2 - (a >> 14)) & 3
 	}
 	if n <= ct {
-		return value, nextSt, a << n, c << n, ct - n
+		return value, nextSt, a << (n & 15), c << (n & 15), ct - n
 	}
 	a, c, ct = d.renormSlowReg(a, c, ct, n)
 	return value, nextSt, a, c, ct
@@ -331,10 +455,11 @@ func (d *mqDecoder) renormSlowReg(a uint32, c uint64, ct, n uint32) (uint32, uin
 	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
 		w := binary.BigEndian.Uint32(d.data[d.position+1:])
 		if (^w-0x01010101)&w&0x80808080 == 0 {
-			c |= uint64(w) << (16 - ct)
+			c |= uint64(w) << ((16 - ct) & 63)
 			ct += 32
 			d.position += 4
-			return a << n, c << n, ct - n
+			s := n & 15
+			return a << s, c << s, ct - n
 		}
 	}
 	d.a, d.c, d.ct = a, c, ct
@@ -393,7 +518,7 @@ func decodeUniformMQReg(a uint32, c uint64, ct uint32) (uint8, uint32, uint64, u
 		if na >= 0x8000 {
 			return 0, na, c, ct
 		}
-		n := 2 - (na >> 14)
+		n := (2 - (na >> 14)) & 3
 		return uint8((na - mqUniformQe) >> 31), na << n, c << n, ct - n
 	}
 	return uint8((mqUniformQe - 1 - na) >> 31), mqUniformQe << 1, c << 1, ct - 1

@@ -1247,6 +1247,62 @@ func waveletRow53InverseInterleavedI32(row, scratch []int32, originX int) {
 	}
 }
 
+// waveletRow53ForwardI32 通过解交错与分离高低频SIMD原地执行int32行5/3正小波变换并分区写回
+// 入参: row 交错源行切片（原地分区输出）, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow53ForwardI32(row, scratch []int32, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	dstLo := row[:lowCount]
+	dstHi := row[lowCount:n]
+	if even == 0 {
+		simdDeinterleaveI32(sLo[:highCount], sHi[:highCount], row[:highCount*2])
+		if lowCount > highCount {
+			sLo[lowCount-1] = row[n-1]
+		}
+		pairs := lowCount - 1
+		if pairs > 0 {
+			simdLift53FwdPredictOutRowI32(dstHi[:pairs], sHi[:pairs], sLo[:pairs], sLo[1:pairs+1])
+		}
+		if lowCount == highCount {
+			lastLo := sLo[lowCount-1]
+			dstHi[highCount-1] = sHi[highCount-1] - ((lastLo + lastLo) >> 1)
+		}
+		dstLo[0] = sLo[0] + ((dstHi[0] + dstHi[0] + 2) >> 2)
+		if highCount > 1 {
+			simdLift53FwdUpdateOutRowI32(dstLo[1:highCount], sLo[1:highCount], dstHi[:highCount-1], dstHi[1:highCount])
+		}
+		if lowCount > highCount {
+			lastHi := dstHi[highCount-1]
+			dstLo[lowCount-1] = sLo[lowCount-1] + ((lastHi + lastHi + 2) >> 2)
+		}
+		return
+	}
+	simdDeinterleaveI32(sHi[:lowCount], sLo[:lowCount], row[:lowCount*2])
+	if highCount > lowCount {
+		sHi[highCount-1] = row[n-1]
+	}
+	dstHi[0] = sHi[0] - ((sLo[0] + sLo[0]) >> 1)
+	if lowCount > 1 {
+		simdLift53FwdPredictOutRowI32(dstHi[1:lowCount], sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount])
+	}
+	if highCount > lowCount {
+		lastLo := sLo[lowCount-1]
+		dstHi[highCount-1] = sHi[highCount-1] - ((lastLo + lastLo) >> 1)
+	}
+	mid := highCount - 1
+	if mid > 0 {
+		simdLift53FwdUpdateOutRowI32(dstLo[:mid], sLo[:mid], dstHi[:mid], dstHi[1:mid+1])
+	}
+	if highCount == lowCount {
+		lastHi := dstHi[highCount-1]
+		dstLo[lowCount-1] = sLo[lowCount-1] + ((lastHi + lastHi + 2) >> 2)
+	}
+}
+
 // liftSplit97InverseF32 对已缩放分离的低频和高频float32切片执行4轮SIMD提升并交错写回目标行
 // 入参: row 交错目标行, sLo 已缩放低频, sHi 已缩放高频, even 起点奇偶性
 func liftSplit97InverseF32(row, sLo, sHi []float32, even int) {
@@ -1461,6 +1517,84 @@ func waveletRow97InverseInterleavedF64(row, scratch []float64, originX int) {
 		}
 	}
 	liftSplit97InverseF64(row, sLo, sHi, even)
+}
+
+// waveletRow97ForwardF64 通过解交错与分离高低频SIMD原地执行float64行9/7正小波变换并缩放分区写回
+// 入参: row 交错源行切片（原地分区输出）, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+func waveletRow97ForwardF64(row, scratch []float64, originX int) {
+	n := len(row)
+	even := originX & 1
+	lowCount := (n + 1 - even) / 2
+	highCount := n - lowCount
+	sLo := scratch[:lowCount]
+	sHi := scratch[lowCount:n]
+	if even == 0 {
+		simdDeinterleaveF64(sLo[:highCount], sHi[:highCount], row[:highCount*2])
+		if lowCount > highCount {
+			sLo[lowCount-1] = row[n-1]
+		}
+		pairs := lowCount - 1
+		if pairs > 0 {
+			simdLift97RowF64(sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], liftAlpha)
+		}
+		if lowCount == highCount {
+			sHi[highCount-1] = sHi[highCount-1] + float64(liftAlpha*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		sLo[0] = sLo[0] + float64(liftBeta*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF64(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], liftBeta)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64(liftBeta*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		if pairs > 0 {
+			simdLift97RowF64(sHi[:pairs], sLo[:pairs], sLo[1:pairs+1], liftGamma)
+		}
+		if lowCount == highCount {
+			sHi[highCount-1] = sHi[highCount-1] + float64(liftGamma*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		sLo[0] = sLo[0] + float64(liftDelta*(sHi[0]+sHi[0]))
+		if highCount > 1 {
+			simdLift97RowF64(sLo[1:highCount], sHi[:highCount-1], sHi[1:highCount], liftDelta)
+		}
+		if lowCount > highCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64(liftDelta*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+	} else {
+		simdDeinterleaveF64(sHi[:lowCount], sLo[:lowCount], row[:lowCount*2])
+		if highCount > lowCount {
+			sHi[highCount-1] = row[n-1]
+		}
+		mid := highCount - 1
+		sHi[0] = sHi[0] + float64(liftAlpha*(sLo[0]+sLo[0]))
+		if lowCount > 1 {
+			simdLift97RowF64(sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], liftAlpha)
+		}
+		if highCount > lowCount {
+			sHi[highCount-1] = sHi[highCount-1] + float64(liftAlpha*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		if mid > 0 {
+			simdLift97RowF64(sLo[:mid], sHi[:mid], sHi[1:mid+1], liftBeta)
+		}
+		if highCount == lowCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64(liftBeta*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+		sHi[0] = sHi[0] + float64(liftGamma*(sLo[0]+sLo[0]))
+		if lowCount > 1 {
+			simdLift97RowF64(sHi[1:lowCount], sLo[:lowCount-1], sLo[1:lowCount], liftGamma)
+		}
+		if highCount > lowCount {
+			sHi[highCount-1] = sHi[highCount-1] + float64(liftGamma*(sLo[lowCount-1]+sLo[lowCount-1]))
+		}
+		if mid > 0 {
+			simdLift97RowF64(sLo[:mid], sHi[:mid], sHi[1:mid+1], liftDelta)
+		}
+		if highCount == lowCount {
+			sLo[lowCount-1] = sLo[lowCount-1] + float64(liftDelta*(sHi[highCount-1]+sHi[highCount-1]))
+		}
+	}
+	simdScaleCopyRowF64(row[:lowCount], sLo, invLiftScale)
+	simdScaleCopyRowF64(row[lowCount:], sHi, liftScale)
 }
 
 // waveletUnpack 将低频在前的分区排列解交错写入目标缓冲
@@ -2596,6 +2730,505 @@ func transformWavelet97MultiWithPool(ctx context.Context, pool *waveletPool, pla
 	return nil
 }
 
+// transformWavelet53ForwardMultiWithPool 合并同构多分量二维多级5/3正变换，高级合并列行条带并行、低级跨分量零级间屏障并行
+// 入参: ctx Context, pool 外部持久化工作池，nil时按需局部创建, planes 同构多分量样本切片组, stride 行跨度, bounds 分量边界, levels 分解级数, budget 可用工作内存字节数, workers 并发上限
+// 返回: error 错误信息
+func transformWavelet53ForwardMultiWithPool[T int32 | int64](ctx context.Context, pool *waveletPool, planes [][]T, stride int, bounds image.Rectangle, levels int, budget uint64, workers int) error {
+	count := len(planes)
+	if count == 0 {
+		return ctx.Err()
+	}
+	if count == 1 {
+		return transformWavelet53WithPool(ctx, pool, planes[0], stride, bounds, levels, false, budget, workers)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dataLen := len(planes[0])
+	for c := 1; c < count; c++ {
+		if len(planes[c]) != dataLen {
+			return FormatError("wavelet buffer size")
+		}
+	}
+	nWorkers, strip, perWorker, stages, err := planWaveletMulti(count, dataLen, stride, bounds, levels, sampleElemBytes[T](), budget, workers)
+	if err != nil || nWorkers == 0 {
+		return err
+	}
+	workBuf := acquireWaveletWork[T](nWorkers * perWorker)
+	defer releaseWaveletWork(workBuf)
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	_, isI32 := any(planes[0]).([]int32)
+	splitStep := levels
+	if nWorkers >= 2 {
+		for step := range levels {
+			b := stages[step]
+			if uint64(b.Dx())*uint64(b.Dy()) < waveletParallelSamples {
+				splitStep = step
+				break
+			}
+		}
+	}
+	for step := range splitStep {
+		b := stages[step]
+		cw, ch := b.Dx(), b.Dy()
+		if cw == 0 || ch == 0 {
+			continue
+		}
+		stageWorkers := 1
+		if nWorkers > 1 && uint64(count)*uint64(cw)*uint64(ch) >= waveletParallelSamples {
+			stageWorkers = nWorkers
+		}
+		originX, originY := b.Min.X, b.Min.Y
+		if ch == 1 {
+			if originY&1 != 0 {
+				for c := range count {
+					data := planes[c]
+					for x := range cw {
+						if x&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						wavelet53Forward(data[x:x+1], originY)
+					}
+				}
+			}
+		} else {
+			blocks := (cw + strip - 1) / strip
+			totalBlocks := count * blocks
+			even := originY & 1
+			odd := 1 - even
+			lowCount := (ch + 1 - even) / 2
+			if isI32 {
+				w32 := any(workBuf).([]int32)
+				if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
+					block := w32[id*perWorker : id*perWorker+strip*ch]
+					c, blk := start/blocks, start%blocks
+					for rem := end - start; rem > 0; {
+						take := min(rem, blocks-blk)
+						d32 := any(planes[c]).([]int32)
+						for k := range take {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+							x0 := (blk + k) * strip
+							cols := min(strip, cw-x0)
+							liftCols53StripForwardI32(d32[x0:], stride, block, cols, ch, originY)
+						}
+						rem -= take
+						c++
+						blk = 0
+					}
+					return wctx.Err()
+				}); err != nil {
+					return err
+				}
+			} else if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
+				block := workBuf[id*perWorker : id*perWorker+strip*ch]
+				c, blk := start/blocks, start%blocks
+				for rem := end - start; rem > 0; {
+					take := min(rem, blocks-blk)
+					data := planes[c]
+					for k := range take {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+						x0 := (blk + k) * strip
+						cols := min(strip, cw-x0)
+						for y := range ch {
+							copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
+						}
+						liftCols53RowMajorI64(any(block).([]int64), cols, cols, ch, originY, false)
+						for y := range lowCount {
+							srcY := 2*y + even
+							copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
+						}
+						for y := lowCount; y < ch; y++ {
+							srcY := 2*(y-lowCount) + odd
+							copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
+						}
+					}
+					rem -= take
+					c++
+					blk = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		}
+		if cw > 1 || originX&1 != 0 {
+			totalRows := count * ch
+			active := min(stageWorkers, max(1, totalRows/4))
+			if isI32 && cw >= 16 {
+				w32 := any(workBuf).([]int32)
+				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+					scratch := w32[id*perWorker : id*perWorker+cw]
+					c, y := start/ch, start%ch
+					for rem := end - start; rem > 0; {
+						take := min(rem, ch-y)
+						d32 := any(planes[c]).([]int32)
+						for k := range take {
+							if k&31 == 0 {
+								if err := wctx.Err(); err != nil {
+									return err
+								}
+							}
+							rowY := y + k
+							waveletRow53ForwardI32(d32[rowY*stride:rowY*stride+cw], scratch, originX)
+						}
+						rem -= take
+						c++
+						y = 0
+					}
+					return wctx.Err()
+				}); err != nil {
+					return err
+				}
+			} else if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+				scratch := workBuf[id*perWorker : id*perWorker+cw]
+				c, y := start/ch, start%ch
+				for rem := end - start; rem > 0; {
+					take := min(rem, ch-y)
+					data := planes[c]
+					for k := range take {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						rowY := y + k
+						row := data[rowY*stride : rowY*stride+cw]
+						if cw == 1 {
+							wavelet53Forward(row, originX)
+							continue
+						}
+						wavelet53ForwardInto(scratch, row, originX)
+						waveletRepack(row, scratch, originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if splitStep < levels {
+		if err := pool.dispatchPure(ctx, min(nWorkers, count), count, func(wctx context.Context, id, start, end int) error {
+			workerBuf := workBuf[id*perWorker : (id+1)*perWorker]
+			for c := start; c < end; c++ {
+				data := planes[c]
+				for step := splitStep; step < levels; step++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					b := stages[step]
+					cw, ch := b.Dx(), b.Dy()
+					if cw == 0 || ch == 0 {
+						continue
+					}
+					originX, originY := b.Min.X, b.Min.Y
+					if ch == 1 {
+						if originY&1 != 0 {
+							for x := range cw {
+								wavelet53Forward(data[x:x+1], originY)
+							}
+						}
+					} else if isI32 {
+						d32 := any(data).([]int32)
+						blk32 := any(workerBuf).([]int32)[:strip*ch]
+						for x0 := 0; x0 < cw; x0 += strip {
+							cols := min(strip, cw-x0)
+							liftCols53StripForwardI32(d32[x0:], stride, blk32, cols, ch, originY)
+						}
+					} else {
+						even := originY & 1
+						odd := 1 - even
+						lowCount := (ch + 1 - even) / 2
+						block := workerBuf[:strip*ch]
+						for x0 := 0; x0 < cw; x0 += strip {
+							cols := min(strip, cw-x0)
+							for y := range ch {
+								copy(block[y*cols:(y+1)*cols], data[y*stride+x0:y*stride+x0+cols])
+							}
+							liftCols53RowMajorI64(any(block).([]int64), cols, cols, ch, originY, false)
+							for y := range lowCount {
+								srcY := 2*y + even
+								copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
+							}
+							for y := lowCount; y < ch; y++ {
+								srcY := 2*(y-lowCount) + odd
+								copy(data[y*stride+x0:y*stride+x0+cols], block[srcY*cols:(srcY+1)*cols])
+							}
+						}
+					}
+					if cw > 1 || originX&1 != 0 {
+						if isI32 && cw >= 16 {
+							d32 := any(data).([]int32)
+							s32 := any(workerBuf).([]int32)[:cw]
+							for y := range ch {
+								waveletRow53ForwardI32(d32[y*stride:y*stride+cw], s32, originX)
+							}
+						} else {
+							scratch := workerBuf[:cw]
+							for y := range ch {
+								row := data[y*stride : y*stride+cw]
+								if cw == 1 {
+									wavelet53Forward(row, originX)
+									continue
+								}
+								wavelet53ForwardInto(scratch, row, originX)
+								waveletRepack(row, scratch, originX)
+							}
+						}
+					}
+				}
+			}
+			return wctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// transformWavelet97ForwardMultiWithPool 合并同构多分量float64二维多级9/7正变换，高级合并列行条带并行、低级跨分量零级间屏障并行
+// 入参: ctx Context, pool 外部持久化工作池，nil时按需局部创建, planes 同构多分量样本切片组, stride 行跨度, bounds 分量边界, levels 分解级数, budget 可用工作内存字节数, workers 并发上限
+// 返回: error 错误信息
+func transformWavelet97ForwardMultiWithPool(ctx context.Context, pool *waveletPool, planes [][]float64, stride int, bounds image.Rectangle, levels int, budget uint64, workers int) error {
+	count := len(planes)
+	if count == 0 {
+		return ctx.Err()
+	}
+	if count == 1 {
+		return transformWavelet97WithPool(ctx, pool, planes[0], stride, bounds, levels, false, budget, workers)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dataLen := len(planes[0])
+	for c := 1; c < count; c++ {
+		if len(planes[c]) != dataLen {
+			return FormatError("wavelet buffer size")
+		}
+	}
+	nWorkers, strip, perWorker, stages, err := planWaveletMulti(count, dataLen, stride, bounds, levels, 8, budget, workers)
+	if err != nil || nWorkers == 0 {
+		return err
+	}
+	workBuf := acquireFloat64Slice(nWorkers*perWorker, false)
+	defer releaseFloat64Slice(workBuf)
+	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
+		pool = newWaveletPool(nWorkers)
+		defer pool.close()
+	}
+	splitStep := levels
+	if nWorkers >= 2 {
+		for step := range levels {
+			b := stages[step]
+			if uint64(b.Dx())*uint64(b.Dy()) < waveletParallelSamples {
+				splitStep = step
+				break
+			}
+		}
+	}
+	for step := range splitStep {
+		b := stages[step]
+		cw, ch := b.Dx(), b.Dy()
+		if cw == 0 || ch == 0 {
+			continue
+		}
+		stageWorkers := 1
+		if nWorkers > 1 && uint64(count)*uint64(cw)*uint64(ch) >= waveletParallelSamples {
+			stageWorkers = nWorkers
+		}
+		originX, originY := b.Min.X, b.Min.Y
+		if ch == 1 {
+			if originY&1 != 0 {
+				for c := range count {
+					data := planes[c]
+					for x := range cw {
+						if x&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						wavelet97Forward(data[x:x+1], originY)
+					}
+				}
+			}
+		} else {
+			blocks := (cw + strip - 1) / strip
+			totalBlocks := count * blocks
+			even := originY & 1
+			odd := 1 - even
+			lowCount := (ch + 1 - even) / 2
+			if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
+				block := workBuf[id*perWorker : id*perWorker+strip*ch]
+				c, blk := start/blocks, start%blocks
+				for rem := end - start; rem > 0; {
+					take := min(rem, blocks-blk)
+					data := planes[c]
+					for k := range take {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+						x0 := (blk + k) * strip
+						cols := min(strip, cw-x0)
+						liftCols97PairOutF64(block, cols, data[x0:], stride, cols, ch, odd, liftAlpha, liftBeta)
+						liftCols97PairF64(block, cols, cols, ch, odd, liftGamma, liftDelta)
+						for y := range lowCount {
+							simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
+						}
+						for y := lowCount; y < ch; y++ {
+							simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
+						}
+					}
+					rem -= take
+					c++
+					blk = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		}
+		evenX := originX & 1
+		oddX := 1 - evenX
+		if cw > 1 || evenX != 0 {
+			totalRows := count * ch
+			active := min(stageWorkers, max(1, totalRows/4))
+			if cw >= 8 {
+				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+					scratch := workBuf[id*perWorker : id*perWorker+cw]
+					c, y := start/ch, start%ch
+					for rem := end - start; rem > 0; {
+						take := min(rem, ch-y)
+						data := planes[c]
+						for k := range take {
+							if k&31 == 0 {
+								if err := wctx.Err(); err != nil {
+									return err
+								}
+							}
+							rowY := y + k
+							waveletRow97ForwardF64(data[rowY*stride:rowY*stride+cw], scratch, originX)
+						}
+						rem -= take
+						c++
+						y = 0
+					}
+					return wctx.Err()
+				}); err != nil {
+					return err
+				}
+			} else if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+				scratch := workBuf[id*perWorker : id*perWorker+cw]
+				c, y := start/ch, start%ch
+				for rem := end - start; rem > 0; {
+					take := min(rem, ch-y)
+					data := planes[c]
+					for k := range take {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						rowY := y + k
+						row := data[rowY*stride : rowY*stride+cw]
+						if cw == 1 {
+							wavelet97Forward(row, originX)
+							continue
+						}
+						lift97PairInto(scratch, row, oddX, liftAlpha, liftBeta)
+						lift97PairInto(scratch, scratch, oddX, liftGamma, liftDelta)
+						waveletRepackScale97(row, scratch, originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if splitStep < levels {
+		if err := pool.dispatchPure(ctx, min(nWorkers, count), count, func(wctx context.Context, id, start, end int) error {
+			workerBuf := workBuf[id*perWorker : (id+1)*perWorker]
+			for c := start; c < end; c++ {
+				data := planes[c]
+				for step := splitStep; step < levels; step++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					b := stages[step]
+					cw, ch := b.Dx(), b.Dy()
+					if cw == 0 || ch == 0 {
+						continue
+					}
+					originX, originY := b.Min.X, b.Min.Y
+					if ch == 1 {
+						if originY&1 != 0 {
+							for x := range cw {
+								wavelet97Forward(data[x:x+1], originY)
+							}
+						}
+					} else {
+						even := originY & 1
+						odd := 1 - even
+						lowCount := (ch + 1 - even) / 2
+						block := workerBuf[:strip*ch]
+						for x0 := 0; x0 < cw; x0 += strip {
+							cols := min(strip, cw-x0)
+							liftCols97PairOutF64(block, cols, data[x0:], stride, cols, ch, odd, liftAlpha, liftBeta)
+							liftCols97PairF64(block, cols, cols, ch, odd, liftGamma, liftDelta)
+							for y := range lowCount {
+								simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
+							}
+							for y := lowCount; y < ch; y++ {
+								simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
+							}
+						}
+					}
+					evenX := originX & 1
+					oddX := 1 - evenX
+					if cw > 1 || evenX != 0 {
+						scratch := workerBuf[:cw]
+						if cw >= 8 {
+							for y := range ch {
+								waveletRow97ForwardF64(data[y*stride:y*stride+cw], scratch, originX)
+							}
+						} else {
+							for y := range ch {
+								row := data[y*stride : y*stride+cw]
+								if cw == 1 {
+									wavelet97Forward(row, originX)
+									continue
+								}
+								lift97PairInto(scratch, row, oddX, liftAlpha, liftBeta)
+								lift97PairInto(scratch, scratch, oddX, liftGamma, liftDelta)
+								waveletRepackScale97(row, scratch, originX)
+							}
+						}
+					}
+				}
+			}
+			return wctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // waveletRows53 原位执行5/3分解级的全部行变换，int32逆变换路径走AVX2/NEON分离高低频SIMD
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, workers 并发数
 // 返回: error 错误信息
@@ -2637,6 +3270,21 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 				}
 				waveletUnpack(scratch, row, originX)
 				wavelet53InverseInto(row, scratch, originX)
+			}
+			return wctx.Err()
+		})
+	}
+	if d32, ok := any(data).([]int32); ok && w >= 16 {
+		w32 := any(workBuf).([]int32)
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+			scratch := w32[id*perWorker : id*perWorker+w]
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				waveletRow53ForwardI32(d32[y*stride:y*stride+w], scratch, originX)
 			}
 			return wctx.Err()
 		})
@@ -2951,6 +3599,20 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 				waveletUnpackScale97(scratch, row, originX)
 				lift97PairInto(scratch, scratch, even, -liftDelta, -liftGamma)
 				lift97PairInto(row, scratch, even, -liftBeta, -liftAlpha)
+			}
+			return wctx.Err()
+		})
+	}
+	if w >= 8 {
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+			scratch := workBuf[id*perWorker : id*perWorker+w]
+			for y := start; y < end; y++ {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				waveletRow97ForwardF64(data[y*stride:y*stride+w], scratch, originX)
 			}
 			return wctx.Err()
 		})

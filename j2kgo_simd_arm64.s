@@ -455,6 +455,21 @@ loop:
 done:
 	RET
 
+TEXT ·deinterleaveF64NEON(SB), NOSPLIT, $0-32
+	MOVD evenDst+0(FP), R0
+	MOVD oddDst+8(FP), R1
+	MOVD src+16(FP), R2
+	MOVD n+24(FP), R3
+loop:
+	CBZ    R3, done
+	VLD2.P 32(R2), [V0.D2, V1.D2]
+	VST1.P [V0.D2], 16(R0)
+	VST1.P [V1.D2], 16(R1)
+	SUB    $2, R3
+	B      loop
+done:
+	RET
+
 TEXT ·rctInverseI32NEON(SB), NOSPLIT, $0-32
 	MOVD y+0(FP), R0
 	MOVD cb+8(FP), R1
@@ -1627,4 +1642,61 @@ loop:
 	SUB    $16, R5
 	B      loop
 done:
+	RET
+
+TEXT ·collectSigNegU16NEON(SB), NOSPLIT, $0-32
+	MOVD states+0(FP), R0
+	MOVD n+8(FP), R1
+	MOVD out+16(FP), R2
+	MOVD $0, R3
+	MOVD $0, R4
+	MOVD $0x1000, R5
+	VDUP R5, V4.H8
+loop8:
+	CMP  $8, R1
+	BLT  tail
+	VLD1 (R0), [V0.H8]
+	VAND V4.B16, V0.B16, V1.B16
+	VMOV V1.D[0], R6
+	VMOV V1.D[1], R7
+	ORR  R6, R7, R8
+	CBZ  R8, next8
+	MOVD $8, R9
+sub8:
+	MOVHU.P 2(R0), R10
+	TST  $0x1000, R10
+	BEQ  sub8_next
+	AND  $0x2000, R10, R10
+	LSL  $2, R10, R10
+	ORR  R4, R10, R10
+	MOVH.P R10, 2(R2)
+	ADD  $1, R3
+sub8_next:
+	ADD  $1, R4
+	SUBS $1, R9
+	BNE  sub8
+	SUB  $8, R1
+	B    loop8
+next8:
+	ADD  $16, R0
+	ADD  $8, R4
+	SUB  $8, R1
+	B    loop8
+tail:
+	CBZ  R1, done
+tail_loop:
+	MOVHU.P 2(R0), R10
+	TST  $0x1000, R10
+	BEQ  tail_next
+	AND  $0x2000, R10, R10
+	LSL  $2, R10, R10
+	ORR  R4, R10, R10
+	MOVH.P R10, 2(R2)
+	ADD  $1, R3
+tail_next:
+	ADD  $1, R4
+	SUBS $1, R1
+	BNE  tail_loop
+done:
+	MOVD R3, ret+24(FP)
 	RET

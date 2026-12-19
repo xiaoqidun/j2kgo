@@ -40,6 +40,28 @@ DATA intConsts<>+32(SB)/4, $116130
 DATA intConsts<>+36(SB)/4, $0x0000ffff
 GLOBL intConsts<>(SB), RODATA|NOPTR, $40
 
+DATA sigIdxInit<>+0(SB)/2, $0
+DATA sigIdxInit<>+2(SB)/2, $1
+DATA sigIdxInit<>+4(SB)/2, $2
+DATA sigIdxInit<>+6(SB)/2, $3
+DATA sigIdxInit<>+8(SB)/2, $4
+DATA sigIdxInit<>+10(SB)/2, $5
+DATA sigIdxInit<>+12(SB)/2, $6
+DATA sigIdxInit<>+14(SB)/2, $7
+DATA sigIdxInit<>+16(SB)/2, $8
+DATA sigIdxInit<>+18(SB)/2, $9
+DATA sigIdxInit<>+20(SB)/2, $10
+DATA sigIdxInit<>+22(SB)/2, $11
+DATA sigIdxInit<>+24(SB)/2, $12
+DATA sigIdxInit<>+26(SB)/2, $13
+DATA sigIdxInit<>+28(SB)/2, $14
+DATA sigIdxInit<>+30(SB)/2, $15
+GLOBL sigIdxInit<>(SB), RODATA|NOPTR, $32
+
+DATA sigConsts<>+0(SB)/2, $0x2000
+DATA sigConsts<>+2(SB)/2, $16
+GLOBL sigConsts<>(SB), RODATA|NOPTR, $4
+
 TEXT ·hasAVX2Asm(SB), NOSPLIT, $0-1
 	MOVL $1, AX
 	XORL CX, CX
@@ -764,6 +786,30 @@ loop:
 	VUNPCKHPD  Y3, Y2, Y5
 	VMULPD     Y6, Y4, Y4
 	VMULPD     Y7, Y5, Y5
+	VMOVUPD    Y4, (DI)(AX*1)
+	VMOVUPD    Y5, (SI)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·deinterleaveF64AVX2(SB), NOSPLIT, $0-32
+	MOVQ evenDst+0(FP), DI
+	MOVQ oddDst+8(FP), SI
+	MOVQ src+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHLQ $3, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPD    (DX)(AX*2), Y0
+	VMOVUPD    32(DX)(AX*2), Y1
+	VPERM2F128 $0x20, Y1, Y0, Y2
+	VPERM2F128 $0x31, Y1, Y0, Y3
+	VUNPCKLPD  Y3, Y2, Y4
+	VUNPCKHPD  Y3, Y2, Y5
 	VMOVUPD    Y4, (DI)(AX*1)
 	VMOVUPD    Y5, (SI)(AX*1)
 	ADDQ $32, AX
@@ -2130,4 +2176,75 @@ loop16:
 	VMOVDQU    X11, 48(DI)(AX*4)
 done:
 	VZEROUPPER
+	RET
+
+TEXT ·collectSigNegU16AVX2(SB), NOSPLIT, $0-32
+	MOVQ states+0(FP), SI
+	MOVQ n+8(FP), DX
+	MOVQ out+16(FP), DI
+	XORQ R8, R8
+	XORQ CX, CX
+	MOVL $0xAAAAAAAA, R11
+	VMOVDQU sigIdxInit<>(SB), Y6
+	VPBROADCASTW sigConsts<>+0(SB), Y5
+	VPBROADCASTW sigConsts<>+2(SB), Y7
+loop16:
+	CMPQ DX, $16
+	JL   tail
+	VMOVDQU (SI), Y0
+	VPSLLW $3, Y0, Y1
+	VPMOVMSKB Y1, AX
+	ANDL R11, AX
+	JZ   next16
+	CMPL AX, R11
+	JE   all16
+partial:
+	BSFL AX, R9
+	SHRL $1, R9
+	MOVWLZX (SI)(R9*2), R10
+	ANDL $0x2000, R10
+	SHLL $2, R10
+	ADDL CX, R9
+	ORL  R10, R9
+	MOVW R9, (DI)
+	ADDQ $2, DI
+	INCQ R8
+	LEAL -1(AX), R10
+	ANDL R10, AX
+	JNZ  partial
+	JMP  next16
+all16:
+	VPAND   Y5, Y0, Y1
+	VPSLLW  $2, Y1, Y1
+	VPOR    Y6, Y1, Y1
+	VMOVDQU Y1, (DI)
+	ADDQ $32, DI
+	ADDQ $16, R8
+next16:
+	ADDQ $32, SI
+	ADDQ $16, CX
+	VPADDW Y7, Y6, Y6
+	SUBQ $16, DX
+	JMP  loop16
+tail:
+	TESTQ DX, DX
+	JLE  done
+tail_loop:
+	MOVWLZX (SI), R10
+	TESTL $0x1000, R10
+	JZ   tail_next
+	ANDL $0x2000, R10
+	SHLL $2, R10
+	ORL  CX, R10
+	MOVW R10, (DI)
+	ADDQ $2, DI
+	INCQ R8
+tail_next:
+	ADDQ $2, SI
+	INCQ CX
+	DECQ DX
+	JNZ  tail_loop
+done:
+	VZEROUPPER
+	MOVQ R8, ret+24(FP)
 	RET

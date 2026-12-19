@@ -306,6 +306,9 @@ type Component struct {
 	storage image.Rectangle
 	data    []byte
 	width   int
+	stride  int
+	fastW   uint
+	fastH   uint
 }
 
 // capabilityHeader 校验主头中能力与Profile标记的结构及顺序
@@ -390,10 +393,20 @@ func (c *Component) Bounds() image.Rectangle { return c.bounds }
 // 入参: x 分量横坐标, y 分量纵坐标
 // 返回: int64 样本值
 func (c *Component) Sample(x, y int) int64 {
-	if !image.Pt(x, y).In(c.bounds) {
+	if uint(x) < c.fastW && uint(y) < c.fastH {
+		return int64(c.data[y*c.stride+x])
+	}
+	return c.sampleBoundsSlow(x, y)
+}
+
+// sampleBoundsSlow 校验边界并读取宽位深或有符号分量的样本值
+// 入参: x 分量横坐标, y 分量纵坐标
+// 返回: int64 样本值
+func (c *Component) sampleBoundsSlow(x, y int) int64 {
+	if x < c.bounds.Min.X || x >= c.bounds.Max.X || y < c.bounds.Min.Y || y >= c.bounds.Max.Y {
 		return 0
 	}
-	return c.sample(x, y)
+	return c.sampleSlow(x, y)
 }
 
 // SetSample 设置原始样本，拒绝越界坐标及超出精度范围的值
@@ -698,7 +711,21 @@ func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangl
 		if err != nil {
 			return nil, err
 		}
-		r.components[i] = Component{info: spec, bounds: bounds, storage: storage, width: width}
+		stride := storage.Dx()
+		var fastW, fastH uint
+		if width == 1 && !spec.Signed && bounds.Min == (image.Point{}) && storage.Min == (image.Point{}) {
+			fastW = uint(bounds.Max.X)
+			fastH = uint(bounds.Max.Y)
+		}
+		r.components[i] = Component{
+			info:    spec,
+			bounds:  bounds,
+			storage: storage,
+			width:   width,
+			stride:  stride,
+			fastW:   fastW,
+			fastH:   fastH,
+		}
 	}
 	for i := range r.components {
 		if err := ctx.Err(); err != nil {
@@ -866,18 +893,27 @@ func ceilDiv(n, d int) int { return n/d + min(n%d, 1) }
 // 入参: x 分量横坐标, y 分量纵坐标
 // 返回: int64 样本值
 func (c *Component) sample(x, y int) int64 {
-	offset := ((y-c.storage.Min.Y)*c.storage.Dx() + x - c.storage.Min.X) * c.width
-	p := c.data[offset : offset+c.width]
+	if c.fastW != 0 {
+		return int64(c.data[y*c.stride+x])
+	}
+	return c.sampleSlow(x, y)
+}
+
+// sampleSlow 读取宽位深、有符号或非零原点分量的样本值
+// 入参: x 分量横坐标, y 分量纵坐标
+// 返回: int64 样本值
+func (c *Component) sampleSlow(x, y int) int64 {
+	offset := ((y-c.storage.Min.Y)*c.stride + x - c.storage.Min.X) * c.width
 	var v uint64
 	switch c.width {
 	case 1:
-		v = uint64(p[0])
+		v = uint64(c.data[offset])
 	case 2:
-		v = uint64(binary.LittleEndian.Uint16(p))
+		v = uint64(binary.LittleEndian.Uint16(c.data[offset:]))
 	case 4:
-		v = uint64(binary.LittleEndian.Uint32(p))
+		v = uint64(binary.LittleEndian.Uint32(c.data[offset:]))
 	case 8:
-		v = binary.LittleEndian.Uint64(p)
+		v = binary.LittleEndian.Uint64(c.data[offset:])
 	}
 	if c.info.Signed {
 		shift := 64 - c.info.Precision
@@ -889,17 +925,26 @@ func (c *Component) sample(x, y int) int64 {
 // setSample 写入已校验的样本，允许访问内部保留的邻域
 // 入参: x 分量横坐标, y 分量纵坐标, value 样本值
 func (c *Component) setSample(x, y int, value int64) {
-	offset := ((y-c.storage.Min.Y)*c.storage.Dx() + x - c.storage.Min.X) * c.width
-	p := c.data[offset : offset+c.width]
+	if c.fastW != 0 {
+		c.data[y*c.stride+x] = byte(value)
+		return
+	}
+	c.setSampleSlow(x, y, value)
+}
+
+// setSampleSlow 写入宽位深、有符号或非零原点样本
+// 入参: x 分量横坐标, y 分量纵坐标, value 样本值
+func (c *Component) setSampleSlow(x, y int, value int64) {
+	offset := ((y-c.storage.Min.Y)*c.stride + x - c.storage.Min.X) * c.width
 	switch c.width {
 	case 1:
-		p[0] = byte(value)
+		c.data[offset] = byte(value)
 	case 2:
-		binary.LittleEndian.PutUint16(p, uint16(value))
+		binary.LittleEndian.PutUint16(c.data[offset:], uint16(value))
 	case 4:
-		binary.LittleEndian.PutUint32(p, uint32(value))
+		binary.LittleEndian.PutUint32(c.data[offset:], uint32(value))
 	case 8:
-		binary.LittleEndian.PutUint64(p, uint64(value))
+		binary.LittleEndian.PutUint64(c.data[offset:], uint64(value))
 	}
 }
 

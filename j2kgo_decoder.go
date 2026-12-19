@@ -2305,543 +2305,469 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 	}
 	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
 	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	commonLow := decoded.commonLow
-	rowWords := (bh + 63) >> 6
 	if reversible {
-		var midBit64 uint64
-		if uniformLow && commonLow > 0 {
-			midBit64 = uint64(1) << (commonLow - 1)
-		}
-		midBit32 := uint32(midBit64)
 		if result.int32s != nil {
 			if decoded.use32 {
-				mag32 := decoded.mag32
-				for word := range rowWords {
-					mask := decoded.rowSig[word]
-					for mask != 0 {
-						bit := bits.TrailingZeros64(mask)
-						mask &= mask - 1
-						y := word<<6 + bit
-						if y >= bh {
-							break
-						}
-						srcRow := y * bw
-						sOff := (y>>2)*stripeStride + 4 + (y & 3)
-						sRow := states[sOff : sOff+(bw-1)*4+1]
-						mRow := mag32[srcRow : srcRow+bw]
-						dstOff := (dstBaseY+y)*stride + dstBaseX
-						dstRow := result.int32s[dstOff : dstOff+bw]
-						_ = sRow[(bw-1)*4]
-						_ = mRow[bw-1]
-						_ = dstRow[bw-1]
-						if uniformLow {
-							x := 0
-							for ; x+4 <= bw; x += 4 {
-								if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-									continue
-								}
-								for k := x; k < x+4; k++ {
-									st := sRow[k*4]
-									if st&t1Sig == 0 {
-										continue
-									}
-									v := mRow[k]
-									if v == 0 {
-										continue
-									}
-									val := int32(v | midBit32)
-									if st&t1Neg != 0 {
-										val = -val
-									}
-									dstRow[k] = val
-								}
-							}
-							for ; x < bw; x++ {
-								st := sRow[x*4]
-								if st&t1Sig == 0 {
-									continue
-								}
-								v := mRow[x]
-								if v == 0 {
-									continue
-								}
-								val := int32(v | midBit32)
-								if st&t1Neg != 0 {
-									val = -val
-								}
-								dstRow[x] = val
-							}
-							continue
-						}
-						lRow := lowest[srcRow : srcRow+bw]
-						_ = lRow[bw-1]
-						x := 0
-						for ; x+4 <= bw; x += 4 {
-							if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-								continue
-							}
-							for k := x; k < x+4; k++ {
-								st := sRow[k*4]
-								if st&t1Sig == 0 {
-									continue
-								}
-								v := mRow[k]
-								if v == 0 {
-									continue
-								}
-								if low := lRow[k]; low > 0 {
-									v |= uint32(1) << (low - 1)
-								}
-								val := int32(v)
-								if st&t1Neg != 0 {
-									val = -val
-								}
-								dstRow[k] = val
-							}
-						}
-						for ; x < bw; x++ {
-							st := sRow[x*4]
-							if st&t1Sig == 0 {
-								continue
-							}
-							v := mRow[x]
-							if v == 0 {
-								continue
-							}
-							if low := lRow[x]; low > 0 {
-								v |= uint32(1) << (low - 1)
-							}
-							val := int32(v)
-							if st&t1Neg != 0 {
-								val = -val
-							}
-							dstRow[x] = val
-						}
-					}
-				}
+				storeBlockCoefficientsI32U32(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
 				return
 			}
-			mag64 := decoded.magnitude
-			for word := range rowWords {
-				mask := decoded.rowSig[word]
-				for mask != 0 {
-					bit := bits.TrailingZeros64(mask)
-					mask &= mask - 1
-					y := word<<6 + bit
-					if y >= bh {
-						break
-					}
-					srcRow := y * bw
-					sOff := (y>>2)*stripeStride + 4 + (y & 3)
-					sRow := states[sOff : sOff+(bw-1)*4+1]
-					mRow := mag64[srcRow : srcRow+bw]
-					lRow := lowest[srcRow : srcRow+bw]
-					dstOff := (dstBaseY+y)*stride + dstBaseX
-					dstRow := result.int32s[dstOff : dstOff+bw]
-					_ = sRow[(bw-1)*4]
-					_ = mRow[bw-1]
-					_ = lRow[bw-1]
-					_ = dstRow[bw-1]
-					for x := range bw {
-						st := sRow[x*4]
-						if st&t1Sig == 0 {
-							continue
-						}
-						v := mRow[x]
-						if v == 0 {
-							continue
-						}
-						if uniformLow {
-							v |= midBit64
-						} else if low := lRow[x]; low > 0 {
-							v |= uint64(1) << (low - 1)
-						}
-						val := int32(v)
-						if st&t1Neg != 0 {
-							val = -val
-						}
-						dstRow[x] = val
-					}
-				}
-			}
+			storeBlockCoefficientsI32U64(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
 			return
 		}
-		if decoded.use32 {
-			mag32 := decoded.mag32
-			for word := range rowWords {
-				mask := decoded.rowSig[word]
-				for mask != 0 {
-					bit := bits.TrailingZeros64(mask)
-					mask &= mask - 1
-					y := word<<6 + bit
-					if y >= bh {
-						break
-					}
-					srcRow := y * bw
-					sOff := (y>>2)*stripeStride + 4 + (y & 3)
-					sRow := states[sOff : sOff+(bw-1)*4+1]
-					mRow := mag32[srcRow : srcRow+bw]
-					lRow := lowest[srcRow : srcRow+bw]
-					dstOff := (dstBaseY+y)*stride + dstBaseX
-					dstRow := result.integers[dstOff : dstOff+bw]
-					_ = sRow[(bw-1)*4]
-					_ = mRow[bw-1]
-					_ = lRow[bw-1]
-					_ = dstRow[bw-1]
-					x := 0
-					for ; x+4 <= bw; x += 4 {
-						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-							continue
-						}
-						for k := x; k < x+4; k++ {
-							st := sRow[k*4]
-							if st&t1Sig == 0 {
-								continue
-							}
-							v := uint64(mRow[k])
-							if v == 0 {
-								continue
-							}
-							if uniformLow {
-								v |= midBit64
-							} else if low := lRow[k]; low > 0 {
-								v |= uint64(1) << (low - 1)
-							}
-							val := int64(v)
-							if st&t1Neg != 0 {
-								val = -val
-							}
-							dstRow[k] = val
-						}
-					}
-					for ; x < bw; x++ {
-						st := sRow[x*4]
-						if st&t1Sig == 0 {
-							continue
-						}
-						v := uint64(mRow[x])
-						if v == 0 {
-							continue
-						}
-						if uniformLow {
-							v |= midBit64
-						} else if low := lRow[x]; low > 0 {
-							v |= uint64(1) << (low - 1)
-						}
-						val := int64(v)
-						if st&t1Neg != 0 {
-							val = -val
-						}
-						dstRow[x] = val
-					}
-				}
-			}
-			return
-		}
-		mag64 := decoded.magnitude
-		for word := range rowWords {
-			mask := decoded.rowSig[word]
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				y := word<<6 + bit
-				if y >= bh {
-					break
-				}
-				srcRow := y * bw
-				sOff := (y>>2)*stripeStride + 4 + (y & 3)
-				sRow := states[sOff : sOff+(bw-1)*4+1]
-				mRow := mag64[srcRow : srcRow+bw]
-				lRow := lowest[srcRow : srcRow+bw]
-				dstOff := (dstBaseY+y)*stride + dstBaseX
-				dstRow := result.integers[dstOff : dstOff+bw]
-				_ = sRow[(bw-1)*4]
-				_ = mRow[bw-1]
-				_ = lRow[bw-1]
-				_ = dstRow[bw-1]
-				for x := range bw {
-					st := sRow[x*4]
-					if st&t1Sig == 0 {
-						continue
-					}
-					v := mRow[x]
-					if v == 0 {
-						continue
-					}
-					if uniformLow {
-						v |= midBit64
-					} else if low := lRow[x]; low > 0 {
-						v |= uint64(1) << (low - 1)
-					}
-					val := int64(v)
-					if st&t1Neg != 0 {
-						val = -val
-					}
-					dstRow[x] = val
-				}
-			}
-		}
+		storeBlockCoefficientsI64(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.integers)
 		return
 	}
-	commonHalf := halfExpTable[commonLow]
 	if result.float32s != nil {
 		if decoded.use32 {
-			mag32 := decoded.mag32
-			for word := range rowWords {
-				mask := decoded.rowSig[word]
-				for mask != 0 {
-					bit := bits.TrailingZeros64(mask)
-					mask &= mask - 1
-					y := word<<6 + bit
-					if y >= bh {
-						break
-					}
-					srcRow := y * bw
-					sOff := (y>>2)*stripeStride + 4 + (y & 3)
-					sRow := states[sOff : sOff+(bw-1)*4+1]
-					mRow := mag32[srcRow : srcRow+bw]
-					dstOff := (dstBaseY+y)*stride + dstBaseX
-					dstRow := result.float32s[dstOff : dstOff+bw]
-					_ = sRow[(bw-1)*4]
-					_ = mRow[bw-1]
-					_ = dstRow[bw-1]
-					if uniformLow {
-						x := 0
-						for ; x+4 <= bw; x += 4 {
-							if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-								continue
-							}
-							for k := x; k < x+4; k++ {
-								st := sRow[k*4]
-								if st&t1Sig == 0 {
-									continue
-								}
-								v := mRow[k]
-								if v == 0 {
-									continue
-								}
-								val := float32((float64(v) + commonHalf) * scale)
-								if st&t1Neg != 0 {
-									val = -val
-								}
-								dstRow[k] = val
-							}
-						}
-						for ; x < bw; x++ {
-							st := sRow[x*4]
-							if st&t1Sig == 0 {
-								continue
-							}
-							v := mRow[x]
-							if v == 0 {
-								continue
-							}
-							val := float32((float64(v) + commonHalf) * scale)
-							if st&t1Neg != 0 {
-								val = -val
-							}
-							dstRow[x] = val
-						}
-						continue
-					}
-					lRow := lowest[srcRow : srcRow+bw]
-					_ = lRow[bw-1]
-					x := 0
-					for ; x+4 <= bw; x += 4 {
-						if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-							continue
-						}
-						for k := x; k < x+4; k++ {
-							st := sRow[k*4]
-							if st&t1Sig == 0 {
-								continue
-							}
-							v := mRow[k]
-							if v == 0 {
-								continue
-							}
-							val := float32((float64(v) + halfExpTable[lRow[k]]) * scale)
-							if st&t1Neg != 0 {
-								val = -val
-							}
-							dstRow[k] = val
-						}
-					}
-					for ; x < bw; x++ {
-						st := sRow[x*4]
-						if st&t1Sig == 0 {
-							continue
-						}
-						v := mRow[x]
-						if v == 0 {
-							continue
-						}
-						val := float32((float64(v) + halfExpTable[lRow[x]]) * scale)
-						if st&t1Neg != 0 {
-							val = -val
-						}
-						dstRow[x] = val
-					}
-				}
-			}
+			storeBlockCoefficientsF32U32(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
 			return
 		}
-		mag64 := decoded.magnitude
-		for word := range rowWords {
-			mask := decoded.rowSig[word]
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				y := word<<6 + bit
-				if y >= bh {
-					break
-				}
-				srcRow := y * bw
-				sOff := (y>>2)*stripeStride + 4 + (y & 3)
-				sRow := states[sOff : sOff+(bw-1)*4+1]
-				mRow := mag64[srcRow : srcRow+bw]
-				lRow := lowest[srcRow : srcRow+bw]
-				dstOff := (dstBaseY+y)*stride + dstBaseX
-				dstRow := result.float32s[dstOff : dstOff+bw]
-				_ = sRow[(bw-1)*4]
-				_ = mRow[bw-1]
-				_ = lRow[bw-1]
-				_ = dstRow[bw-1]
-				for x := range bw {
-					st := sRow[x*4]
-					if st&t1Sig == 0 {
-						continue
-					}
-					v := mRow[x]
-					if v == 0 {
-						continue
-					}
-					half := commonHalf
-					if !uniformLow {
-						half = halfExpTable[lRow[x]]
-					}
-					val := float32((float64(v) + half) * scale)
-					if st&t1Neg != 0 {
-						val = -val
-					}
-					dstRow[x] = val
-				}
-			}
-		}
+		storeBlockCoefficientsF32U64(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
 		return
 	}
-	if decoded.use32 {
-		mag32 := decoded.mag32
-		for word := range rowWords {
-			mask := decoded.rowSig[word]
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				y := word<<6 + bit
-				if y >= bh {
-					break
-				}
-				srcRow := y * bw
-				sOff := (y>>2)*stripeStride + 4 + (y & 3)
-				sRow := states[sOff : sOff+(bw-1)*4+1]
-				mRow := mag32[srcRow : srcRow+bw]
-				lRow := lowest[srcRow : srcRow+bw]
-				dstOff := (dstBaseY+y)*stride + dstBaseX
-				dstRow := result.floats[dstOff : dstOff+bw]
-				_ = sRow[(bw-1)*4]
-				_ = mRow[bw-1]
-				_ = lRow[bw-1]
-				_ = dstRow[bw-1]
-				x := 0
-				for ; x+4 <= bw; x += 4 {
-					if (sRow[x*4]|sRow[(x+1)*4]|sRow[(x+2)*4]|sRow[(x+3)*4])&t1Sig == 0 {
-						continue
-					}
-					for k := x; k < x+4; k++ {
-						st := sRow[k*4]
-						if st&t1Sig == 0 {
-							continue
-						}
-						v := mRow[k]
-						if v == 0 {
-							continue
-						}
-						half := commonHalf
-						if !uniformLow {
-							half = halfExpTable[lRow[k]]
-						}
-						val := (float64(v) + half) * scale
-						if st&t1Neg != 0 {
-							val = -val
-						}
-						dstRow[k] = val
-					}
-				}
-				for ; x < bw; x++ {
-					st := sRow[x*4]
-					if st&t1Sig == 0 {
-						continue
-					}
-					v := mRow[x]
-					if v == 0 {
-						continue
-					}
-					half := commonHalf
-					if !uniformLow {
-						half = halfExpTable[lRow[x]]
-					}
-					val := (float64(v) + half) * scale
-					if st&t1Neg != 0 {
-						val = -val
-					}
-					dstRow[x] = val
-				}
-			}
-		}
-		return
+	storeBlockCoefficientsF64(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
+}
+
+// storeBlockCoefficientsI32U32 按4行条带SIMD收集显著状态字并将32位幅度无损系数写回int32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI32U32(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
+	states, mag32, lowest := decoded.states, decoded.mag32, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	var midBit32 uint32
+	if uniformLow && decoded.commonLow > 0 {
+		midBit32 = uint32(1) << (decoded.commonLow - 1)
 	}
-	mag64 := decoded.magnitude
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
-		mask := decoded.rowSig[word]
-		for mask != 0 {
-			bit := bits.TrailingZeros64(mask)
-			mask &= mask - 1
-			y := word<<6 + bit
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
 			if y >= bh {
 				break
 			}
-			srcRow := y * bw
-			sOff := (y>>2)*stripeStride + 4 + (y & 3)
-			sRow := states[sOff : sOff+(bw-1)*4+1]
-			mRow := mag64[srcRow : srcRow+bw]
-			lRow := lowest[srcRow : srcRow+bw]
-			dstOff := (dstBaseY+y)*stride + dstBaseX
-			dstRow := result.floats[dstOff : dstOff+bw]
-			_ = sRow[(bw-1)*4]
-			_ = mRow[bw-1]
-			_ = lRow[bw-1]
-			_ = dstRow[bw-1]
-			for x := range bw {
-				st := sRow[x*4]
-				if st&t1Sig == 0 {
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
 					continue
 				}
-				v := mRow[x]
-				if v == 0 {
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				if uniformLow {
+					if rem == 4 {
+						for _, h := range hits[:n] {
+							cx := int(h&0xff) >> 2
+							r := int(h & 3)
+							if v := mag32[mOff[r]+cx]; v != 0 {
+								val := int32(v | midBit32)
+								neg := -int32(h >> 15)
+								dst[dOff[r]+cx] = (val ^ neg) - neg
+							}
+						}
+						continue
+					}
+					for _, h := range hits[:n] {
+						r := int(h & 3)
+						if r >= rem {
+							continue
+						}
+						cx := int(h&0xff) >> 2
+						if v := mag32[mOff[r]+cx]; v != 0 {
+							val := int32(v | midBit32)
+							neg := -int32(h >> 15)
+							dst[dOff[r]+cx] = (val ^ neg) - neg
+						}
+					}
 					continue
 				}
-				half := commonHalf
-				if !uniformLow {
-					half = halfExpTable[lRow[x]]
+				if rem == 4 {
+					for _, h := range hits[:n] {
+						cx := int(h&0xff) >> 2
+						r := int(h & 3)
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							if low := lowest[mi]; low > 0 {
+								v |= uint32(1) << (low - 1)
+							}
+							val := int32(v)
+							neg := -int32(h >> 15)
+							dst[dOff[r]+cx] = (val ^ neg) - neg
+						}
+					}
+					continue
 				}
-				val := (float64(v) + half) * scale
-				if st&t1Neg != 0 {
-					val = -val
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag32[mi]; v != 0 {
+						if low := lowest[mi]; low > 0 {
+							v |= uint32(1) << (low - 1)
+						}
+						val := int32(v)
+						neg := -int32(h >> 15)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
 				}
-				dstRow[x] = val
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsI32U64 将64位幅度无损系数写回int32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI32U64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
+	states, mag64, lowest := decoded.states, decoded.magnitude, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	var midBit64 uint64
+	if uniformLow && decoded.commonLow > 0 {
+		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	}
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
+					continue
+				}
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lowest[mi]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int32(v)
+						neg := -int32(h >> 15)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsI64 按4行条带SIMD收集显著状态字并将无损系数写回int64瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int64) {
+	states, lowest := decoded.states, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	var midBit64 uint64
+	if uniformLow && decoded.commonLow > 0 {
+		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	}
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
+					continue
+				}
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				if decoded.use32 {
+					mag32 := decoded.mag32
+					for _, h := range hits[:n] {
+						r := int(h & 3)
+						if r >= rem {
+							continue
+						}
+						cx := int(h&0xff) >> 2
+						mi := mOff[r] + cx
+						if v := uint64(mag32[mi]); v != 0 {
+							if uniformLow {
+								v |= midBit64
+							} else if low := lowest[mi]; low > 0 {
+								v |= uint64(1) << (low - 1)
+							}
+							val := int64(v)
+							neg := -int64(h >> 15)
+							dst[dOff[r]+cx] = (val ^ neg) - neg
+						}
+					}
+					continue
+				}
+				mag64 := decoded.magnitude
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lowest[mi]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int64(v)
+						neg := -int64(h >> 15)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF32U32 按4行条带SIMD收集显著状态字并将32位幅度反量化系数写回float32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF32U32(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
+	states, mag32, lowest := decoded.states, decoded.mag32, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
+					continue
+				}
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				if uniformLow {
+					if rem == 4 {
+						for _, h := range hits[:n] {
+							cx := int(h&0xff) >> 2
+							r := int(h & 3)
+							if v := mag32[mOff[r]+cx]; v != 0 {
+								val := float32((float64(v) + commonHalf) * scale)
+								dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+							}
+						}
+						continue
+					}
+					for _, h := range hits[:n] {
+						r := int(h & 3)
+						if r >= rem {
+							continue
+						}
+						cx := int(h&0xff) >> 2
+						if v := mag32[mOff[r]+cx]; v != 0 {
+							val := float32((float64(v) + commonHalf) * scale)
+							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+						}
+					}
+					continue
+				}
+				if rem == 4 {
+					for _, h := range hits[:n] {
+						cx := int(h&0xff) >> 2
+						r := int(h & 3)
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
+							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+						}
+					}
+					continue
+				}
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag32[mi]; v != 0 {
+						val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
+						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF32U64 将64位幅度反量化系数写回float32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF32U64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
+	states, mag64, lowest := decoded.states, decoded.magnitude, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
+					continue
+				}
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lowest[mi]]
+						}
+						val := float32((float64(v) + half) * scale)
+						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF64 按4行条带SIMD收集显著状态字并将反量化系数写回float64瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float64) {
+	states, lowest := decoded.states, decoded.lowest
+	stripeStride := decoded.stripeStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	var hits [256]uint16
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			sBase := sIdx*stripeStride + 4
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			for x0 := 0; x0 < bw; x0 += 64 {
+				chunk := min(64, bw-x0)
+				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
+				if n == 0 {
+					continue
+				}
+				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
+				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
+				if decoded.use32 {
+					mag32 := decoded.mag32
+					for _, h := range hits[:n] {
+						r := int(h & 3)
+						if r >= rem {
+							continue
+						}
+						cx := int(h&0xff) >> 2
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							half := commonHalf
+							if !uniformLow {
+								half = halfExpTable[lowest[mi]]
+							}
+							val := (float64(v) + half) * scale
+							dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
+						}
+					}
+					continue
+				}
+				mag64 := decoded.magnitude
+				for _, h := range hits[:n] {
+					r := int(h & 3)
+					if r >= rem {
+						continue
+					}
+					cx := int(h&0xff) >> 2
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lowest[mi]]
+						}
+						val := (float64(v) + half) * scale
+						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
+					}
+				}
 			}
 		}
 	}

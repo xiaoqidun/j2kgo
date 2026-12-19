@@ -24,7 +24,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sync"
+	"sync/atomic"
 )
 
 // packetLengthPayload PLT标记段中长度列表的最大字节数
@@ -67,6 +67,7 @@ type encodeBlockTask struct {
 	xOffset          int
 	yOffset          int
 	orientation      bandOrientation
+	comp             uint8
 	maxPlanes        int
 	scale            float64
 	distortionWeight float64
@@ -234,11 +235,9 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 				return nil, err
 			}
 		}
-		for c := range count {
-			if err := tile.component(ctx, first+c, planes[c], plan.info.Components[first+c], plan.componentQuantization(first+c), plan.roi, plan.componentRateWeight(first+c), workers, pool); err != nil {
-				releasePlanes()
-				return nil, err
-			}
+		if err := tile.components(ctx, first, count, planes[:count], plan, workers, pool); err != nil {
+			releasePlanes()
+			return nil, err
 		}
 		releasePlanes()
 		tile.budget.used -= reserved
@@ -261,55 +260,128 @@ func (w *codestreamWriter) tile(raster *Raster, plan encodingPlan, index int, po
 	return tile.write(w, plan, index)
 }
 
-// component 对瓦片分量执行多核小波正变换、量化和码块并行编码
-// 入参: ctx 上下文, index 分量索引, samples 样本, info 分量信息, quant 量化参数, regions 优先区域, weight 分量失真权重, workers 并发上限, pool 可复用小波工作池
+// components 对同组瓦片分量合并执行多核小波正变换、量化和码块单池并行编码，减少跨分量同步栅栏
+// 入参: ctx 上下文, first 起始分量索引, count 本组分量数（1或3）, samples 各分量样本切片, plan 编码参数, workers 并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (t *tileEncoding) component(ctx context.Context, index int, samples tileSamples, info ComponentInfo, quant quantization, regions []image.Rectangle, weight float64, workers int, pool *waveletPool) error {
-	layout := &t.layouts[index]
-	if samples.bounds.Empty() {
-		return nil
+func (t *tileEncoding) components(ctx context.Context, first, count int, samples []tileSamples, plan encodingPlan, workers int, pool *waveletPool) error {
+	var masks [3][]bool
+	var maskMem uint64
+	defer func() { t.budget.used -= maskMem }()
+	for c := range count {
+		layout := &t.layouts[first+c]
+		if samples[c].bounds.Empty() {
+			continue
+		}
+		mask, err := makeROIMask(ctx, layout, plan.info.Components[first+c], plan.roi, &t.budget)
+		if err != nil {
+			return err
+		}
+		masks[c] = mask
+		maskMem += uint64(len(mask))
 	}
-	mask, err := makeROIMask(ctx, layout, info, regions, &t.budget)
-	if err != nil {
-		return err
-	}
-	defer func() { t.budget.used -= uint64(len(mask)) }()
-	elemBytes := uint64(8)
-	if samples.int32s != nil {
-		elemBytes = 4
-	}
-	scratchSize := max(samples.bounds.Dx(), samples.bounds.Dy()) * 2
-	minWavelet := uint64(scratchSize) * elemBytes
-	if err := t.budget.add(1, minWavelet); err != nil {
-		return err
-	}
-	waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
 	waveletWorkers := resolveWorkers(workers)
-	if layout.coding.reversible {
-		if samples.int32s != nil {
-			err = transformWavelet53WithPool(ctx, pool, samples.int32s, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+	homogeneous := count > 1 && !samples[0].bounds.Empty() && t.layouts[first].coding.levels > 0
+	if homogeneous {
+		l0 := &t.layouts[first]
+		i32_0 := samples[0].int32s != nil
+		for c := 1; c < count; c++ {
+			lc := &t.layouts[first+c]
+			if samples[c].bounds != samples[0].bounds || lc.coding.levels != l0.coding.levels || lc.coding.reversible != l0.coding.reversible || (samples[c].int32s != nil) != i32_0 {
+				homogeneous = false
+				break
+			}
+		}
+	}
+	if homogeneous {
+		l0 := &t.layouts[first]
+		elemBytes := uint64(8)
+		if samples[0].int32s != nil {
+			elemBytes = 4
+		}
+		minWavelet := uint64(max(samples[0].bounds.Dx(), samples[0].bounds.Dy())*2) * elemBytes
+		if err := t.budget.add(1, minWavelet); err != nil {
+			return err
+		}
+		waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
+		var err error
+		if l0.coding.reversible {
+			if samples[0].int32s != nil {
+				var p32 [3][]int32
+				for c := range count {
+					p32[c] = samples[c].int32s
+				}
+				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p32[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+			} else {
+				var p64 [3][]int64
+				for c := range count {
+					p64[c] = samples[c].integers
+				}
+				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+			}
 		} else {
-			err = transformWavelet53WithPool(ctx, pool, samples.integers, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+			var pf64 [3][]float64
+			for c := range count {
+				pf64[c] = samples[c].floats
+			}
+			err = transformWavelet97ForwardMultiWithPool(ctx, pool, pf64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+		}
+		t.budget.used -= minWavelet
+		if err != nil {
+			return err
 		}
 	} else {
-		err = transformWavelet97WithPool(ctx, pool, samples.floats, samples.bounds.Dx(), samples.bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
-	}
-	t.budget.used -= minWavelet
-	if err != nil {
-		return err
-	}
-	if mask != nil {
-		for _, step := range quant.steps {
-			layout.roi = max(layout.roi, uint8(max(0, quant.guard+step.exponent-1)))
+		for c := range count {
+			layout := &t.layouts[first+c]
+			if samples[c].bounds.Empty() {
+				continue
+			}
+			elemBytes := uint64(8)
+			if samples[c].int32s != nil {
+				elemBytes = 4
+			}
+			minWavelet := uint64(max(samples[c].bounds.Dx(), samples[c].bounds.Dy())*2) * elemBytes
+			if err := t.budget.add(1, minWavelet); err != nil {
+				return err
+			}
+			waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
+			var err error
+			if layout.coding.reversible {
+				if samples[c].int32s != nil {
+					err = transformWavelet53WithPool(ctx, pool, samples[c].int32s, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+				} else {
+					err = transformWavelet53WithPool(ctx, pool, samples[c].integers, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+				}
+			} else {
+				err = transformWavelet97WithPool(ctx, pool, samples[c].floats, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+			}
+			t.budget.used -= minWavelet
+			if err != nil {
+				return err
+			}
 		}
 	}
 	blockCount := 0
-	for _, resolution := range layout.resolutions {
-		for _, precinct := range resolution.precincts {
-			for _, band := range precinct.bands {
-				blockCount += len(band.blocks)
+	for c := range count {
+		layout := &t.layouts[first+c]
+		if samples[c].bounds.Empty() {
+			continue
+		}
+		quant := plan.componentQuantization(first + c)
+		if masks[c] != nil {
+			for _, step := range quant.steps {
+				layout.roi = max(layout.roi, uint8(max(0, quant.guard+step.exponent-1)))
 			}
 		}
+		for _, resolution := range layout.resolutions {
+			for _, precinct := range resolution.precincts {
+				for _, band := range precinct.bands {
+					blockCount += len(band.blocks)
+				}
+			}
+		}
+	}
+	if blockCount == 0 {
+		return nil
 	}
 	if err := t.budget.add(uint64(blockCount), 88); err != nil {
 		return err
@@ -319,98 +391,93 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	var work decodeWork
 	available := t.budget.limit - t.budget.used
 	tasks := make([]encodeBlockTask, 0, blockCount)
-	for level, resolution := range layout.resolutions {
-		low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
-		for _, precinct := range resolution.precincts {
-			for _, band := range precinct.bands {
-				xOffset, yOffset, bandIndex := 0, 0, 0
-				if band.orientation&1 != 0 {
-					xOffset = low.Dx()
-				}
-				if band.orientation&2 != 0 {
-					yOffset = low.Dy()
-				}
-				if level > 0 {
-					bandIndex = 3*(level-1) + int(band.orientation)
-				}
-				step, err := quant.step(bandIndex, layout.coding.levels)
-				if err != nil {
-					return err
-				}
-				scale := quantizationScale(info.Precision, band.orientation, step)
-				distortionWeight := weight * layout.coding.rateWeight(level, band.orientation)
-				if !layout.coding.reversible {
-					distortionWeight *= scale * scale
-				}
-				limit := int64(1) << max(0, band.maxPlanes)
-				for i := range band.blocks {
-					block := &band.blocks[i]
-					need, err := work.addEncode(block.bounds.Dx()*block.bounds.Dy(), available)
+	var strides [3]int
+	var reversibles [3]bool
+	var styles [3]CodeBlockStyle
+	var rois [3]uint8
+	for c := range count {
+		layout := &t.layouts[first+c]
+		if samples[c].bounds.Empty() {
+			continue
+		}
+		strides[c] = layout.bounds.Dx()
+		reversibles[c] = layout.coding.reversible
+		styles[c] = layout.coding.style
+		rois[c] = layout.roi
+		info := plan.info.Components[first+c]
+		quant := plan.componentQuantization(first + c)
+		weight := plan.componentRateWeight(first + c)
+		for level, resolution := range layout.resolutions {
+			low := reduceBounds(layout.bounds, layout.coding.levels-level+1)
+			for _, precinct := range resolution.precincts {
+				for _, band := range precinct.bands {
+					xOffset, yOffset, bandIndex := 0, 0, 0
+					if band.orientation&1 != 0 {
+						xOffset = low.Dx()
+					}
+					if band.orientation&2 != 0 {
+						yOffset = low.Dy()
+					}
+					if level > 0 {
+						bandIndex = 3*(level-1) + int(band.orientation)
+					}
+					step, err := quant.step(bandIndex, layout.coding.levels)
 					if err != nil {
 						return err
 					}
-					tasks = append(tasks, encodeBlockTask{
-						block:            block,
-						bandBounds:       band.bounds,
-						xOffset:          xOffset,
-						yOffset:          yOffset,
-						orientation:      band.orientation,
-						maxPlanes:        band.maxPlanes,
-						scale:            scale,
-						distortionWeight: distortionWeight,
-						limit:            limit,
-						memory:           need,
-					})
+					scale := quantizationScale(info.Precision, band.orientation, step)
+					distortionWeight := weight * layout.coding.rateWeight(level, band.orientation)
+					if !layout.coding.reversible {
+						distortionWeight *= scale * scale
+					}
+					limit := int64(1) << max(0, band.maxPlanes)
+					for i := range band.blocks {
+						block := &band.blocks[i]
+						need, err := work.addEncode(block.bounds.Dx()*block.bounds.Dy(), available)
+						if err != nil {
+							return err
+						}
+						tasks = append(tasks, encodeBlockTask{
+							block:            block,
+							bandBounds:       band.bounds,
+							xOffset:          xOffset,
+							yOffset:          yOffset,
+							orientation:      band.orientation,
+							comp:             uint8(c),
+							maxPlanes:        band.maxPlanes,
+							scale:            scale,
+							distortionWeight: distortionWeight,
+							limit:            limit,
+							memory:           need,
+						})
+					}
 				}
 			}
 		}
 	}
 	results := make([]encodedBlockResult, work.count)
 	needRates := len(t.rates) > 0
-	var budgetMu sync.Mutex
-	chargeOutput := func(encoded encodedBlock, points, prefixes []ratePoint) error {
-		budgetMu.Lock()
-		defer budgetMu.Unlock()
-		if err := t.budget.add(uint64(cap(encoded.segments)), 32); err != nil {
-			return err
-		}
-		for _, segment := range encoded.segments {
-			if err := t.budget.add(uint64(cap(segment.data)), 1); err != nil {
-				return err
-			}
-		}
-		if needRates {
-			if err := t.budget.add(uint64(cap(points)), 24); err != nil {
-				return err
-			}
-			if prefixes != nil {
-				if err := t.budget.add(uint64(cap(prefixes)), 24); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	stride := layout.bounds.Dx()
-	reversible := layout.coding.reversible
-	style := layout.coding.style
-	roi := layout.roi
-	err = work.runTasksWithPool(ctx, pool, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	var outputUsed atomic.Uint64
+	budgetLimit := t.budget.limit
+	budgetBase := t.budget.used
+	outputLimit := budgetLimit - budgetBase
+	err := work.runTasksWithPool(ctx, pool, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
+		c := task.comp
 		var buffer *codeBlock
 		if reuseBlock {
 			buffer = scratch.block
 		}
 		use32 := task.maxPlanes <= 30
-		b, err := reuseCodeBlock(buffer, task.block.bounds.Dx(), task.block.bounds.Dy(), task.orientation, style, use32, Limits{MaxMemoryBytes: task.memory})
+		b, err := reuseCodeBlock(buffer, task.block.bounds.Dx(), task.block.bounds.Dy(), task.orientation, styles[c], use32, Limits{MaxMemoryBytes: task.memory})
 		if err != nil {
 			return err
 		}
-		planes, initBase, initROI, err := loadEncodeBlock(b, samples, mask, stride, task.bandBounds, task.block.bounds, task.xOffset, task.yOffset, reversible, task.scale, task.limit, roi, needRates)
+		planes, initBase, initROI, err := loadEncodeBlock(b, samples[c], masks[c], strides[c], task.bandBounds, task.block.bounds, task.xOffset, task.yOffset, reversibles[c], task.scale, task.limit, rois[c], needRates)
 		if err != nil {
 			return err
 		}
-		encoded, points, err := encodePreparedBlock(wctx, b, planes, initBase, initROI, needRates)
+		encoded, points, err := encodePreparedBlockWithScratch(wctx, b, planes, initBase, initROI, needRates, scratch)
 		if err != nil {
 			return err
 		}
@@ -426,8 +493,41 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 			}
 			points = rateHull(points)
 		}
-		if err := chargeOutput(encoded, points, prefixes); err != nil {
+		delta, err := checkedProduct("layout memory", uint64(cap(encoded.segments)), 32, budgetLimit)
+		if err != nil {
 			return err
+		}
+		for _, segment := range encoded.segments {
+			delta, err = checkTotal("layout memory", delta, uint64(cap(segment.data)), budgetLimit)
+			if err != nil {
+				return err
+			}
+		}
+		if needRates {
+			ptBytes, err := checkedProduct("layout memory", uint64(cap(points)), 24, budgetLimit)
+			if err != nil {
+				return err
+			}
+			delta, err = checkTotal("layout memory", delta, ptBytes, budgetLimit)
+			if err != nil {
+				return err
+			}
+			if prefixes != nil {
+				pfBytes, err := checkedProduct("layout memory", uint64(cap(prefixes)), 24, budgetLimit)
+				if err != nil {
+					return err
+				}
+				delta, err = checkTotal("layout memory", delta, pfBytes, budgetLimit)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if delta > outputLimit {
+			return &LimitError{Resource: "layout memory", Limit: budgetLimit, Required: budgetBase + delta}
+		}
+		if total := outputUsed.Add(delta); total > outputLimit {
+			return &LimitError{Resource: "layout memory", Limit: budgetLimit, Required: budgetBase + total}
 		}
 		results[idx] = encodedBlockResult{index: int(task.block.encodeIndex), encoded: encoded, points: points, prefixes: prefixes}
 		return nil
@@ -435,6 +535,7 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 	if err != nil {
 		return err
 	}
+	t.budget.used += outputUsed.Load()
 	for _, r := range results {
 		t.encoded[r.index] = r.encoded
 		if needRates {
@@ -450,11 +551,14 @@ func (t *tileEncoding) component(ctx context.Context, index int, samples tileSam
 			t.rates[r.index].points = r.points
 		}
 	}
-	if layout.roi != 0 {
-		for _, resolution := range layout.resolutions {
-			for _, precinct := range resolution.precincts {
-				for i := range precinct.bands {
-					precinct.bands[i].maxPlanes += int(layout.roi)
+	for c := range count {
+		layout := &t.layouts[first+c]
+		if layout.roi != 0 {
+			for _, resolution := range layout.resolutions {
+				for _, precinct := range resolution.precincts {
+					for i := range precinct.bands {
+						precinct.bands[i].maxPlanes += int(layout.roi)
+					}
 				}
 			}
 		}
@@ -474,6 +578,9 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 	if b.use32 && mask == nil && shift == 0 {
 		mag32 := b.mag32
 		states := b.states
+		stripes := (blockBounds.Dy() + 3) >> 2
+		clear(b.stripeOr32[:stripes])
+		var orMag uint32
 		if reversible {
 			if samples.int32s != nil {
 				int32s := samples.int32s
@@ -485,29 +592,46 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					sOff := (by>>2)*stripeStride + 4 + (by & 3)
 					srcRow := int32s[srcOff : srcOff+bw]
 					mRow := mag32[dstOff : dstOff+bw]
-					sRow := states[sOff : sOff+(bw-1)*4+1]
+					sRow := states[sOff : sOff+bw*4]
 					_ = mRow[bw-1]
-					_ = sRow[(bw-1)*4]
-					for x, value := range srcRow {
-						if value <= -limit32 || value >= limit32 {
-							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+					_ = sRow[bw*4-1]
+					var rowOr uint32
+					if needRates {
+						for x, value := range srcRow {
+							if value <= -limit32 || value >= limit32 {
+								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+							}
+							if value < 0 {
+								sRow[x*4] = t1Neg
+								value = -value
+							}
+							mag := uint32(value)
+							mRow[x] = mag
+							rowOr |= mag
+							if mag != 0 {
+								d := float64(mag)
+								initBase += d * d
+							}
 						}
-						if value < 0 {
-							sRow[x*4] = t1Neg
-							value = -value
-						}
-						mag := uint32(value)
-						mRow[x] = mag
-						if depth := bits.Len32(mag); depth > planes {
-							planes = depth
-						}
-						if needRates && mag != 0 {
-							d := float64(mag)
-							initBase += d * d
+					} else {
+						for x, value := range srcRow {
+							if value <= -limit32 || value >= limit32 {
+								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+							}
+							if value < 0 {
+								sRow[x*4] = t1Neg
+								value = -value
+							}
+							mag := uint32(value)
+							mRow[x] = mag
+							rowOr |= mag
 						}
 					}
+					b.stripeOr32[(by>>2)&255] |= rowOr
+					orMag |= rowOr
 				}
-				return planes, initBase, 0, nil
+				b.stripeOr32Valid = true
+				return bits.Len32(orMag), initBase, 0, nil
 			}
 			integers := samples.integers
 			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
@@ -517,9 +641,10 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				sOff := (by>>2)*stripeStride + 4 + (by & 3)
 				srcRow := integers[srcOff : srcOff+bw]
 				mRow := mag32[dstOff : dstOff+bw]
-				sRow := states[sOff : sOff+(bw-1)*4+1]
+				sRow := states[sOff : sOff+bw*4]
 				_ = mRow[bw-1]
-				_ = sRow[(bw-1)*4]
+				_ = sRow[bw*4-1]
+				var rowOr uint32
 				for x, value := range srcRow {
 					if value <= -limit || value >= limit {
 						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
@@ -530,18 +655,99 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					}
 					mag := uint32(value)
 					mRow[x] = mag
-					if depth := bits.Len32(mag); depth > planes {
-						planes = depth
-					}
+					rowOr |= mag
 					if needRates && mag != 0 {
 						d := float64(mag)
 						initBase += d * d
 					}
 				}
+				b.stripeOr32[(by>>2)&255] |= rowOr
+				orMag |= rowOr
 			}
-			return planes, initBase, 0, nil
+			b.stripeOr32Valid = true
+			return bits.Len32(orMag), initBase, 0, nil
 		}
 		floats := samples.floats
+		invScale := 1.0 / scale
+		fastInv := scale > 0 && invScale > 0 && !math.IsInf(invScale, 0) && invScale*scale >= 0.999999 && invScale*scale <= 1.000001
+		limitF := float64(limit)
+		deadZone := scale * (1.0 - 1e-5)
+		if fastInv {
+			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+				by := y - blockBounds.Min.Y
+				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
+				dstOff := by * bw
+				sOff := (by>>2)*stripeStride + 4 + (by & 3)
+				srcRow := floats[srcOff : srcOff+bw]
+				mRow := mag32[dstOff : dstOff+bw]
+				sRow := states[sOff : sOff+bw*4]
+				_ = mRow[bw-1]
+				_ = sRow[bw*4-1]
+				var rowOr uint32
+				for x, sv := range srcRow {
+					absSV := math.Abs(sv)
+					if absSV < deadZone {
+						mRow[x] = 0
+						continue
+					}
+					av := absSV * invScale
+					if !(av < limitF) {
+						vExact := sv / scale
+						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
+							return 0, 0, 0, FormatError("quantized coefficient range")
+						}
+						value := int64(vExact)
+						if value <= -limit || value >= limit {
+							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+						}
+						if value < 0 {
+							sRow[x*4] = t1Neg
+							value = -value
+						}
+						mag := uint32(value)
+						mRow[x] = mag
+						rowOr |= mag
+						if needRates && mag != 0 {
+							d := float64(mag)
+							initBase += d * d
+						}
+						continue
+					}
+					mag := uint32(av)
+					if mag == 0 || math.Abs((av-float64(mag))-0.5) >= 0.5-1e-5 {
+						vExact := sv / scale
+						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
+							return 0, 0, 0, FormatError("quantized coefficient range")
+						}
+						value := int64(vExact)
+						if value <= -limit || value >= limit {
+							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+						}
+						if value < 0 {
+							value = -value
+						}
+						mag = uint32(value)
+						if mag == 0 {
+							mRow[x] = 0
+							continue
+						}
+					}
+					if sv < 0 {
+						sRow[x*4] = t1Neg
+					}
+					mRow[x] = mag
+					rowOr |= mag
+					if needRates {
+						d := float64(mag)
+						initBase += d * d
+					}
+				}
+				b.stripeOr32[(by>>2)&255] |= rowOr
+				orMag |= rowOr
+			}
+			b.stripeOr32Valid = true
+			return bits.Len32(orMag), initBase, 0, nil
+		}
 		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
 			by := y - blockBounds.Min.Y
 			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
@@ -549,9 +755,10 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			sOff := (by>>2)*stripeStride + 4 + (by & 3)
 			srcRow := floats[srcOff : srcOff+bw]
 			mRow := mag32[dstOff : dstOff+bw]
-			sRow := states[sOff : sOff+(bw-1)*4+1]
+			sRow := states[sOff : sOff+bw*4]
 			_ = mRow[bw-1]
-			_ = sRow[(bw-1)*4]
+			_ = sRow[bw*4-1]
+			var rowOr uint32
 			for x, sv := range srcRow {
 				v := sv / scale
 				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
@@ -567,16 +774,17 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 				}
 				mag := uint32(value)
 				mRow[x] = mag
-				if depth := bits.Len32(mag); depth > planes {
-					planes = depth
-				}
+				rowOr |= mag
 				if needRates && mag != 0 {
 					d := float64(mag)
 					initBase += d * d
 				}
 			}
+			b.stripeOr32[(by>>2)&255] |= rowOr
+			orMag |= rowOr
 		}
-		return planes, initBase, 0, nil
+		b.stripeOr32Valid = true
+		return bits.Len32(orMag), initBase, 0, nil
 	}
 	for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
 		by := y - blockBounds.Min.Y

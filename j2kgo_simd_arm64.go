@@ -111,6 +111,16 @@ func lift97InterleaveF64NEON(dst, hi, loA, loB *float64, n, hiFirst int, factor 
 //go:noescape
 func deinterleaveScaleF64NEON(evenDst, oddDst, src *float64, n int, evenScale, oddScale float64)
 
+// deinterleaveF64NEON 使用ARM64 NEON处理2对齐对数的float64交错行拆分
+//
+//go:noescape
+func deinterleaveF64NEON(evenDst, oddDst, src *float64, n int)
+
+// collectSigNegU16NEON 使用ARM64 NEON扫描最多256个状态字并收集显著样本下标与符号位
+//
+//go:noescape
+func collectSigNegU16NEON(states *uint16, n int, out *uint16) int
+
 // rctInverseI32NEON 使用ARM64 NEON处理4对齐长度的int32 RCT逆变换
 //
 //go:noescape
@@ -625,6 +635,26 @@ func simdDeinterleaveScaleF64(evenDst, oddDst, src []float64, evenScale, oddScal
 	deinterleaveScaleF64Generic(evenDst, oddDst, src, evenScale, oddScale)
 }
 
+// simdDeinterleaveF64 通过ARM64 NEON将交错float64行拆分为偶位与奇位切片
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func simdDeinterleaveF64(evenDst, oddDst, src []float64) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	if n >= 2 {
+		n2 := n &^ 1
+		deinterleaveF64NEON(&evenDst[0], &oddDst[0], &src[0], n2)
+		if n2 < n {
+			deinterleaveF64Generic(evenDst[n2:], oddDst[n2:], src[n2*2:])
+		}
+		return
+	}
+	deinterleaveF64Generic(evenDst, oddDst, src)
+}
+
 // simdRCTInverseI32 通过ARM64 NEON执行int32可逆分量逆变换，不足4元素部分回退纯Go
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdRCTInverseI32(y, cb, cr []int32) {
@@ -1105,4 +1135,19 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 		return
 	}
 	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdCollectSigNegU16 通过ARM64 NEON扫描最多256个状态字并收集显著样本下标与符号位
+// 入参: states 条带状态字切片, out 目标打包输出切片
+// 返回: int 收集到的显著样本数
+func simdCollectSigNegU16(states, out []uint16) int {
+	n := len(states)
+	if n == 0 {
+		return 0
+	}
+	_ = out[n-1]
+	if n >= 8 {
+		return collectSigNegU16NEON(&states[0], n, &out[0])
+	}
+	return collectSigNegU16Generic(states, out)
 }

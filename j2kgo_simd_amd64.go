@@ -118,6 +118,16 @@ func lift97InterleaveF64AVX2(dst, hi, loA, loB *float64, n, hiFirst int, factor 
 //go:noescape
 func deinterleaveScaleF64AVX2(evenDst, oddDst, src *float64, n int, evenScale, oddScale float64)
 
+// collectSigNegU16AVX2 使用AVX2扫描最多256个状态字并收集显著样本下标与符号位
+//
+//go:noescape
+func collectSigNegU16AVX2(states *uint16, n int, out *uint16) int
+
+// deinterleaveF64AVX2 使用AVX2处理4对齐对数的float64交错行拆分
+//
+//go:noescape
+func deinterleaveF64AVX2(evenDst, oddDst, src *float64, n int)
+
 // rctInverseI32AVX2 使用AVX2处理8对齐长度的int32 RCT逆变换
 //
 //go:noescape
@@ -632,6 +642,26 @@ func simdDeinterleaveScaleF64(evenDst, oddDst, src []float64, evenScale, oddScal
 	deinterleaveScaleF64Generic(evenDst, oddDst, src, evenScale, oddScale)
 }
 
+// simdDeinterleaveF64 优先通过AVX2将交错float64行拆分为偶位与奇位切片
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func simdDeinterleaveF64(evenDst, oddDst, src []float64) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		deinterleaveF64AVX2(&evenDst[0], &oddDst[0], &src[0], n4)
+		if n4 < n {
+			deinterleaveF64Generic(evenDst[n4:], oddDst[n4:], src[n4*2:])
+		}
+		return
+	}
+	deinterleaveF64Generic(evenDst, oddDst, src)
+}
+
 // simdRCTInverseI32 优先通过AVX2执行int32可逆分量逆变换，不足8元素部分回退纯Go
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdRCTInverseI32(y, cb, cr []int32) {
@@ -1112,4 +1142,19 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 		return
 	}
 	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdCollectSigNegU16 优先通过AVX2扫描最多256个状态字并收集显著样本下标与符号位
+// 入参: states 条带状态字切片, out 目标打包输出切片
+// 返回: int 收集到的显著样本数
+func simdCollectSigNegU16(states, out []uint16) int {
+	n := len(states)
+	if n == 0 {
+		return 0
+	}
+	_ = out[n-1]
+	if simdHasAVX2 && n >= 16 {
+		return collectSigNegU16AVX2(&states[0], n, &out[0])
+	}
+	return collectSigNegU16Generic(states, out)
 }

@@ -347,6 +347,21 @@ func deinterleaveScaleF64Generic(evenDst, oddDst, src []float64, evenScale, oddS
 	}
 }
 
+// deinterleaveF64Generic 纯Go将交错float64行拆分为偶位与奇位切片
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func deinterleaveF64Generic(evenDst, oddDst, src []float64) {
+	n := len(evenDst)
+	if n == 0 {
+		return
+	}
+	_ = oddDst[n-1]
+	_ = src[n*2-1]
+	for i := range n {
+		evenDst[i] = src[2*i]
+		oddDst[i] = src[2*i+1]
+	}
+}
+
 // rctInverseI32Generic 纯Go执行int32可逆分量逆变换
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func rctInverseI32Generic(y, cb, cr []int32) {
@@ -958,4 +973,23 @@ func packRGBAU8ToRGBAGeneric(dst, r, g, b, a []byte) {
 	for ; x < n; x++ {
 		binary.LittleEndian.PutUint32(dst[x*4:], uint32(r[x])|uint32(g[x])<<8|uint32(b[x])<<16|uint32(a[x])<<24)
 	}
+}
+
+// collectSigNegU16Generic 纯Go扫描最多256个状态字并收集显著样本下标与符号位
+// 入参: states 条带状态字切片, out 目标打包输出切片
+// 返回: int 收集到的显著样本数
+func collectSigNegU16Generic(states, out []uint16) int {
+	n := len(states)
+	if n == 0 {
+		return 0
+	}
+	_ = out[n-1]
+	count := 0
+	for i, st := range states {
+		if st&t1Sig != 0 {
+			out[count] = uint16(i) | ((st & t1Neg) << 2)
+			count++
+		}
+	}
+	return count
 }

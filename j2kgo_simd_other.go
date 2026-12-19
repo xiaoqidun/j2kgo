@@ -130,6 +130,12 @@ func simdDeinterleaveScaleF64(evenDst, oddDst, src []float64, evenScale, oddScal
 	deinterleaveScaleF64Generic(evenDst, oddDst, src, evenScale, oddScale)
 }
 
+// simdDeinterleaveF64 在非SIMD平台回退至纯Go实现
+// 入参: evenDst 偶位输出, oddDst 奇位输出, src 交错输入
+func simdDeinterleaveF64(evenDst, oddDst, src []float64) {
+	deinterleaveF64Generic(evenDst, oddDst, src)
+}
+
 // simdRCTInverseI32 在非SIMD平台回退至纯Go实现
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdRCTInverseI32(y, cb, cr []int32) {
@@ -266,4 +272,11 @@ func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
 // 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行, a 透明通道行
 func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
+}
+
+// simdCollectSigNegU16 在非SIMD平台回退至纯Go实现
+// 入参: states 条带状态字切片, out 目标打包输出切片
+// 返回: int 收集到的显著样本数
+func simdCollectSigNegU16(states, out []uint16) int {
+	return collectSigNegU16Generic(states, out)
 }

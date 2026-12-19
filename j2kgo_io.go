@@ -142,11 +142,12 @@ type codestreamWriter struct {
 	markerBuffer  [16]byte
 }
 
-// blockScratch 保存单个工作Goroutine复用的码块缓冲与码字切片
+// blockScratch 保存单个工作Goroutine复用的码块缓冲、码字切片与MQ编码输出缓冲
 type blockScratch struct {
 	block       *codeBlock
 	codewordBuf []byte
 	segmentsBuf []blockSegment
+	mqBuf       []byte
 }
 
 // blockTask 保存单个待解码码块的平坦任务参数，避免每码块分配闭包
@@ -1388,6 +1389,11 @@ func releaseBlockScratch(s *blockScratch) {
 		s.codewordBuf = nil
 	} else {
 		s.codewordBuf = s.codewordBuf[:0]
+	}
+	if cap(s.mqBuf) > 65536 {
+		s.mqBuf = nil
+	} else {
+		s.mqBuf = s.mqBuf[:0]
 	}
 	if s.block != nil {
 		if cap(s.block.mag32) != 4096 {
