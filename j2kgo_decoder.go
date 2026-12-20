@@ -2305,6 +2305,30 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 	}
 	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
 	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
+	if decoded.useColStates {
+		if reversible {
+			if result.int32s != nil {
+				if decoded.use32 {
+					storeBlockCoefficientsI32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
+					return
+				}
+				storeBlockCoefficientsI32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
+				return
+			}
+			storeBlockCoefficientsI64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.integers)
+			return
+		}
+		if result.float32s != nil {
+			if decoded.use32 {
+				storeBlockCoefficientsF32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
+				return
+			}
+			storeBlockCoefficientsF32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
+			return
+		}
+		storeBlockCoefficientsF64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
+		return
+	}
 	if reversible {
 		if result.int32s != nil {
 			if decoded.use32 {
@@ -2326,6 +2350,404 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 		return
 	}
 	storeBlockCoefficientsF64(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
+}
+
+// storeBlockCoefficientsI32U32Col 直读列打包状态并将32位幅度无损系数写回int32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
+	colStates, mag32, lowest := decoded.colStates, decoded.mag32, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	var midBit32 uint32
+	if uniformLow && decoded.commonLow > 0 {
+		midBit32 = uint32(1) << (decoded.commonLow - 1)
+	}
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			if uniformLow {
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						if v := mag32[mOff[r]+cx]; v != 0 {
+							val := int32(v | midBit32)
+							neg := -int32((negBits >> uint(r)) & 1)
+							dst[dOff[r]+cx] = (val ^ neg) - neg
+						}
+					}
+				}
+				continue
+			}
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag32[mi]; v != 0 {
+						if low := lowest[mi]; low > 0 {
+							v |= uint32(1) << (low - 1)
+						}
+						val := int32(v)
+						neg := -int32((negBits >> uint(r)) & 1)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsI32U64Col 直读列打包状态并将64位幅度无损系数写回int32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
+	colStates, mag64, lowest := decoded.colStates, decoded.magnitude, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	var midBit64 uint64
+	if uniformLow && decoded.commonLow > 0 {
+		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	}
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lowest[mi]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int32(v)
+						neg := -int32((negBits >> uint(r)) & 1)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsI64Col 直读列打包状态并将无损系数写回int64瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
+func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int64) {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	var midBit64 uint64
+	if uniformLow && decoded.commonLow > 0 {
+		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	}
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
+						if v := uint64(mag32[mi]); v != 0 {
+							if uniformLow {
+								v |= midBit64
+							} else if low := lowest[mi]; low > 0 {
+								v |= uint64(1) << (low - 1)
+							}
+							val := int64(v)
+							neg := -int64((negBits >> uint(r)) & 1)
+							dst[dOff[r]+cx] = (val ^ neg) - neg
+						}
+					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						if uniformLow {
+							v |= midBit64
+						} else if low := lowest[mi]; low > 0 {
+							v |= uint64(1) << (low - 1)
+						}
+						val := int64(v)
+						neg := -int64((negBits >> uint(r)) & 1)
+						dst[dOff[r]+cx] = (val ^ neg) - neg
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF32U32Col 直读列打包状态并将32位幅度反量化系数写回float32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
+	colStates, mag32, lowest := decoded.colStates, decoded.mag32, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			if uniformLow {
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						if v := mag32[mOff[r]+cx]; v != 0 {
+							val := float32((float64(v) + commonHalf) * scale)
+							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+						}
+					}
+				}
+				continue
+			}
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag32[mi]; v != 0 {
+						val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
+						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF32U64Col 直读列打包状态并将64位幅度反量化系数写回float32瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
+	colStates, mag64, lowest := decoded.colStates, decoded.magnitude, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lowest[mi]]
+						}
+						val := float32((float64(v) + half) * scale)
+						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+					}
+				}
+			}
+		}
+	}
+}
+
+// storeBlockCoefficientsF64Col 直读列打包状态并将反量化系数写回float64瓦片缓冲
+// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
+func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float64) {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
+	uniformLow := decoded.uniformLow
+	commonHalf := halfExpTable[decoded.commonLow]
+	rowWords := (bh + 63) >> 6
+	for word := range rowWords {
+		wMask := decoded.rowSig[word]
+		for wMask != 0 {
+			nibble := bits.TrailingZeros64(wMask) >> 2
+			wMask &^= uint64(0xf) << (nibble << 2)
+			sIdx := word<<4 + nibble
+			y := sIdx << 2
+			if y >= bh {
+				break
+			}
+			rem := min(4, bh-y)
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
+			src0 := y * bw
+			dst0 := (dstBaseY+y)*stride + dstBaseX
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							half := commonHalf
+							if !uniformLow {
+								half = halfExpTable[lowest[mi]]
+							}
+							val := (float64(v) + half) * scale
+							dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+						}
+					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
+					if v := mag64[mi]; v != 0 {
+						half := commonHalf
+						if !uniformLow {
+							half = halfExpTable[lowest[mi]]
+						}
+						val := (float64(v) + half) * scale
+						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+					}
+				}
+			}
+		}
+	}
 }
 
 // storeBlockCoefficientsI32U32 按4行条带SIMD收集显著状态字并将32位幅度无损系数写回int32瓦片缓冲

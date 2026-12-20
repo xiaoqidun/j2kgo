@@ -1420,7 +1420,7 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 	switch any(zero).(type) {
 	case int32:
 		buf := acquireInt32Slice(n, true)
-		if !fillCachedBlockI32(decoded, bw, bh, buf) {
+		if !fillCachedBlockI32Col(decoded, bw, bh, buf) {
 			releaseInt32Slice(buf)
 			entry.allZero = true
 			return entry
@@ -1429,7 +1429,7 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 		entry.bytes = uint64(cap(buf)) * 4
 	case int64:
 		buf := acquireInt64Slice(n, true)
-		if !fillCachedBlockI64(decoded, bw, bh, buf) {
+		if !fillCachedBlockI64Col(decoded, bw, bh, buf) {
 			releaseInt64Slice(buf)
 			entry.allZero = true
 			return entry
@@ -1438,7 +1438,7 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 		entry.bytes = uint64(cap(buf)) * 8
 	case float32:
 		buf := acquireFloat32Slice(n, true)
-		if !fillCachedBlockF32(decoded, bw, bh, scale, buf) {
+		if !fillCachedBlockF32Col(decoded, bw, bh, scale, buf) {
 			releaseFloat32Slice(buf)
 			entry.allZero = true
 			return entry
@@ -1447,7 +1447,7 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 		entry.bytes = uint64(cap(buf)) * 4
 	default:
 		buf := acquireFloat64Slice(n, true)
-		if !fillCachedBlockF64(decoded, bw, bh, scale, buf) {
+		if !fillCachedBlockF64Col(decoded, bw, bh, scale, buf) {
 			releaseFloat64Slice(buf)
 			entry.allZero = true
 			return entry
@@ -1458,12 +1458,12 @@ func buildCachedBlock[T waveletSample](decoded *codeBlock, level int, scale floa
 	return entry
 }
 
-// fillCachedBlockI32 按4行条带SIMD收集显著系数并填充int32码块快照
+// fillCachedBlockI32Col 直读列打包状态并填充int32码块快照
 // 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dst 目标快照切片
 // 返回: bool 是否写入非零系数
-func fillCachedBlockI32(decoded *codeBlock, bw, bh int, dst []int32) bool {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
+func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
 	var midBit64 uint64
 	if uniformLow && decoded.commonLow > 0 {
@@ -1471,7 +1471,6 @@ func fillCachedBlockI32(decoded *codeBlock, bw, bh int, dst []int32) bool {
 	}
 	midBit32 := uint32(midBit64)
 	nonZero := false
-	var hits [256]uint16
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1484,56 +1483,68 @@ func fillCachedBlockI32(decoded *codeBlock, bw, bh int, dst []int32) bool {
 				break
 			}
 			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
 			src0 := y * bw
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					if uniformLow && rem == 4 {
-						for _, h := range hits[:n] {
-							mi := mOff[h&3] + int(h&0xff)>>2
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				if uniformLow {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
+							continue
+						}
+						negBits := col >> 9
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							mi := mOff[r] + cx
 							if v := mag32[mi]; v != 0 {
 								val := int32(v | midBit32)
-								neg := -int32(h >> 15)
+								neg := -int32((negBits >> uint(r)) & 1)
 								dst[mi] = (val ^ neg) - neg
 								nonZero = true
 							}
 						}
+					}
+					continue
+				}
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
 						continue
 					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						mi := mOff[r] + int(h&0xff)>>2
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
 						if v := mag32[mi]; v != 0 {
-							if uniformLow {
-								v |= midBit32
-							} else if low := lowest[mi]; low > 0 {
+							if low := lowest[mi]; low > 0 {
 								v |= uint32(1) << (low - 1)
 							}
 							val := int32(v)
-							neg := -int32(h >> 15)
+							neg := -int32((negBits >> uint(r)) & 1)
 							dst[mi] = (val ^ neg) - neg
 							nonZero = true
 						}
 					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
 					continue
 				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					mi := mOff[r] + int(h&0xff)>>2
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -1541,7 +1552,7 @@ func fillCachedBlockI32(decoded *codeBlock, bw, bh int, dst []int32) bool {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int32(v)
-						neg := -int32(h >> 15)
+						neg := -int32((negBits >> uint(r)) & 1)
 						dst[mi] = (val ^ neg) - neg
 						nonZero = true
 					}
@@ -1552,19 +1563,18 @@ func fillCachedBlockI32(decoded *codeBlock, bw, bh int, dst []int32) bool {
 	return nonZero
 }
 
-// fillCachedBlockI64 按4行条带SIMD收集显著系数并填充int64码块快照
+// fillCachedBlockI64Col 直读列打包状态并填充int64码块快照
 // 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dst 目标快照切片
 // 返回: bool 是否写入非零系数
-func fillCachedBlockI64(decoded *codeBlock, bw, bh int, dst []int64) bool {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
+func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
 	var midBit64 uint64
 	if uniformLow && decoded.commonLow > 0 {
 		midBit64 = uint64(1) << (decoded.commonLow - 1)
 	}
 	nonZero := false
-	var hits [256]uint16
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1577,23 +1587,23 @@ func fillCachedBlockI64(decoded *codeBlock, bw, bh int, dst []int64) bool {
 				break
 			}
 			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
 			src0 := y * bw
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						mi := mOff[r] + int(h&0xff)>>2
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
 						if v := uint64(mag32[mi]); v != 0 {
 							if uniformLow {
 								v |= midBit64
@@ -1601,20 +1611,25 @@ func fillCachedBlockI64(decoded *codeBlock, bw, bh int, dst []int64) bool {
 								v |= uint64(1) << (low - 1)
 							}
 							val := int64(v)
-							neg := -int64(h >> 15)
+							neg := -int64((negBits >> uint(r)) & 1)
 							dst[mi] = (val ^ neg) - neg
 							nonZero = true
 						}
 					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
 					continue
 				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					mi := mOff[r] + int(h&0xff)>>2
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -1622,7 +1637,7 @@ func fillCachedBlockI64(decoded *codeBlock, bw, bh int, dst []int64) bool {
 							v |= uint64(1) << (low - 1)
 						}
 						val := int64(v)
-						neg := -int64(h >> 15)
+						neg := -int64((negBits >> uint(r)) & 1)
 						dst[mi] = (val ^ neg) - neg
 						nonZero = true
 					}
@@ -1633,16 +1648,15 @@ func fillCachedBlockI64(decoded *codeBlock, bw, bh int, dst []int64) bool {
 	return nonZero
 }
 
-// fillCachedBlockF32 按4行条带SIMD收集显著系数并填充float32码块快照
+// fillCachedBlockF32Col 直读列打包状态并填充float32码块快照
 // 入参: decoded 已解码码块, bw 码块宽, bh 码块高, scale 量化步长, dst 目标快照切片
 // 返回: bool 是否写入非零系数
-func fillCachedBlockF32(decoded *codeBlock, bw, bh int, scale float64, dst []float32) bool {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
+func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []float32) bool {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
 	commonHalf := halfExpTable[decoded.commonLow]
 	nonZero := false
-	var hits [256]uint16
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1655,60 +1669,70 @@ func fillCachedBlockF32(decoded *codeBlock, bw, bh int, scale float64, dst []flo
 				break
 			}
 			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
 			src0 := y * bw
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					if uniformLow && rem == 4 {
-						for _, h := range hits[:n] {
-							mi := mOff[h&3] + int(h&0xff)>>2
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				if uniformLow {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
+							continue
+						}
+						negBits := col >> 9
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							mi := mOff[r] + cx
 							if v := mag32[mi]; v != 0 {
 								val := float32((float64(v) + commonHalf) * scale)
-								dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+								dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 								nonZero = true
 							}
 						}
-						continue
-					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						mi := mOff[r] + int(h&0xff)>>2
-						if v := mag32[mi]; v != 0 {
-							half := commonHalf
-							if !uniformLow {
-								half = halfExpTable[lowest[mi]]
-							}
-							val := float32((float64(v) + half) * scale)
-							dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-							nonZero = true
-						}
 					}
 					continue
 				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
 						continue
 					}
-					mi := mOff[r] + int(h&0xff)>>2
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
+							dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+							nonZero = true
+						}
+					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
 						}
 						val := float32((float64(v) + half) * scale)
-						dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
+						dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 						nonZero = true
 					}
 				}
@@ -1718,16 +1742,15 @@ func fillCachedBlockF32(decoded *codeBlock, bw, bh int, scale float64, dst []flo
 	return nonZero
 }
 
-// fillCachedBlockF64 按4行条带SIMD收集显著系数并填充float64码块快照
+// fillCachedBlockF64Col 直读列打包状态并填充float64码块快照
 // 入参: decoded 已解码码块, bw 码块宽, bh 码块高, scale 量化步长, dst 目标快照切片
 // 返回: bool 是否写入非零系数
-func fillCachedBlockF64(decoded *codeBlock, bw, bh int, scale float64, dst []float64) bool {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
+func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []float64) bool {
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
 	commonHalf := halfExpTable[decoded.commonLow]
 	nonZero := false
-	var hits [256]uint16
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1740,60 +1763,70 @@ func fillCachedBlockF64(decoded *codeBlock, bw, bh int, scale float64, dst []flo
 				break
 			}
 			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
+			rowMask := uint32((1 << uint(rem)) - 1)
+			sBase := sIdx*colStride + 1
+			cols := colStates[sBase : sBase+bw]
 			src0 := y * bw
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					if uniformLow && rem == 4 {
-						for _, h := range hits[:n] {
-							mi := mOff[h&3] + int(h&0xff)>>2
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				if uniformLow {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
+							continue
+						}
+						negBits := col >> 9
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							mi := mOff[r] + cx
 							if v := mag32[mi]; v != 0 {
 								val := (float64(v) + commonHalf) * scale
-								dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
+								dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 								nonZero = true
 							}
 						}
-						continue
-					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						mi := mOff[r] + int(h&0xff)>>2
-						if v := mag32[mi]; v != 0 {
-							half := commonHalf
-							if !uniformLow {
-								half = halfExpTable[lowest[mi]]
-							}
-							val := (float64(v) + half) * scale
-							dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
-							nonZero = true
-						}
 					}
 					continue
 				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
 						continue
 					}
-					mi := mOff[r] + int(h&0xff)>>2
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							val := (float64(v) + halfExpTable[lowest[mi]]) * scale
+							dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+							nonZero = true
+						}
+					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
+					mi := mOff[r] + cx
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
 						}
 						val := (float64(v) + half) * scale
-						dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
+						dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 						nonZero = true
 					}
 				}
@@ -1933,23 +1966,26 @@ func copyCachedWindowBlock[T waveletSample](entry *cachedBlock, blockBounds, int
 	}
 }
 
-// storeWindowBlockCoefficients 按4行条带SIMD收集显著状态字并将交集码块系数写回窗口样本缓冲
+// storeWindowBlockCoefficients 直读列打包状态将码块交集内显著系数直接写入窗口样本缓冲
 // 入参: decoded 已解码码块, blockBounds 码块边界, intersection 交集区域, level 分辨率级, orientation 子带方向, window 重建窗口, reversible 是否可逆变换, scale 量化步长, data 目标窗口缓冲
 func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBounds, intersection image.Rectangle, level int, orientation bandOrientation, window image.Rectangle, reversible bool, scale float64, data []T) {
-	if !decoded.hasSig {
+	if !decoded.hasSig || intersection.Dx() == 0 {
 		return
 	}
+	storeWindowBlockCoefficientsCol(decoded, blockBounds, intersection, level, orientation, window, reversible, scale, data)
+}
+
+// storeWindowBlockCoefficientsCol 直读列打包状态将码块交集内显著系数直接写入窗口缓冲
+// 入参: decoded 已解码码块, blockBounds 码块边界, intersection 交集区域, level 目标分辨率级, orientation 子带方向, window 窗口边界, reversible 是否可逆变换, scale 量化步长, data 目标窗口样本切片
+func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockBounds, intersection image.Rectangle, level int, orientation bandOrientation, window image.Rectangle, reversible bool, scale float64, data []T) {
 	count := intersection.Dx()
-	if count == 0 {
-		return
-	}
 	bw := blockBounds.Dx()
 	winW := window.Dx()
 	xShift := intersection.Min.X - blockBounds.Min.X
 	yStart := intersection.Min.Y - blockBounds.Min.Y
 	yEnd := intersection.Max.Y - blockBounds.Min.Y
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
+	colStates, lowest := decoded.colStates, decoded.lowest
+	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
 	commonLow := decoded.commonLow
 	ox := int(orientation & 1)
@@ -1962,7 +1998,6 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 		rowStep = winW * 2
 		dstBaseX = intersection.Min.X*2 + ox - window.Min.X
 	}
-	var hits [256]uint16
 	firstWord, lastWord := yStart>>6, (yEnd-1)>>6
 	if reversible {
 		var midBit64 uint64
@@ -1985,8 +2020,9 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				}
 				rLo := max(0, yStart-by)
 				rHi := min(4, yEnd-by)
-				full := rLo == 0 && rHi == 4
-				sBase := sIdx*stripeStride + (xShift+1)*4
+				rowMask := ((uint32(1) << uint(rHi)) - 1) &^ ((uint32(1) << uint(rLo)) - 1)
+				sBase := sIdx*colStride + xShift + 1
+				cols := colStates[sBase : sBase+count]
 				var dRowBase int
 				if level > 0 {
 					dRowBase = ((blockBounds.Min.Y+by)*2+oy-window.Min.Y)*winW + dstBaseX
@@ -1994,56 +2030,61 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 					dRowBase = (blockBounds.Min.Y+by-window.Min.Y)*winW + dstBaseX
 				}
 				src0 := by*bw + xShift
-				for x0 := 0; x0 < count; x0 += 64 {
-					chunk := min(64, count-x0)
-					n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-					if n == 0 {
-						continue
-					}
-					mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-					dx0 := dRowBase + x0<<stepShift
-					dOff := [4]int{dx0, dx0 + rowStep, dx0 + rowStep*2, dx0 + rowStep*3}
-					if decoded.use32 {
-						mag32 := decoded.mag32
-						if uniformLow && full {
-							for _, h := range hits[:n] {
-								cx := int(h&0xff) >> 2
-								r := int(h & 3)
+				mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+				dOff := [4]int{dRowBase, dRowBase + rowStep, dRowBase + rowStep*2, dRowBase + rowStep*3}
+				if decoded.use32 {
+					mag32 := decoded.mag32
+					if uniformLow {
+						for cx, col := range cols {
+							sig := (col >> 1) & rowMask
+							if sig == 0 {
+								continue
+							}
+							negBits := col >> 9
+							for sig != 0 {
+								r := bits.TrailingZeros32(sig)
+								sig &= sig - 1
 								if v := mag32[mOff[r]+cx]; v != 0 {
 									val := int64(v | midBit32)
-									neg := -int64(h >> 15)
+									neg := -int64((negBits >> uint(r)) & 1)
 									data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
 								}
 							}
-							continue
-						}
-						for _, h := range hits[:n] {
-							r := int(h & 3)
-							if r < rLo || r >= rHi {
-								continue
-							}
-							cx := int(h&0xff) >> 2
-							mi := mOff[r] + cx
-							if v := mag32[mi]; v != 0 {
-								if uniformLow {
-									v |= midBit32
-								} else if low := lowest[mi]; low > 0 {
-									v |= uint32(1) << (low - 1)
-								}
-								val := int64(v)
-								neg := -int64(h >> 15)
-								data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
-							}
 						}
 						continue
 					}
-					mag64 := decoded.magnitude
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r < rLo || r >= rHi {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
 							continue
 						}
-						cx := int(h&0xff) >> 2
+						negBits := col >> 9
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							mi := mOff[r] + cx
+							if v := mag32[mi]; v != 0 {
+								if low := lowest[mi]; low > 0 {
+									v |= uint32(1) << (low - 1)
+								}
+								val := int64(v)
+								neg := -int64((negBits >> uint(r)) & 1)
+								data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
+							}
+						}
+					}
+					continue
+				}
+				mag64 := decoded.magnitude
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
+						continue
+					}
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
 						mi := mOff[r] + cx
 						if v := mag64[mi]; v != 0 {
 							if uniformLow {
@@ -2052,7 +2093,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 								v |= uint64(1) << (low - 1)
 							}
 							val := int64(v)
-							neg := -int64(h >> 15)
+							neg := -int64((negBits >> uint(r)) & 1)
 							data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
 						}
 					}
@@ -2077,8 +2118,9 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 			}
 			rLo := max(0, yStart-by)
 			rHi := min(4, yEnd-by)
-			full := rLo == 0 && rHi == 4
-			sBase := sIdx*stripeStride + (xShift+1)*4
+			rowMask := ((uint32(1) << uint(rHi)) - 1) &^ ((uint32(1) << uint(rLo)) - 1)
+			sBase := sIdx*colStride + xShift + 1
+			cols := colStates[sBase : sBase+count]
 			var dRowBase int
 			if level > 0 {
 				dRowBase = ((blockBounds.Min.Y+by)*2+oy-window.Min.Y)*winW + dstBaseX
@@ -2086,53 +2128,56 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 				dRowBase = (blockBounds.Min.Y+by-window.Min.Y)*winW + dstBaseX
 			}
 			src0 := by*bw + xShift
-			for x0 := 0; x0 < count; x0 += 64 {
-				chunk := min(64, count-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dx0 := dRowBase + x0<<stepShift
-				dOff := [4]int{dx0, dx0 + rowStep, dx0 + rowStep*2, dx0 + rowStep*3}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					if uniformLow && full {
-						for _, h := range hits[:n] {
-							cx := int(h&0xff) >> 2
-							r := int(h & 3)
-							if v := mag32[mOff[r]+cx]; v != 0 {
-								val := (float64(v) + commonHalf) * scale
-								data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48)))
-							}
-						}
-						continue
-					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r < rLo || r >= rHi {
+			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			dOff := [4]int{dRowBase, dRowBase + rowStep, dRowBase + rowStep*2, dRowBase + rowStep*3}
+			if decoded.use32 {
+				mag32 := decoded.mag32
+				if uniformLow {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
 							continue
 						}
-						cx := int(h&0xff) >> 2
-						mi := mOff[r] + cx
-						if v := mag32[mi]; v != 0 {
-							half := commonHalf
-							if !uniformLow {
-								half = halfExpTable[lowest[mi]]
+						negBits := col >> 9
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							if v := mag32[mOff[r]+cx]; v != 0 {
+								val := (float64(v) + commonHalf) * scale
+								data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
 							}
-							val := (float64(v) + half) * scale
-							data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48)))
 						}
 					}
 					continue
 				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r < rLo || r >= rHi {
+				for cx, col := range cols {
+					sig := (col >> 1) & rowMask
+					if sig == 0 {
 						continue
 					}
-					cx := int(h&0xff) >> 2
+					negBits := col >> 9
+					for sig != 0 {
+						r := bits.TrailingZeros32(sig)
+						sig &= sig - 1
+						mi := mOff[r] + cx
+						if v := mag32[mi]; v != 0 {
+							val := (float64(v) + halfExpTable[lowest[mi]]) * scale
+							data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
+						}
+					}
+				}
+				continue
+			}
+			mag64 := decoded.magnitude
+			for cx, col := range cols {
+				sig := (col >> 1) & rowMask
+				if sig == 0 {
+					continue
+				}
+				negBits := col >> 9
+				for sig != 0 {
+					r := bits.TrailingZeros32(sig)
+					sig &= sig - 1
 					mi := mOff[r] + cx
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
@@ -2140,7 +2185,7 @@ func storeWindowBlockCoefficients[T waveletSample](decoded *codeBlock, blockBoun
 							half = halfExpTable[lowest[mi]]
 						}
 						val := (float64(v) + half) * scale
-						data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48)))
+						data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
 					}
 				}
 			}

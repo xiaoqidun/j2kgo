@@ -1367,7 +1367,7 @@ func acquireBlockScratch(blockSize int) *blockScratch {
 	}
 	if blockSize > 0 && blockSize <= 4096 {
 		if s.block == nil || cap(s.block.mag32) < 4096 {
-			s.block = newBlockBuffer(4096)
+			s.block = newScratchBlockBuffer(4096)
 		}
 	}
 	return s

@@ -20,10 +20,11 @@ import (
 	"math/bits"
 )
 
-// mqUniformQe与mqUniformQe48为cx=18等概率上下文的恒定概率估计值及其48位对齐形式
+// mqUniformQe与mqDefaultAShifted等为MQ算术编解码的核心对齐常量
 const (
-	mqUniformQe   uint32 = 0x5601
-	mqUniformQe48 uint64 = uint64(0x5601) << 48
+	mqUniformQe        uint32 = 0x5601
+	mqDefaultAShifted  uint32 = 0x8000 << 16
+	mqUniformQeShifted uint32 = 0x5601 << 16
 )
 
 // mqEmptyData 空码段使用的虚拟填充字节
@@ -48,6 +49,12 @@ var mqProbabilities = [...]mqProbability{
 // mqTransitions 合并概率状态与MPS位的预计算转移表
 var mqTransitions = makeMQTransitions()
 
+// mqPackedStates 按合并状态预计算的64位打包解码状态表
+var mqPackedStates = makeMQPackedStates()
+
+// mqInitDecStates 码块19个上下文的初始64位打包解码状态
+var mqInitDecStates = makeInitialMQDecStates()
+
 // mqProbability T.800表C.2的概率估计状态
 type mqProbability struct {
 	qe        uint32
@@ -58,7 +65,6 @@ type mqProbability struct {
 
 // mqTransition 概率估计值、左移值和后继合并状态
 type mqTransition struct {
-	qe48    uint64
 	qe      uint32
 	nmps    uint8
 	nlps    uint8
@@ -80,9 +86,12 @@ type mqDecoder struct {
 	c        uint64
 	a        uint32
 	ct       uint32
-	states   [19]uint8
+	cLimit   uint32
+	states   [19]uint64
 	data     []byte
 	position int
+	b        byte
+	stdMode  bool
 }
 
 // rawBits 读取算术编码旁路位流，允许码段末尾虚拟0xFF填充
@@ -103,10 +112,43 @@ func makeMQTransitions() [256]mqTransition {
 			if p.switchMPS {
 				nlps ^= 1
 			}
-			table[uint8(i)<<1|mps] = mqTransition{qe48: uint64(p.qe) << 48, qe: p.qe, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
+			table[uint8(i)<<1|mps] = mqTransition{qe: p.qe, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
 		}
 	}
 	return table
+}
+
+// makeMQPackedStates 预计算64位打包MQ解码状态表，单次访存提供Qe、移位量、MPS与后继状态
+// 返回: [256]uint64 打包解码状态表
+func makeMQPackedStates() [256]uint64 {
+	var table [256]uint64
+	for i, p := range mqProbabilities {
+		qShift := uint64(16 - bits.Len32(p.qe))
+		for mps := uint8(0); mps < 2; mps++ {
+			cur := uint8(i)<<1 | mps
+			nmps := p.mps<<1 | mps
+			nlps := p.lps<<1 | mps
+			if p.switchMPS {
+				nlps ^= 1
+			}
+			table[cur] = uint64(p.qe)<<48 | qShift<<24 | uint64(nlps)<<16 | uint64(nmps)<<8 | uint64(cur)
+		}
+	}
+	return table
+}
+
+// makeInitialMQDecStates 预计算码块19个上下文的初始64位打包解码状态
+// 返回: [19]uint64 初始打包解码状态
+func makeInitialMQDecStates() [19]uint64 {
+	s0 := mqPackedStates[0]
+	var states [19]uint64
+	for i := range states {
+		states[i] = s0
+	}
+	states[0] = mqPackedStates[4<<1]
+	states[17] = mqPackedStates[3<<1]
+	states[18] = mqPackedStates[46<<1]
+	return states
 }
 
 // initialMQStates 初始化码块的19个上下文
@@ -139,17 +181,64 @@ func newMQEncoderWithBuf(buf []byte) mqEncoder {
 	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: buf}
 }
 
-// newMQDecoder 初始化只读MQ解码器，不覆盖输入末尾字节
+// newMQDecoder 初始化只读反相c与单比较cLimit架构MQ解码器，不覆盖输入末尾字节
 // 入参: data 编码数据
 // 返回: mqDecoder 算术解码器, error 错误信息
 func newMQDecoder(data []byte) (mqDecoder, error) {
 	if len(data) == 0 {
 		return mqDecoder{}, io.ErrUnexpectedEOF
 	}
-	d := mqDecoder{c: uint64(data[0]) << 48, a: 0x8000, states: initialMQStates(), data: data}
-	d.byteIn()
+	b0 := data[0]
+	d := mqDecoder{
+		c:      uint64(b0^0xff) << 48,
+		a:      mqDefaultAShifted,
+		states: mqInitDecStates,
+		data:   data,
+		b:      b0,
+	}
+	if b0 == 0xff {
+		b1 := byte(0xff)
+		if len(data) > 1 {
+			b1 = data[1]
+		}
+		if b1 > 0x8f {
+			d.ct = 8
+		} else if b1 <= 0x7f {
+			d.position = 1
+			d.b = b1
+			d.c += uint64(0x7f-b1) << 41
+			d.ct = 7
+		} else {
+			d.position = 1
+			d.b = b1
+			d.c = ((uint64(0xff) << 48) + (uint64(b1) << 41)) << 7
+			d.ct = 0
+			d.stdMode = true
+			d.cLimit = ^uint32(0)
+			return d, nil
+		}
+	} else {
+		d.position = 1
+		if len(data) > 1 {
+			d.b = data[1]
+		} else {
+			d.b = 0xff
+		}
+		d.c += uint64(d.b^0xff) << 40
+		d.ct = 8
+	}
 	d.c <<= 7
 	d.ct -= 7
+	if d.b != 0xff && d.position+4 < len(data) {
+		inv := ^binary.BigEndian.Uint32(data[d.position+1:])
+		if (inv-0x01010101)&^inv&0x80808080 == 0 {
+			d.c |= uint64(inv) << (16 - d.ct)
+			d.position += 4
+			d.b = 0
+			d.ct += 32
+		}
+	}
+	d.cLimit = max(uint32(d.c>>32), mqDefaultAShifted-1)
 	return d, nil
 }
 
@@ -316,24 +405,6 @@ func (e *mqEncoder) shifts() int {
 	return e.bitsOut + int(e.ctInit) - int(e.ct)
 }
 
-// renormalizeBits 处理跨字节边界的批量编码区间归一化与字节输出
-// 入参: n 待左移位数
-func (e *mqEncoder) renormalizeBits(n int) {
-	e.a <<= n
-	for {
-		s := min(n, int(e.ct))
-		e.c <<= s
-		e.ct -= uint8(s)
-		n -= s
-		if e.ct == 0 {
-			e.byteOut()
-		}
-		if n == 0 {
-			return
-		}
-	}
-}
-
 // byteOut 处理进位及0xFF后的位填充
 func (e *mqEncoder) byteOut() {
 	e.bitsOut += int(e.ctInit)
@@ -389,185 +460,370 @@ func (e *mqEncoder) finishPredictable() []byte {
 	return e.data[1 : len(e.data)-1]
 }
 
-// decode 在指定上下文中解码一个二值符号，前置无归一化MPS快速路径
+// decode 在指定上下文中解码一个二值符号，单次64位访存前置单比较cLimit快速路径
 // 入参: context 上下文索引
 // 返回: uint8 二值符号
 func (d *mqDecoder) decode(context int) uint8 {
 	st := d.states[context]
-	t := &mqTransitions[st]
-	a := d.a - t.qe
-	if d.c >= t.qe48 && a >= 0x8000 {
+	a := d.a - uint32(st>>32)
+	if a > d.cLimit {
 		d.a = a
-		d.c -= t.qe48
-		return st & 1
+		return uint8(st & 1)
 	}
-	var value uint8
-	value, d.a, d.c, d.ct = d.decodeSlowReg(context, st, t, a, d.c, d.ct)
+	value, _, _ := d.decodeSlowReg(context, a)
 	return value
 }
 
-// decodeSlowReg 通过寄存器参数和返回值处理状态转移、批量归一化及4字节无0xFF SWAR快速补字节
-// 入参: context 上下文索引, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前64位码寄存器, ct 剩余有效位数
-// 返回: uint8 二值符号, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
-func (d *mqDecoder) decodeSlowReg(context int, st uint8, t *mqTransition, a uint32, c uint64, ct uint32) (uint8, uint32, uint64, uint32) {
-	value, nextSt, na, nc, nct := d.decodeSlowStateReg(st, t, a, c, ct)
+// decodeSlowReg 执行慢路径状态转移与批量归一化并写回上下文状态
+// 入参: context 上下文索引, a 预减后的区间寄存器值
+// 返回: uint8 二值符号, uint32 更新后的区间长度, uint32 更新后的快速路径阈值
+func (d *mqDecoder) decodeSlowReg(context int, a uint32) (uint8, uint32, uint32) {
+	bit, nextSt, na, cLimit := d.decodeSlowState(d.states[context], a)
 	d.states[context] = nextSt
-	return value, na, nc, nct
+	return bit, na, cLimit
 }
 
-// decodeSlowStateReg 无上下文访存处理MQ慢路径状态转移与批量归一化，返回更新后的合并状态供调用方寄存器化持有
-// 入参: st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前64位码寄存器, ct 剩余有效位数
-// 返回: uint8 二值符号, uint8 更新后的合并状态, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
-func (d *mqDecoder) decodeSlowStateReg(st uint8, t *mqTransition, a uint32, c uint64, ct uint32) (uint8, uint8, uint32, uint64, uint32) {
-	value := st & 1
-	var nextSt uint8
-	var n uint32
-	if c < t.qe48 {
-		if a < t.qe {
-			nextSt = t.nmps
-		} else {
-			value ^= 1
-			nextSt = t.nlps
+// decodeSlowState 无上下文访存处理MQ慢路径状态转移与批量归一化，供调用方寄存器化持有状态
+// 入参: st 当前64位打包状态, a 预减后的区间寄存器值
+// 返回: uint8 二值符号, uint64 更新后的打包状态, uint32 更新后的区间长度, uint32 更新后的快速路径阈值
+func (d *mqDecoder) decodeSlowState(st uint64, a uint32) (uint8, uint64, uint32, uint32) {
+	bit, nextSt, na, c, ct, cLimit := d.decodeSlowStateReg(st, a, d.c, d.ct, d.cLimit)
+	d.a, d.c, d.ct, d.cLimit = na, c, ct, cLimit
+	return bit, nextSt, na, cLimit
+}
+
+// decodeUniform2Reg 全寄存器连续解码两个cx=18等概率上下文位并返回2位游程值
+// 入参: a 当前区间寄存器值, c 当前反相码字寄存器, ct 剩余可用位数, cLimit 快速路径阈值
+// 返回: int 2位游程值, uint32 更新后的区间长度, uint64 更新后的码字寄存器, uint32 更新后的剩余可用位数, uint32 更新后的快速路径阈值
+func (d *mqDecoder) decodeUniform2Reg(a uint32, c uint64, ct, cLimit uint32) (int, uint32, uint64, uint32, uint32) {
+	var run int
+	for range 2 {
+		a -= mqUniformQeShifted
+		var bit uint8
+		if a <= cLimit {
+			if cLimit == ^uint32(0) {
+				d.c, d.ct = c, ct
+				bit, _, a, cLimit = d.decodeSlowStd(mqPackedStates[46<<1], a)
+				c, ct = d.c, d.ct
+			} else {
+				var shift uint32
+				if uint32(c>>32) >= a {
+					c -= uint64(a) << 32
+					if a >= mqUniformQeShifted {
+						bit = 1
+					}
+					a = mqUniformQeShifted
+					shift = 1
+				} else {
+					if a < mqUniformQeShifted {
+						bit = 1
+					}
+					shift = (2 - (a >> 30)) & 3
+				}
+				shift &= 3
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+					cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+				} else {
+					c, ct = d.renormBytes(a, c, ct, shift)
+					if d.stdMode {
+						cLimit = ^uint32(0)
+					} else {
+						cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+					}
+				}
+			}
 		}
-		a = t.qe
-		n = uint32(t.qeShift)
+		run = run<<1 | int(bit)
+	}
+	return run, a, c, ct, cLimit
+}
+
+// decodeUniform4Reg 全寄存器连续解码四个cx=18等概率上下文位并返回4位符号值
+// 入参: a 当前区间寄存器值, c 当前反相码字寄存器, ct 剩余可用位数, cLimit 快速路径阈值
+// 返回: uint8 4位符号值, uint32 更新后的区间长度, uint64 更新后的码字寄存器, uint32 更新后的剩余可用位数, uint32 更新后的快速路径阈值
+func (d *mqDecoder) decodeUniform4Reg(a uint32, c uint64, ct, cLimit uint32) (uint8, uint32, uint64, uint32, uint32) {
+	var sym uint8
+	for range 4 {
+		a -= mqUniformQeShifted
+		var bit uint8
+		if a <= cLimit {
+			if cLimit == ^uint32(0) {
+				d.c, d.ct = c, ct
+				bit, _, a, cLimit = d.decodeSlowStd(mqPackedStates[46<<1], a)
+				c, ct = d.c, d.ct
+			} else {
+				var shift uint32
+				if uint32(c>>32) >= a {
+					c -= uint64(a) << 32
+					if a >= mqUniformQeShifted {
+						bit = 1
+					}
+					a = mqUniformQeShifted
+					shift = 1
+				} else {
+					if a < mqUniformQeShifted {
+						bit = 1
+					}
+					shift = (2 - (a >> 30)) & 3
+				}
+				shift &= 3
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+					cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+				} else {
+					c, ct = d.renormBytes(a, c, ct, shift)
+					if d.stdMode {
+						cLimit = ^uint32(0)
+					} else {
+						cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+					}
+				}
+			}
+		}
+		sym = sym<<1 | bit
+	}
+	return sym, a, c, ct, cLimit
+}
+
+// decodeSlowStateReg 全寄存器执行MQ慢路径状态转移与批量归一化，供冷慢路径收口复用
+// 入参: st 当前64位打包状态, a 预减后的区间寄存器值, c 当前码字寄存器, ct 剩余可用位数, cLimit 快速路径阈值
+// 返回: uint8 二值符号, uint64 更新后的打包状态, uint32 区间长度, uint64 码字寄存器, uint32 剩余可用位数, uint32 快速路径阈值
+func (d *mqDecoder) decodeSlowStateReg(st uint64, a uint32, c uint64, ct, cLimit uint32) (uint8, uint64, uint32, uint64, uint32, uint32) {
+	if cLimit == ^uint32(0) {
+		return d.decodeSlowStdReg(st, a, c, ct)
+	}
+	qeValue := uint32(st >> 32)
+	var shift uint32
+	var bit uint8
+	var nextIdx uint8
+	if uint32(c>>32) >= a {
+		c -= uint64(a) << 32
+		if a < qeValue {
+			bit = uint8(st & 1)
+			nextIdx = uint8(st >> 8)
+		} else {
+			bit = uint8(st&1) ^ 1
+			nextIdx = uint8(st >> 16)
+		}
+		a = qeValue
+		shift = uint32(st>>24) & 15
 	} else {
-		c -= t.qe48
-		if a < t.qe {
-			value ^= 1
-			nextSt = t.nlps
+		if a < qeValue {
+			bit = uint8(st&1) ^ 1
+			nextIdx = uint8(st >> 16)
 		} else {
-			nextSt = t.nmps
+			bit = uint8(st & 1)
+			nextIdx = uint8(st >> 8)
 		}
-		n = (2 - (a >> 14)) & 3
+		shift = (2 - (a >> 30)) & 3
 	}
-	if n <= ct {
-		return value, nextSt, a << (n & 15), c << (n & 15), ct - n
+	nextSt := mqPackedStates[nextIdx]
+	shift &= 15
+	a <<= shift
+	if shift <= ct {
+		c <<= shift
+		ct -= shift
+		return bit, nextSt, a, c, ct, max(uint32(c>>32), mqDefaultAShifted-1)
 	}
-	a, c, ct = d.renormSlowReg(a, c, ct, n)
-	return value, nextSt, a, c, ct
+	c, ct = d.renormBytes(a, c, ct, shift)
+	if d.stdMode {
+		return bit, nextSt, a, c, ct, ^uint32(0)
+	}
+	return bit, nextSt, a, c, ct, max(uint32(c>>32), mqDefaultAShifted-1)
 }
 
-// renormSlowReg 处理剩余有效位不足时的4字节无0xFF SWAR快补或逐字节归一化
-// 入参: a 区间长度, c 当前64位码寄存器, ct 剩余有效位数, n 待左移位数
-// 返回: uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
-func (d *mqDecoder) renormSlowReg(a uint32, c uint64, ct, n uint32) (uint32, uint64, uint32) {
-	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
-		w := binary.BigEndian.Uint32(d.data[d.position+1:])
-		if (^w-0x01010101)&w&0x80808080 == 0 {
-			c |= uint64(w) << ((16 - ct) & 63)
-			ct += 32
-			d.position += 4
-			s := n & 15
-			return a << s, c << s, ct - n
-		}
-	}
-	d.a, d.c, d.ct = a, c, ct
-	d.renormalizeBits(int(n))
-	return d.a, d.c, d.ct
+// decodeSlowCtxReg 全寄存器执行MQ慢路径解码并写回上下文状态
+// 入参: cx 上下文索引, a 预减后的区间寄存器值, c 当前码字寄存器, ct 剩余可用位数, cLimit 快速路径阈值
+// 返回: uint8 二值符号, uint32 区间长度, uint64 码字寄存器, uint32 剩余可用位数, uint32 快速路径阈值
+func (d *mqDecoder) decodeSlowCtxReg(cx int, a uint32, c uint64, ct, cLimit uint32) (uint8, uint32, uint64, uint32, uint32) {
+	bit, nextSt, a, c, ct, cLimit := d.decodeSlowStateReg(d.states[cx], a, c, ct, cLimit)
+	d.states[cx] = nextSt
+	return bit, a, c, ct, cLimit
 }
 
-// refillReg 预补至少need位到64位码寄存器，优先4字节无0xFF SWAR快补以支持无状态内联解码
-// 入参: c 当前64位码寄存器, ct 剩余有效位数, need 最少所需有效位数
-// 返回: uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
-func (d *mqDecoder) refillReg(c uint64, ct, need uint32) (uint64, uint32) {
-	if d.position+4 < len(d.data) && d.data[d.position] != 255 {
-		w := binary.BigEndian.Uint32(d.data[d.position+1:])
-		if (^w-0x01010101)&w&0x80808080 == 0 {
-			c |= uint64(w) << (16 - ct)
-			d.position += 4
-			return c, ct + 32
-		}
-	}
-	for ct < need {
-		if d.position+1 < len(d.data) {
-			current := d.data[d.position]
-			next := d.data[d.position+1]
-			if current != 255 {
-				d.position++
-				c += uint64(next) << (40 - ct)
-				ct += 8
-				continue
-			}
-			if next > 0x8f {
-				c += uint64(0xff) << (40 - ct)
-				ct += 8
-				continue
-			}
-			d.position++
-			c += uint64(next) << (41 - ct)
-			ct += 7
-			continue
-		}
-		if d.position < len(d.data) && d.data[d.position] != 255 {
-			d.position++
-		}
-		c += uint64(0xff) << (40 - ct)
-		ct += 8
-	}
-	return c, ct
+// decodeSlowStdReg 全寄存器封装正相精确回退解码
+// 入参: st 当前64位打包状态, a 预减后的区间寄存器值, c 当前正相码字寄存器, ct 剩余可用位数
+// 返回: uint8 二值符号, uint64 更新后的打包状态, uint32 更新后的区间长度, uint64 更新后的码字寄存器, uint32 更新后的剩余可用位数, uint32 固定最大阈值
+func (d *mqDecoder) decodeSlowStdReg(st uint64, a uint32, c uint64, ct uint32) (uint8, uint64, uint32, uint64, uint32, uint32) {
+	d.c, d.ct = c, ct
+	bit, nextSt, na, cLimit := d.decodeSlowStd(st, a)
+	return bit, nextSt, na, d.c, d.ct, cLimit
 }
 
-// decodeUniformMQReg 无状态内联解码永不转移的cx=18等概率上下文，调用前保证ct不少于2，零mq.states与转移表访存
-// 入参: a 区间长度, c 当前64位码寄存器, ct 剩余有效位数
-// 返回: uint8 二值符号, uint32 更新后的区间长度, uint64 更新后的64位码寄存器, uint32 更新后的剩余有效位数
-func decodeUniformMQReg(a uint32, c uint64, ct uint32) (uint8, uint32, uint64, uint32) {
-	na := a - mqUniformQe
-	if c >= mqUniformQe48 {
-		c -= mqUniformQe48
-		if na >= 0x8000 {
-			return 0, na, c, ct
+// renormBytes 在64位反相码字寄存器内批量补充字节完成算术解码归一化
+// 入参: a 已左移对齐的区间寄存器值, c 当前反相码字寄存器, ct 剩余可用位数, shift 需左移位数
+// 返回: uint64 更新后的码字寄存器, uint32 剩余可用位数
+func (d *mqDecoder) renormBytes(a uint32, c uint64, ct, shift uint32) (uint64, uint32) {
+	data := d.data
+	size := len(data)
+	pos := d.position
+	b := d.b
+	if b != 0xff && pos+4 < size {
+		inv := ^binary.BigEndian.Uint32(data[pos+1:])
+		if (inv-0x01010101)&^inv&0x80808080 == 0 {
+			d.position = pos + 4
+			d.b = 0
+			c |= uint64(inv) << (16 - ct)
+			return c << shift, ct + 32 - shift
 		}
-		n := (2 - (na >> 14)) & 3
-		return uint8((na - mqUniformQe) >> 31), na << n, c << n, ct - n
 	}
-	return uint8((mqUniformQe - 1 - na) >> 31), mqUniformQe << 1, c << 1, ct - 1
-}
-
-// renormalizeBits 处理跨字节边界的批量解码区间归一化与逐字节补充
-// 入参: n 待左移位数
-func (d *mqDecoder) renormalizeBits(n int) {
-	d.a <<= n
+	c <<= ct
+	shift -= ct
 	for {
-		if d.ct == 0 {
-			d.byteIn()
+		if b != 0xff && pos+4 < size {
+			inv := ^binary.BigEndian.Uint32(data[pos+1:])
+			if (inv-0x01010101)&^inv&0x80808080 == 0 {
+				d.position = pos + 4
+				d.b = 0
+				return (c | (uint64(inv) << 16)) << shift, 32 - shift
+			}
 		}
-		s := min(n, int(d.ct))
-		d.c <<= s
-		d.ct -= uint32(s)
-		n -= s
-		if n == 0 {
-			return
+		var add uint32
+		if b == 0xff {
+			b1 := byte(0xff)
+			if pos+1 < size {
+				b1 = data[pos+1]
+			}
+			if b1 > 0x8f {
+				add = 8
+			} else {
+				pos++
+				b = b1
+				if b1 <= 0x7f {
+					c += uint64(0x7f-b1) << 41
+					add = 7
+				} else {
+					sub := uint64(b1-0x7f) << 41
+					if c >= sub {
+						c -= sub
+						add = 7
+					} else {
+						d.stdMode = true
+						d.position = pos
+						d.b = b
+						cStd := (uint64(a>>shift) << 32) - c - (uint64(1) << 48) + (uint64(b1) << 41)
+						if shift <= 7 {
+							return cStd << shift, 7 - shift
+						}
+						return d.renormBytesStd(cStd<<7, 0, shift-7)
+					}
+				}
+			}
+		} else {
+			if pos < size {
+				pos++
+			}
+			if pos < size {
+				b = data[pos]
+			} else {
+				b = 0xff
+			}
+			c += uint64(b^0xff) << 40
+			add = 8
 		}
+		if shift <= add {
+			d.position = pos
+			d.b = b
+			return c << shift, add - shift
+		}
+		c <<= add
+		shift -= add
 	}
 }
 
-// byteIn 按标记边界规则读取字节到64位码寄存器低位，码段之外使用虚拟0xFF填充
-func (d *mqDecoder) byteIn() {
-	if d.position+1 < len(d.data) {
-		current := d.data[d.position]
-		next := d.data[d.position+1]
-		if current != 255 {
-			d.position++
-			d.c += uint64(next) << 40
-			d.ct = 8
-			return
-		}
-		if next > 0x8f {
-			d.c += uint64(0xff) << 40
-			d.ct = 8
-			return
-		}
-		d.position++
-		d.c += uint64(next) << 41
-		d.ct = 7
-		return
+// decodeSlowStd 在非法填充进位导致标准码字超过区间上限时回退为正相精确解码
+// 入参: st 当前64位打包状态, a 预减后的区间寄存器值
+// 返回: uint8 二值符号, uint64 更新后的打包状态, uint32 更新后的区间长度, uint32 固定最大阈值
+func (d *mqDecoder) decodeSlowStd(st uint64, a uint32) (uint8, uint64, uint32, uint32) {
+	c := d.c
+	qeValue := uint32(st >> 32)
+	qe48 := uint64(qeValue) << 32
+	mps := uint8(st & 1)
+	cLtQe := c < qe48
+	if !cLtQe && a >= mqDefaultAShifted {
+		d.a = a
+		d.c = c - qe48
+		return mps, st, a, ^uint32(0)
 	}
-	if d.position < len(d.data) && d.data[d.position] != 255 {
-		d.position++
+	aLtQe := a < qeValue
+	var shift uint32
+	if cLtQe {
+		a = qeValue
+		shift = uint32(uint8(st>>24)) & 15
+	} else {
+		c -= qe48
+		shift = (2 - (a >> 30)) & 3
 	}
-	d.c += uint64(0xff) << 40
-	d.ct = 8
+	nextIdx := uint8(st >> 8)
+	if cLtQe != aLtQe {
+		mps ^= 1
+		nextIdx = uint8(st >> 16)
+	}
+	nextSt := mqPackedStates[nextIdx]
+	shift &= 15
+	a <<= shift
+	c, ct := d.renormBytesStd(c, d.ct, shift)
+	d.a = a
+	d.c = c
+	d.ct = ct
+	d.cLimit = ^uint32(0)
+	return mps, nextSt, a, ^uint32(0)
+}
+
+// renormBytesStd 在正相精确回退模式下执行批量归一化与字节补充
+// 入参: c 当前正相码字寄存器, ct 剩余可用位数, shift 需左移位数
+// 返回: uint64 更新后的码字寄存器, uint32 剩余可用位数
+func (d *mqDecoder) renormBytesStd(c uint64, ct, shift uint32) (uint64, uint32) {
+	if shift <= ct {
+		return c << shift, ct - shift
+	}
+	c <<= ct
+	shift -= ct
+	data := d.data
+	size := len(data)
+	pos := d.position
+	b := d.b
+	for {
+		var add uint32
+		if b == 0xff {
+			b1 := byte(0xff)
+			if pos+1 < size {
+				b1 = data[pos+1]
+			}
+			if b1 > 0x8f {
+				c += uint64(0xff) << 40
+				add = 8
+			} else {
+				pos++
+				b = b1
+				c += uint64(b1) << 41
+				add = 7
+			}
+		} else {
+			if pos < size {
+				pos++
+			}
+			if pos < size {
+				b = data[pos]
+			} else {
+				b = 0xff
+			}
+			c += uint64(b) << 40
+			add = 8
+		}
+		if shift <= add {
+			d.position = pos
+			d.b = b
+			return c << shift, add - shift
+		}
+		c <<= add
+		shift -= add
+	}
 }
 
 // bit 读取一个旁路数据位
