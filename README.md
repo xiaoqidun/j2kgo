@@ -119,4 +119,4 @@ func main() {
 ```
 
 # 授权协议
-本项目使用 [Apache License 2.0](https://github.com/xiaoqidun/j2kgo/blob/main/LICENSE) 授权协议
+本项目基于 [Apache License 2.0](https://github.com/xiaoqidun/j2kgo/blob/main/LICENSE) 协议开源，版权与署名声明详见 [NOTICE](https://github.com/xiaoqidun/j2kgo/blob/main/NOTICE) 文件
