@@ -36,24 +36,32 @@ type inputRange struct {
 	length int64
 }
 
+// packetPartArena 为单瓦片多质量层码字区间提供连续分块分配，消除零碎小切片
+type packetPartArena struct {
+	slab       []inputRange
+	initialCap int
+}
+
 // packetSegment 保存跨质量层的同一编码段
 type packetSegment struct {
-	passes   int
-	retained int
-	parts    []inputRange
+	passes     int32
+	retained   int32
+	parts      []inputRange
+	inlinePart [1]inputRange
 }
 
 // packetBlock 保存码块的数据包状态、输入位置及编码平坦索引
 type packetBlock struct {
 	bounds         image.Rectangle
-	bitPlanes      int
 	lengthBits     int
-	passes         int
-	retainedPasses int
-	segments       []packetSegment
-	discard        bool
+	bitPlanes      int32
+	passes         int32
+	retainedPasses int32
 	encodeIndex    int32
+	segments       []packetSegment
+	inlineSeg      [1]packetSegment
 	budget         *layoutBudget
+	discard        bool
 }
 
 // packetBand 保存区域内单个子带的码块及标签树
@@ -164,19 +172,6 @@ type tileCache struct {
 	tile   *tileDecoding
 }
 
-// ReadByte 顺序读取当前标记内的包头字节
-// 返回: byte 字节, error 错误信息
-func (r *packedHeaders) ReadByte() (byte, error) {
-	if r.current.position == r.current.end {
-		return 0, io.ErrUnexpectedEOF
-	}
-	value, err := r.current.ReadByte()
-	if err == nil {
-		r.remaining--
-	}
-	return value, err
-}
-
 // readPacketHeader 解析数据包头并原地追加到复用贡献切片，码字仍留在输入源中
 // 入参: ctx Context, r 位流, bands 子带, layer 质量层, style 码块方式, dst 复用贡献切片
 // 返回: []packetContribution 各编码段的新增数据描述, error 错误信息
@@ -244,12 +239,108 @@ func readBlockPlanes(r *packetBits, band *packetBand, index int) error {
 			return err
 		}
 		if known {
-			band.blocks[index].bitPlanes = band.maxPlanes - missing
+			band.blocks[index].bitPlanes = int32(band.maxPlanes - missing)
 			band.blocks[index].lengthBits = 3
 			return nil
 		}
 	}
 	return FormatError("code-block has no coded bitplanes")
+}
+
+// appendBlockSegment 为码块追加空白编码段，首段优先使用内联槽位，扩容时修正内联区间引用
+// 入参: block 码块
+// 返回: error 内存预算错误
+func appendBlockSegment(block *packetBlock) error {
+	if len(block.segments) == 0 {
+		block.inlineSeg[0] = packetSegment{}
+		block.segments = block.inlineSeg[:1]
+		return nil
+	}
+	if len(block.segments) < cap(block.segments) {
+		block.segments = append(block.segments, packetSegment{})
+		return nil
+	}
+	old := block.segments
+	isInline := &old[0] == &block.inlineSeg[0]
+	newCap := max(len(old)+1, cap(old)*2)
+	if block.budget != nil {
+		if err := block.budget.add(uint64(newCap), 48); err != nil {
+			newCap = len(old) + 1
+			if err := block.budget.add(uint64(newCap), 48); err != nil {
+				return err
+			}
+		}
+	}
+	next := make([]packetSegment, len(old)+1, newCap)
+	copy(next, old)
+	for i := range old {
+		if len(old[i].parts) == 1 && &old[i].parts[0] == &old[i].inlinePart[0] {
+			next[i].parts = next[i].inlinePart[:1]
+		}
+	}
+	if !isInline && block.budget != nil {
+		block.budget.used -= uint64(cap(old)) * 48
+	}
+	block.segments = next
+	return nil
+}
+
+// appendSegmentPart 向编码段追加码字区间，相邻区间原地合并，首项内联，多段走瓦片Arena
+// 入参: segment 编码段, span 码字区间, budget 内存预算, arena 瓦片连续区间分配器
+// 返回: error 内存预算错误
+func appendSegmentPart(segment *packetSegment, span inputRange, budget *layoutBudget, arena *packetPartArena) error {
+	if n := len(segment.parts); n > 0 {
+		prev := &segment.parts[n-1]
+		if prev.offset+prev.length == span.offset {
+			prev.length += span.length
+			return nil
+		}
+	}
+	if len(segment.parts) == 0 {
+		segment.inlinePart[0] = span
+		segment.parts = segment.inlinePart[:1]
+		return nil
+	}
+	if len(segment.parts) < cap(segment.parts) {
+		segment.parts = append(segment.parts, span)
+		return nil
+	}
+	old := segment.parts
+	isInline := &old[0] == &segment.inlinePart[0]
+	if isInline && arena != nil {
+		slotCap := max(2, arena.initialCap)
+		buf, err := arena.alloc(slotCap, budget)
+		if err != nil {
+			if slotCap > 2 {
+				slotCap = 2
+				buf, err = arena.alloc(2, budget)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		buf[0] = segment.inlinePart[0]
+		buf[1] = span
+		segment.parts = buf[:2:slotCap]
+		return nil
+	}
+	newCap := max(len(old)+1, cap(old)*2)
+	if budget != nil {
+		if err := budget.add(uint64(newCap), 16); err != nil {
+			newCap = len(old) + 1
+			if err := budget.add(uint64(newCap), 16); err != nil {
+				return err
+			}
+		}
+	}
+	next := make([]inputRange, len(old)+1, newCap)
+	copy(next, old)
+	next[len(old)] = span
+	if !isInline && budget != nil && (arena == nil || cap(old) > max(2, arena.initialCap)) {
+		budget.used -= uint64(cap(old)) * 16
+	}
+	segment.parts = next
+	return nil
 }
 
 // readBlockContribution 读取码块新增的编码遍数及各编码段的数据长度，原地追加到复用贡献切片
@@ -260,8 +351,8 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 	if err != nil {
 		return dst, err
 	}
-	total := 3*block.bitPlanes - 2
-	if count > total-block.passes {
+	total := 3*int(block.bitPlanes) - 2
+	if count > total-int(block.passes) {
 		return dst, FormatError("packet coding passes exceed bitplanes")
 	}
 	for lCount := 0; ; lCount++ {
@@ -283,19 +374,18 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 		}
 	}
 	for count > 0 {
-		first, used := block.passes, 0
+		first, used := int(block.passes), 0
 		if len(block.segments) > 0 {
-			used = block.segments[len(block.segments)-1].passes
+			used = int(block.segments[len(block.segments)-1].passes)
 			first -= used
 		}
 		capacity := blockSegmentPasses(first, total, style)
 		if len(block.segments) == 0 || used == capacity {
-			block.segments, err = appendBudgeted(block.segments, packetSegment{}, block.budget, 40)
-			if err != nil {
+			if err := appendBlockSegment(block); err != nil {
 				return dst, err
 			}
 			used = 0
-			capacity = blockSegmentPasses(block.passes, total, style)
+			capacity = blockSegmentPasses(int(block.passes), total, style)
 		}
 		added := min(count, capacity-used)
 		length, err := readCodewordLength(ctx, r, block.lengthBits+bits.Len(uint(added))-1)
@@ -303,8 +393,8 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 			return dst, err
 		}
 		segment := len(block.segments) - 1
-		block.segments[segment].passes += added
-		block.passes += added
+		block.segments[segment].passes += int32(added)
+		block.passes += int32(added)
 		count -= added
 		dst, err = appendBudgeted(dst, packetContribution{block: block, segment: segment, passes: added, length: length}, block.budget, 24)
 		if err != nil {
@@ -335,9 +425,9 @@ func readCodewordLength(ctx context.Context, r *packetBits, width int) (uint64, 
 }
 
 // locatePacketPrefix 记录码字位置，尾部截断时保留此前的完整编码遍
-// 入参: parts 编码段描述, offset 包体起点, end 包体上限, retain 是否保留码字索引, truncated 是否允许最终瓦片分段的尾部截断
+// 入参: parts 编码段描述, offset 包体起点, end 包体上限, retain 是否保留码字索引, truncated 是否允许最终瓦片分段的尾部截断, arena 瓦片区间分配器
 // 返回: int64 包体结束位置, bool 是否存在码字截断, error 错误信息
-func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, truncated bool) (int64, bool, error) {
+func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, truncated bool, arena *packetPartArena) (int64, bool, error) {
 	if offset < 0 || end < offset {
 		return 0, false, FormatError("packet body extent")
 	}
@@ -351,14 +441,12 @@ func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, t
 			continue
 		}
 		if retain {
-			part.block.retainedPasses += part.passes
+			part.block.retainedPasses += int32(part.passes)
 			if !part.block.discard {
 				segment := &part.block.segments[part.segment]
 				segment.retained = segment.passes
 				if part.length > 0 {
-					var err error
-					segment.parts, err = appendBudgeted(segment.parts, inputRange{offset: offset, length: int64(part.length)}, part.block.budget, 16)
-					if err != nil {
+					if err := appendSegmentPart(segment, inputRange{offset: offset, length: int64(part.length)}, part.block.budget, arena); err != nil {
 						return 0, false, err
 					}
 				}
@@ -417,7 +505,7 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 	pos := 0
 	for i, segment := range block.segments[:count] {
 		if len(segment.parts) == 0 {
-			segments[i] = blockSegment{passes: segment.retained}
+			segments[i] = blockSegment{passes: int(segment.retained)}
 			continue
 		}
 		span := segment.parts[0]
@@ -433,7 +521,7 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 		}
 		if part == len(segment.parts) {
 			if sub, ok := source.slice(span.offset, span.length); ok {
-				segments[i] = blockSegment{data: sub, passes: segment.retained}
+				segments[i] = blockSegment{data: sub, passes: int(segment.retained)}
 				continue
 			}
 		}
@@ -468,9 +556,54 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 			}
 			pos += int(next.length)
 		}
-		segments[i] = blockSegment{data: data[start:pos:pos], passes: segment.retained}
+		segments[i] = blockSegment{data: data[start:pos:pos], passes: int(segment.retained)}
 	}
-	return encodedBlock{bitPlanes: block.bitPlanes, segments: segments}, codewordBuf, segmentsBuf, ctx.Err()
+	return encodedBlock{bitPlanes: int(block.bitPlanes), segments: segments}, codewordBuf, segmentsBuf, ctx.Err()
+}
+
+// initTagTree 在预分配的连续节点切片上原地构建空标签树，避免逐子带零碎堆分配
+// 入参: tree 标签树指针, nodes 预分配节点切片, width 叶层宽度, height 叶层高度
+func initTagTree(tree *tagTree, nodes []tagNode, width, height int) {
+	tree.nodes = nodes
+	tree.leaves = width * height
+	for i := range nodes {
+		nodes[i].value, nodes[i].parent = math.MaxUint32, -1
+	}
+	w, h, offset := width, height, 0
+	for w != 1 || h != 1 {
+		parentOffset, parentWidth := offset+w*h, ceilDiv(w, 2)
+		for y := range h {
+			for x := range w {
+				nodes[offset+y*w+x].parent = parentOffset + (y/2)*parentWidth + x/2
+			}
+		}
+		offset, w, h = parentOffset, parentWidth, ceilDiv(h, 2)
+	}
+}
+
+// tagTreeNodeCount 按各层实际尺寸计算节点数并检查预算
+// 入参: width 叶层宽度, height 叶层高度, limit 节点上限
+// 返回: int 节点数, error 错误信息
+func tagTreeNodeCount(width, height int, limit uint64) (int, error) {
+	if width < 1 || height < 1 {
+		return 0, FormatError("tag tree dimensions")
+	}
+	w, h := width, height
+	var total uint64
+	for {
+		n, err := checkedProduct("tag tree nodes", uint64(w), uint64(h), min(uint64(^uint(0)>>1), limit))
+		if err != nil {
+			return 0, err
+		}
+		total, err = checkTotal("tag tree nodes", total, n, min(uint64(^uint(0)>>1), limit))
+		if err != nil {
+			return 0, err
+		}
+		if w == 1 && h == 1 {
+			return int(total), nil
+		}
+		w, h = ceilDiv(w, 2), ceilDiv(h, 2)
+	}
 }
 
 // add 检查标记编号并保存不含编号的参数区间
@@ -858,16 +991,31 @@ func clonePacketProbeBands(ctx context.Context, bands []packetBand, budget *layo
 		if err := budget.add(uint64(len(band.blocks)), 128); err != nil {
 			return nil, err
 		}
-		band.blocks = slices.Clone(band.blocks)
+		origBlocks := band.blocks
+		band.blocks = slices.Clone(origBlocks)
 		for b := range band.blocks {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			orig := &origBlocks[b]
 			block := &band.blocks[b]
-			if err := budget.add(uint64(len(block.segments)), 40); err != nil {
-				return nil, err
+			if len(orig.segments) == 1 && &orig.segments[0] == &orig.inlineSeg[0] {
+				if len(orig.inlineSeg[0].parts) == 1 && &orig.inlineSeg[0].parts[0] == &orig.inlineSeg[0].inlinePart[0] {
+					block.inlineSeg[0].parts = block.inlineSeg[0].inlinePart[:1]
+				}
+				block.segments = block.inlineSeg[:1]
+			} else if len(orig.segments) > 0 {
+				if err := budget.add(uint64(len(orig.segments)), 48); err != nil {
+					return nil, err
+				}
+				segs := slices.Clone(orig.segments)
+				for k := range segs {
+					if len(orig.segments[k].parts) == 1 && &orig.segments[k].parts[0] == &orig.segments[k].inlinePart[0] {
+						segs[k].parts = segs[k].inlinePart[:1]
+					}
+				}
+				block.segments = segs
 			}
-			block.segments = slices.Clone(block.segments)
 			block.budget = budget
 		}
 		for _, target := range []**tagTree{&band.inclusion, &band.zeroPlanes} {
@@ -900,6 +1048,19 @@ func orderedPacked(packed map[byte]inputRange, budget *layoutBudget) ([]inputRan
 		result[i] = packed[byte(i)]
 	}
 	return result, nil
+}
+
+// ReadByte 顺序读取当前标记内的包头字节
+// 返回: byte 字节, error 错误信息
+func (r *packedHeaders) ReadByte() (byte, error) {
+	if r.current.position == r.current.end {
+		return 0, io.ErrUnexpectedEOF
+	}
+	value, err := r.current.ReadByte()
+	if err == nil {
+		r.remaining--
+	}
+	return value, err
 }
 
 // append 追加包头区间并预留索引内存
@@ -1228,68 +1389,6 @@ func comparePacketAddress(a, b packetAddress, order Progression) int {
 		return cmp.Or(position(), cmp.Compare(a.component, b.component), cmp.Compare(a.resolution, b.resolution), cmp.Compare(a.precinct, b.precinct))
 	default:
 		return cmp.Or(cmp.Compare(a.component, b.component), position(), cmp.Compare(a.resolution, b.resolution), cmp.Compare(a.precinct, b.precinct))
-	}
-}
-
-// newTagTree 创建标签树，values为nil时用于解码
-// 入参: width 叶层宽度, height 叶层高度, values 叶层编码值, limits 资源限制
-// 返回: *tagTree 标签树, error 错误信息
-func newTagTree(width, height int, values []uint32, limits Limits) (*tagTree, error) {
-	limits = limits.normalized()
-	total, err := tagTreeNodeCount(width, height, limits.MaxMemoryBytes/32)
-	if err != nil {
-		return nil, err
-	}
-	if values != nil && len(values) != width*height {
-		return nil, FormatError("tag tree value count")
-	}
-	tree := &tagTree{nodes: make([]tagNode, int(total)), leaves: width * height}
-	for i := range tree.nodes {
-		tree.nodes[i].value, tree.nodes[i].parent = math.MaxUint32, -1
-	}
-	for i, value := range values {
-		if value == math.MaxUint32 {
-			return nil, FormatError("tag tree value overflow")
-		}
-		tree.nodes[i].value = value
-	}
-	w, h, offset := width, height, 0
-	for w != 1 || h != 1 {
-		parentOffset, parentWidth := offset+w*h, ceilDiv(w, 2)
-		for y := range h {
-			for x := range w {
-				node := &tree.nodes[offset+y*w+x]
-				node.parent = parentOffset + (y/2)*parentWidth + x/2
-				tree.nodes[node.parent].value = min(tree.nodes[node.parent].value, node.value)
-			}
-		}
-		offset, w, h = parentOffset, parentWidth, ceilDiv(h, 2)
-	}
-	return tree, nil
-}
-
-// tagTreeNodeCount 按各层实际尺寸计算节点数并检查预算
-// 入参: width 叶层宽度, height 叶层高度, limit 节点上限
-// 返回: int 节点数, error 错误信息
-func tagTreeNodeCount(width, height int, limit uint64) (int, error) {
-	if width < 1 || height < 1 {
-		return 0, FormatError("tag tree dimensions")
-	}
-	w, h := width, height
-	var total uint64
-	for {
-		n, err := checkedProduct("tag tree nodes", uint64(w), uint64(h), min(uint64(^uint(0)>>1), limit))
-		if err != nil {
-			return 0, err
-		}
-		total, err = checkTotal("tag tree nodes", total, n, min(uint64(^uint(0)>>1), limit))
-		if err != nil {
-			return 0, err
-		}
-		if w == 1 && h == 1 {
-			return int(total), nil
-		}
-		w, h = ceilDiv(w, 2), ceilDiv(h, 2)
 	}
 }
 
@@ -1703,4 +1802,25 @@ func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raste
 		return d.reconstructTile(ctx, cached.tile, result, limits)
 	}
 	return d.decodeTile(ctx, index, result, limits)
+}
+
+// alloc 从瓦片连续块切片分配指定容量，内存紧张时自动退化为精确容量
+// 入参: n 所需区间槽位数, budget 内存预算
+// 返回: []inputRange 独立容量切片, error 预算错误
+func (a *packetPartArena) alloc(n int, budget *layoutBudget) ([]inputRange, error) {
+	if len(a.slab) < n {
+		chunk := max(n, 512)
+		if budget != nil {
+			if err := budget.add(uint64(chunk), 16); err != nil {
+				chunk = n
+				if err := budget.add(uint64(chunk), 16); err != nil {
+					return nil, err
+				}
+			}
+		}
+		a.slab = make([]inputRange, chunk)
+	}
+	res := a.slab[:n:n]
+	a.slab = a.slab[n:]
+	return res, nil
 }

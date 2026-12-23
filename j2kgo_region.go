@@ -1486,8 +1486,9 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			mStripe0 := sIdx * (bw << 2)
+			dst0 := y * bw
+			dOff := [4]int{dst0, dst0 + bw, dst0 + bw*2, dst0 + bw*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
 				if uniformLow {
@@ -1497,14 +1498,14 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 							continue
 						}
 						negBits := col >> 9
+						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
-							mi := mOff[r] + cx
-							if v := mag32[mi]; v != 0 {
+							if v := mag32[mCol+r]; v != 0 {
 								val := int32(v | midBit32)
 								neg := -int32((negBits >> uint(r)) & 1)
-								dst[mi] = (val ^ neg) - neg
+								dst[dOff[r]+cx] = (val ^ neg) - neg
 								nonZero = true
 							}
 						}
@@ -1517,17 +1518,18 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag32[mi]; v != 0 {
 							if low := lowest[mi]; low > 0 {
 								v |= uint32(1) << (low - 1)
 							}
 							val := int32(v)
 							neg := -int32((negBits >> uint(r)) & 1)
-							dst[mi] = (val ^ neg) - neg
+							dst[dOff[r]+cx] = (val ^ neg) - neg
 							nonZero = true
 						}
 					}
@@ -1541,10 +1543,11 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -1553,7 +1556,7 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 						}
 						val := int32(v)
 						neg := -int32((negBits >> uint(r)) & 1)
-						dst[mi] = (val ^ neg) - neg
+						dst[dOff[r]+cx] = (val ^ neg) - neg
 						nonZero = true
 					}
 				}
@@ -1590,8 +1593,9 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			mStripe0 := sIdx * (bw << 2)
+			dst0 := y * bw
+			dOff := [4]int{dst0, dst0 + bw, dst0 + bw*2, dst0 + bw*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
 				for cx, col := range cols {
@@ -1600,10 +1604,11 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := uint64(mag32[mi]); v != 0 {
 							if uniformLow {
 								v |= midBit64
@@ -1612,7 +1617,7 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 							}
 							val := int64(v)
 							neg := -int64((negBits >> uint(r)) & 1)
-							dst[mi] = (val ^ neg) - neg
+							dst[dOff[r]+cx] = (val ^ neg) - neg
 							nonZero = true
 						}
 					}
@@ -1626,10 +1631,11 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -1638,7 +1644,7 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 						}
 						val := int64(v)
 						neg := -int64((negBits >> uint(r)) & 1)
-						dst[mi] = (val ^ neg) - neg
+						dst[dOff[r]+cx] = (val ^ neg) - neg
 						nonZero = true
 					}
 				}
@@ -1672,8 +1678,9 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			mStripe0 := sIdx * (bw << 2)
+			dst0 := y * bw
+			dOff := [4]int{dst0, dst0 + bw, dst0 + bw*2, dst0 + bw*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
 				if uniformLow {
@@ -1683,13 +1690,13 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 							continue
 						}
 						negBits := col >> 9
+						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
-							mi := mOff[r] + cx
-							if v := mag32[mi]; v != 0 {
+							if v := mag32[mCol+r]; v != 0 {
 								val := float32((float64(v) + commonHalf) * scale)
-								dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+								dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 								nonZero = true
 							}
 						}
@@ -1702,13 +1709,14 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag32[mi]; v != 0 {
 							val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
-							dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 							nonZero = true
 						}
 					}
@@ -1722,17 +1730,18 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
 						}
 						val := float32((float64(v) + half) * scale)
-						dst[mi] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 						nonZero = true
 					}
 				}
@@ -1766,8 +1775,9 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			mStripe0 := sIdx * (bw << 2)
+			dst0 := y * bw
+			dOff := [4]int{dst0, dst0 + bw, dst0 + bw*2, dst0 + bw*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
 				if uniformLow {
@@ -1777,13 +1787,13 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 							continue
 						}
 						negBits := col >> 9
+						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
-							mi := mOff[r] + cx
-							if v := mag32[mi]; v != 0 {
+							if v := mag32[mCol+r]; v != 0 {
 								val := (float64(v) + commonHalf) * scale
-								dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+								dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 								nonZero = true
 							}
 						}
@@ -1796,13 +1806,14 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag32[mi]; v != 0 {
 							val := (float64(v) + halfExpTable[lowest[mi]]) * scale
-							dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+							dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 							nonZero = true
 						}
 					}
@@ -1816,17 +1827,18 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
 						}
 						val := (float64(v) + half) * scale
-						dst[mi] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 						nonZero = true
 					}
 				}
@@ -2029,8 +2041,7 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 				} else {
 					dRowBase = (blockBounds.Min.Y+by-window.Min.Y)*winW + dstBaseX
 				}
-				src0 := by*bw + xShift
-				mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+				mStripe0 := sIdx*(bw<<2) + (xShift << 2)
 				dOff := [4]int{dRowBase, dRowBase + rowStep, dRowBase + rowStep*2, dRowBase + rowStep*3}
 				if decoded.use32 {
 					mag32 := decoded.mag32
@@ -2041,10 +2052,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 								continue
 							}
 							negBits := col >> 9
+							mCol := mStripe0 + (cx << 2)
 							for sig != 0 {
 								r := bits.TrailingZeros32(sig)
 								sig &= sig - 1
-								if v := mag32[mOff[r]+cx]; v != 0 {
+								if v := mag32[mCol+r]; v != 0 {
 									val := int64(v | midBit32)
 									neg := -int64((negBits >> uint(r)) & 1)
 									data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
@@ -2059,10 +2071,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 							continue
 						}
 						negBits := col >> 9
+						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
-							mi := mOff[r] + cx
+							mi := mCol + r
 							if v := mag32[mi]; v != 0 {
 								if low := lowest[mi]; low > 0 {
 									v |= uint32(1) << (low - 1)
@@ -2082,10 +2095,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag64[mi]; v != 0 {
 							if uniformLow {
 								v |= midBit64
@@ -2127,8 +2141,7 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 			} else {
 				dRowBase = (blockBounds.Min.Y+by-window.Min.Y)*winW + dstBaseX
 			}
-			src0 := by*bw + xShift
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			mStripe0 := sIdx*(bw<<2) + (xShift << 2)
 			dOff := [4]int{dRowBase, dRowBase + rowStep, dRowBase + rowStep*2, dRowBase + rowStep*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
@@ -2139,10 +2152,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 							continue
 						}
 						negBits := col >> 9
+						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
-							if v := mag32[mOff[r]+cx]; v != 0 {
+							if v := mag32[mCol+r]; v != 0 {
 								val := (float64(v) + commonHalf) * scale
 								data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
 							}
@@ -2156,10 +2170,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag32[mi]; v != 0 {
 							val := (float64(v) + halfExpTable[lowest[mi]]) * scale
 							data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
@@ -2175,10 +2190,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !amd64 && !arm64
+//go:build (!amd64 && !arm64) || purego
 
 package j2kgo
 
@@ -279,4 +279,48 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 // 返回: int 收集到的显著样本数
 func simdCollectSigNegU16(states, out []uint16) int {
 	return collectSigNegU16Generic(states, out)
+}
+
+// simdICTInverseF64 在非SIMD平台回退至纯Go实现
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+func simdICTInverseF64(y, cb, cr []float64) {
+	ictInverseF64Generic(y, cb, cr)
+}
+
+// simdICTForwardF64 在非SIMD平台回退至纯Go实现
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdICTForwardF64(r, g, b []float64) {
+	ictForwardF64Generic(r, g, b)
+}
+
+// simdRCTInverseI64 在非SIMD平台回退至纯Go实现
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func simdRCTInverseI64(y, cb, cr []int64) bool {
+	return rctInverseI64Generic(y, cb, cr)
+}
+
+// simdRCTForwardI64 在非SIMD平台回退至纯Go实现
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func simdRCTForwardI64(r, g, b []int64) bool {
+	return rctForwardI64Generic(r, g, b)
+}
+
+// simdDequantStripeF32U32Col 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func simdDequantStripeF32U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, commonHalf, scale float64) {
+	dequantStripeF32U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
+}
+
+// simdStoreStripeI32U32Col 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, midBit 统一中点位掩码
+func simdStoreStripeI32U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, midBit uint32) {
+	storeStripeI32U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, midBit)
+}
+
+// simdDequantStripeF64U32Col 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, commonHalf, scale float64) {
+	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
 }

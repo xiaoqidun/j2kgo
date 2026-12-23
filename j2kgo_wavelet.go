@@ -3961,6 +3961,7 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 			return nil
 		})
 	}
+	y64, cb64, cr64 := any(p0).([]int64), any(p1).([]int64), any(p2).([]int64)
 	if inverse {
 		return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, false, func(wctx context.Context, start, end int) error {
 			for base := start; base < end; base += colorChunkSamples {
@@ -3968,17 +3969,8 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 					return err
 				}
 				hi := min(base+colorChunkSamples, end)
-				s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-				n := len(s0)
-				_ = s1[n-1]
-				_ = s2[n-1]
-				for i := range s0 {
-					a, b, c := int64(s0[i]), int64(s1[i]), int64(s2[i])
-					if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
-						return FormatError("component transform arithmetic range")
-					}
-					g := a - ((b + c) >> 2)
-					s0[i], s1[i], s2[i] = T(c+g), T(g), T(b+g)
+				if !simdRCTInverseI64(y64[base:hi], cb64[base:hi], cr64[base:hi]) {
+					return FormatError("component transform arithmetic range")
 				}
 			}
 			return nil
@@ -3990,16 +3982,8 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 				return err
 			}
 			hi := min(base+colorChunkSamples, end)
-			s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-			n := len(s0)
-			_ = s1[n-1]
-			_ = s2[n-1]
-			for i := range s0 {
-				a, b, c := int64(s0[i]), int64(s1[i]), int64(s2[i])
-				if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
-					return FormatError("component transform arithmetic range")
-				}
-				s0[i], s1[i], s2[i] = T((a+2*b+c)>>2), T(c-b), T(a-b)
+			if !simdRCTForwardI64(y64[base:hi], cb64[base:hi], cr64[base:hi]) {
+				return FormatError("component transform arithmetic range")
 			}
 		}
 		return nil
@@ -4055,16 +4039,7 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 					return err
 				}
 				hi := min(base+colorChunkSamples, end)
-				s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-				n := len(s0)
-				_ = s1[n-1]
-				_ = s2[n-1]
-				for i := range s0 {
-					a, b, c := s0[i], s1[i], s2[i]
-					s0[i] = a + 1.402*c
-					s1[i] = a - 0.34413*b - 0.71414*c
-					s2[i] = a + 1.772*b
-				}
+				simdICTInverseF64(p0[base:hi], p1[base:hi], p2[base:hi])
 			}
 			return nil
 		})
@@ -4075,16 +4050,7 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 				return err
 			}
 			hi := min(base+colorChunkSamples, end)
-			s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-			n := len(s0)
-			_ = s1[n-1]
-			_ = s2[n-1]
-			for i := range s0 {
-				a, b, c := s0[i], s1[i], s2[i]
-				s0[i] = 0.299*a + 0.587*b + 0.114*c
-				s1[i] = -0.16875*a - 0.33126*b + 0.5*c
-				s2[i] = 0.5*a - 0.41869*b - 0.08131*c
-			}
+			simdICTForwardF64(p0[base:hi], p1[base:hi], p2[base:hi])
 		}
 		return nil
 	})

@@ -1235,7 +1235,7 @@ func (t *tileEncoding) packetHeader(writer *packetWriter, area *precinctLayout, 
 			}); err != nil {
 				return err
 			}
-			state.passes, state.lengthBits = current.passes, lengthBits
+			state.passes, state.lengthBits = int32(current.passes), lengthBits
 		}
 	}
 	writer.align()

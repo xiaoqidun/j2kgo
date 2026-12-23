@@ -14,7 +14,11 @@
 
 package j2kgo
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+	"math/bits"
+)
 
 // 9/7 float32与ICT及8位sYCC定点Q16转换常量
 const (
@@ -28,6 +32,20 @@ const (
 	ictCbG32       float32 = 0.34413
 	ictCrG32       float32 = 0.71414
 	ictCbB32       float32 = 1.772
+	ictCrR64       float64 = 1.402
+	ictCbG64       float64 = 0.34413
+	ictCrG64       float64 = 0.71414
+	ictCbB64       float64 = 1.772
+	ictFwdYR64     float64 = 0.299
+	ictFwdYG64     float64 = 0.587
+	ictFwdYB64     float64 = 0.114
+	ictFwdCbR64    float64 = -0.16875
+	ictFwdCbG64    float64 = 0.33126
+	ictFwdCbB64    float64 = 0.5
+	ictFwdCrR64    float64 = 0.5
+	ictFwdCrG64    float64 = 0.41869
+	ictFwdCrB64    float64 = 0.08131
+	rctI64Range    int64   = 1 << 60
 	syccQ16CrR     int32   = 91881
 	syccQ16CbG     int32   = -22553
 	syccQ16CrG     int32   = -46802
@@ -992,4 +1010,175 @@ func collectSigNegU16Generic(states, out []uint16) int {
 		}
 	}
 	return count
+}
+
+// ictInverseF64Generic 纯Go执行float64不可逆分量逆变换，显式禁止FMA保证跨架构逐位一致
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+func ictInverseF64Generic(y, cb, cr []float64) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		r := a + float64(ictCrR64*c)
+		g := (a - float64(ictCbG64*b)) - float64(ictCrG64*c)
+		bl := a + float64(ictCbB64*b)
+		y[i], cb[i], cr[i] = r, g, bl
+	}
+}
+
+// ictForwardF64Generic 纯Go执行float64不可逆分量正变换，显式禁止FMA保证跨架构逐位一致
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func ictForwardF64Generic(r, g, b []float64) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		a, bv, c := r[i], g[i], b[i]
+		yv := (float64(ictFwdYR64*a) + float64(ictFwdYG64*bv)) + float64(ictFwdYB64*c)
+		cb := (float64(ictFwdCbR64*a) - float64(ictFwdCbG64*bv)) + float64(ictFwdCbB64*c)
+		cr := (float64(ictFwdCrR64*a) - float64(ictFwdCrG64*bv)) - float64(ictFwdCrB64*c)
+		r[i], g[i], b[i] = yv, cb, cr
+	}
+}
+
+// rctInverseI64Generic 纯Go执行int64可逆分量逆变换并校验算术范围
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func rctInverseI64Generic(y, cb, cr []int64) bool {
+	n := len(y)
+	if n == 0 {
+		return true
+	}
+	_ = cb[n-1]
+	_ = cr[n-1]
+	for i := range n {
+		a, b, c := y[i], cb[i], cr[i]
+		if a < -rctI64Range || a > rctI64Range || b < -rctI64Range || b > rctI64Range || c < -rctI64Range || c > rctI64Range {
+			return false
+		}
+		g := a - ((b + c) >> 2)
+		y[i], cb[i], cr[i] = c+g, g, b+g
+	}
+	return true
+}
+
+// rctForwardI64Generic 纯Go执行int64可逆分量正变换并校验算术范围
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func rctForwardI64Generic(r, g, b []int64) bool {
+	n := len(r)
+	if n == 0 {
+		return true
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		a, bv, c := r[i], g[i], b[i]
+		if a < -rctI64Range || a > rctI64Range || bv < -rctI64Range || bv > rctI64Range || c < -rctI64Range || c > rctI64Range {
+			return false
+		}
+		r[i], g[i], b[i] = (a+2*bv+c)>>2, c-bv, a-bv
+	}
+	return true
+}
+
+// dequantStripeF32U32ColGeneric 纯Go将4行条带列优先32位幅度反量化写回4行float32目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func dequantStripeF32U32ColGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, commonHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]float32{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				val := float32((float64(v) + commonHalf) * scale)
+				dsts[r][cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+			}
+		}
+	}
+}
+
+// storeStripeI32U32ColGeneric 纯Go将4行条带列优先32位无损幅度写回4行int32目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, midBit 统一中点位掩码
+func storeStripeI32U32ColGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, midBit uint32) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]int32{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				val := int32(v | midBit)
+				neg := -int32((negBits >> uint(r)) & 1)
+				dsts[r][cx] = (val ^ neg) - neg
+			}
+		}
+	}
+}
+
+// dequantStripeF64U32ColGeneric 纯Go将4行条带列优先32位幅度反量化写回4行float64目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func dequantStripeF64U32ColGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, commonHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]float64{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				val := (float64(v) + commonHalf) * scale
+				dsts[r][cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+			}
+		}
+	}
 }

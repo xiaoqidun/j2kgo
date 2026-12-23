@@ -81,6 +81,14 @@ type compBandMeta struct {
 	roi        uint8
 }
 
+// tileBatchLayouts 保存瓦片当前批次各分量的降分辨率分区、裁剪窗口、32位紧凑标志与量化参数
+type tileBatchLayouts struct {
+	compLayouts [4]componentLayout
+	areas       [4]image.Rectangle
+	useCompact  [4]bool
+	quants      [4]quantization
+}
+
 // init 向image包注册JP2和J2K解码器
 func init() {
 	image.RegisterFormat("jp2", "\x00\x00\x00\x0cjP  \r\n\x87\n", Decode, DecodeConfig)
@@ -777,7 +785,22 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			mctWin := windows[0].Union(windows[1]).Union(windows[2])
 			windows[0], windows[1], windows[2] = mctWin, mctWin, mctWin
 		}
-		samples, count, err := d.reconstructTileBatch(ctx, tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount], limits, workers, pool)
+		batch := d.prepareTileBatchLayouts(tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount])
+		rolled := 0
+		for rCount := maxCount; rCount >= minCount; rCount-- {
+			if canUseRollingComponents(batch.compLayouts[:rCount], batch.areas[:rCount], batch.useCompact[:rCount], limits, workers) {
+				if err := reconstructRollingToRaster(ctx, d.source, batch.compLayouts[:rCount], batch.quants[:rCount], precisions[:rCount], result.components[first:first+rCount], minCount == 3, batch.useCompact[0], limits, workers, pool); err != nil {
+					return err
+				}
+				rolled = rCount
+				break
+			}
+		}
+		if rolled > 0 {
+			first += rolled
+			continue
+		}
+		samples, count, err := d.reconstructTileBatch(ctx, tile, minCount, maxCount, precisions[:maxCount], &batch, limits, workers, pool)
 		if err != nil {
 			return err
 		}
@@ -821,30 +844,26 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 	return nil
 }
 
-// reconstructTileBatch 按内存预算合并同瓦片多分量，统一并发执行码块解码与小波逆变换
-// 入参: ctx Context, tile 瓦片解码状态, first 起始分量索引, minCount 最小合批分量数, maxCount 最大合批分量数, windows 各分量目标窗口, precisions 各分量精度, limits 可用资源限制, workers 并发上限, pool 可复用工作池
-// 返回: [4]tileSamples 各分量重建样本, int 实际合批分量数, error 错误信息
-func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, first, minCount, maxCount int, windows []image.Rectangle, precisions []uint8, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, int, error) {
-	var samples [4]tileSamples
+// prepareTileBatchLayouts 计算瓦片当前批次各分量的降分辨率分区、裁剪窗口、32位紧凑标志与量化参数
+// 入参: tile 瓦片解码状态, first 起始分量索引, minCount 最小合批分量数, maxCount 最大合批分量数, windows 目标窗口切片, precisions 分量精度切片
+// 返回: tileBatchLayouts 批次分区与量化参数汇总
+func (d *Decoder) prepareTileBatchLayouts(tile *tileDecoding, first, minCount, maxCount int, windows []image.Rectangle, precisions []uint8) tileBatchLayouts {
 	params, layouts := tile.params, tile.layouts
-	var compLayouts [4]componentLayout
-	var areas [4]image.Rectangle
-	var useCompact [4]bool
-	var quants [4]quantization
+	var batch tileBatchLayouts
 	for c := range maxCount {
 		layout := layouts[first+c]
 		layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
 		layout.coding.levels -= d.options.Reduce
 		layout.resolutions = layout.resolutions[:layout.coding.levels+1]
-		compLayouts[c] = layout
-		areas[c] = layout.bounds.Intersect(windows[c])
-		quants[c] = params.quant[first+c]
+		batch.compLayouts[c] = layout
+		batch.areas[c] = layout.bounds.Intersect(windows[c])
+		batch.quants[c] = params.quant[first+c]
 	}
 	if minCount == 3 {
 		use32 := params.styles[first].reversible
 		useF32 := !params.styles[first].reversible
 		for c := range 3 {
-			if use32 && !canUseInt32Wavelet(&compLayouts[c], precisions[c]) {
+			if use32 && !canUseInt32Wavelet(&batch.compLayouts[c], precisions[c]) {
 				use32 = false
 			}
 			if useF32 && precisions[c] > 12 {
@@ -852,23 +871,32 @@ func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, 
 			}
 		}
 		compact := use32 || useF32
-		useCompact[0], useCompact[1], useCompact[2] = compact, compact, compact
+		batch.useCompact[0], batch.useCompact[1], batch.useCompact[2] = compact, compact, compact
 		for c := 3; c < maxCount; c++ {
 			if params.styles[first+c].reversible {
-				useCompact[c] = canUseInt32Wavelet(&compLayouts[c], precisions[c])
+				batch.useCompact[c] = canUseInt32Wavelet(&batch.compLayouts[c], precisions[c])
 			} else {
-				useCompact[c] = precisions[c] <= 12
+				batch.useCompact[c] = precisions[c] <= 12
 			}
 		}
-	} else {
-		for c := range maxCount {
-			if params.styles[first+c].reversible {
-				useCompact[c] = canUseInt32Wavelet(&compLayouts[c], precisions[c])
-			} else {
-				useCompact[c] = precisions[c] <= 12
-			}
+		return batch
+	}
+	for c := range maxCount {
+		if params.styles[first+c].reversible {
+			batch.useCompact[c] = canUseInt32Wavelet(&batch.compLayouts[c], precisions[c])
+		} else {
+			batch.useCompact[c] = precisions[c] <= 12
 		}
 	}
+	return batch
+}
+
+// reconstructTileBatch 按内存预算合并同瓦片多分量，统一并发执行码块解码与小波逆变换
+// 入参: ctx Context, tile 瓦片解码状态, minCount 最小合批分量数, maxCount 最大合批分量数, precisions 各分量精度, batch 已计算的批次分区参数, limits 可用资源限制, workers 并发上限, pool 可复用工作池
+// 返回: [4]tileSamples 各分量重建样本, int 实际合批分量数, error 错误信息
+func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, minCount, maxCount int, precisions []uint8, batch *tileBatchLayouts, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, int, error) {
+	var samples [4]tileSamples
+	compLayouts, areas, useCompact, quants := &batch.compLayouts, &batch.areas, &batch.useCompact, &batch.quants
 	count := maxCount
 	if count > minCount {
 		normLimits := limits.normalized()
@@ -1005,6 +1033,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 	defer releasePacketBuf(partBuf)
 	var parts []packetContribution
 	defer func() { budget.used -= uint64(cap(parts)) * 24 }()
+	partArena := packetPartArena{initialCap: min(max(2, params.defaults.layers), 4)}
 	var stream packetByteReader
 	sequence := 0
 	truncated := false
@@ -1200,7 +1229,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 				}
 				retain := (d.options.MaxLayers == 0 || address.layer < d.options.MaxLayers) && address.resolution <= params.styles[address.component].levels-d.options.Reduce
 				var bodyTruncated bool
-				position, bodyTruncated, err = locatePacketPrefix(parts, position, end, retain, last)
+				position, bodyTruncated, err = locatePacketPrefix(parts, position, end, retain, last, &partArena)
 				if err != nil {
 					return err
 				}
@@ -1869,7 +1898,7 @@ func canUseInt32Wavelet(layout *componentLayout, precision uint8) bool {
 					if len(block.segments) == 0 || block.segments[0].retained == 0 {
 						continue
 					}
-					planes := block.bitPlanes - int(layout.roi)
+					planes := int(block.bitPlanes) - int(layout.roi)
 					if planes > maxPlanes {
 						maxPlanes = planes
 					}
@@ -2377,9 +2406,12 @@ func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if uniformLow && rem == 4 && bw >= 4 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
+				simdStoreStripeI32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], midBit32)
+				continue
+			}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if uniformLow {
 				for cx, col := range cols {
@@ -2388,10 +2420,11 @@ func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						if v := mag32[mOff[r]+cx]; v != 0 {
+						if v := mag32[mCol+r]; v != 0 {
 							val := int32(v | midBit32)
 							neg := -int32((negBits >> uint(r)) & 1)
 							dst[dOff[r]+cx] = (val ^ neg) - neg
@@ -2406,10 +2439,11 @@ func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag32[mi]; v != 0 {
 						if low := lowest[mi]; low > 0 {
 							v |= uint32(1) << (low - 1)
@@ -2449,9 +2483,8 @@ func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			for cx, col := range cols {
 				sig := (col >> 1) & rowMask
@@ -2459,10 +2492,11 @@ func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -2504,9 +2538,8 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
@@ -2516,10 +2549,11 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := uint64(mag32[mi]); v != 0 {
 							if uniformLow {
 								v |= midBit64
@@ -2541,10 +2575,11 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
 							v |= midBit64
@@ -2583,9 +2618,12 @@ func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
+			if uniformLow && rem == 4 && bw >= 4 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
+				simdDequantStripeF32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+				continue
+			}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if uniformLow {
 				for cx, col := range cols {
@@ -2594,10 +2632,11 @@ func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						if v := mag32[mOff[r]+cx]; v != 0 {
+						if v := mag32[mCol+r]; v != 0 {
 							val := float32((float64(v) + commonHalf) * scale)
 							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 						}
@@ -2611,10 +2650,11 @@ func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag32[mi]; v != 0 {
 						val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
 						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
@@ -2647,9 +2687,8 @@ func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			for cx, col := range cols {
 				sig := (col >> 1) & rowMask
@@ -2657,10 +2696,11 @@ func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {
@@ -2697,22 +2737,26 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 			rowMask := uint32((1 << uint(rem)) - 1)
 			sBase := sIdx*colStride + 1
 			cols := colStates[sBase : sBase+bw]
-			src0 := y * bw
+			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
-			mOff := [4]int{src0, src0 + bw, src0 + bw*2, src0 + bw*3}
-			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if decoded.use32 {
 				mag32 := decoded.mag32
+				if uniformLow && rem == 4 && bw >= 2 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
+					simdDequantStripeF64U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+					continue
+				}
+				dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 				for cx, col := range cols {
 					sig := (col >> 1) & rowMask
 					if sig == 0 {
 						continue
 					}
 					negBits := col >> 9
+					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
 						sig &= sig - 1
-						mi := mOff[r] + cx
+						mi := mCol + r
 						if v := mag32[mi]; v != 0 {
 							half := commonHalf
 							if !uniformLow {
@@ -2725,6 +2769,7 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 				}
 				continue
 			}
+			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			mag64 := decoded.magnitude
 			for cx, col := range cols {
 				sig := (col >> 1) & rowMask
@@ -2732,10 +2777,11 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 					continue
 				}
 				negBits := col >> 9
+				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
 					sig &= sig - 1
-					mi := mOff[r] + cx
+					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						half := commonHalf
 						if !uniformLow {

@@ -591,7 +591,7 @@ func (b *layoutBudget) add(count, size uint64) error {
 	return err
 }
 
-// makeComponentLayout 按T.800附录B划分分辨率、区域、子带与码块
+// makeComponentLayout 按T.800附录B划分分辨率、区域、子带与码块，采用按分辨率连续分配消除碎片
 // 入参: ctx 上下文, tile 瓦片的参考网格边界, component 分量信息, coding 编码参数, quant 量化参数, budget 分区内存预算
 // 返回: componentLayout 瓦片分量分区, error 错误信息
 func makeComponentLayout(ctx context.Context, tile image.Rectangle, component ComponentInfo, coding codingStyle, quant quantization, budget *layoutBudget) (componentLayout, error) {
@@ -627,87 +627,129 @@ func makeComponentLayout(ctx context.Context, tile image.Rectangle, component Co
 		if err := budget.add(count, 64); err != nil {
 			return componentLayout{}, err
 		}
-		r.precincts = make([]precinctLayout, int(count))
+		orientations := []bandOrientation{bandLL}
+		bandSize := size
+		if level > 0 {
+			orientations = []bandOrientation{bandHL, bandLH, bandHH}
+			bandSize = image.Pt(size.X/2, size.Y/2)
+		}
+		var bandBounds [3]image.Rectangle
+		var bandMaxPlanes [3]int
+		for i, orientation := range orientations {
+			bandBounds[i] = subbandBounds(result.bounds, shift, orientation)
+			index := 0
+			if level > 0 {
+				index = 3*(level-1) + int(orientation)
+			}
+			step, err := quant.step(index, coding.levels)
+			if err != nil {
+				return componentLayout{}, err
+			}
+			bandMaxPlanes[i] = quant.guard + step.exponent - 1
+		}
+		blockSize := image.Pt(min(coding.blockSize.X, bandSize.X), min(coding.blockSize.Y, bandSize.Y))
+		totalBands, err := checkedProduct("band count", count, uint64(len(orientations)), uint64(^uint(0)>>1))
+		if err != nil {
+			return componentLayout{}, err
+		}
+		if err := budget.add(totalBands, 128); err != nil {
+			return componentLayout{}, err
+		}
+		var totalBlocks, totalTrees, totalNodes uint64
 		for py := grid.Min.Y; py < grid.Max.Y; py++ {
+			y := max(int64(tile.Min.Y), int64(py)*int64(size.Y)*(int64(1)<<shift)*int64(component.YStep))
+			if y > int64(^uint(0)>>1) {
+				return componentLayout{}, FormatError("precinct reference coordinate")
+			}
 			for px := grid.Min.X; px < grid.Max.X; px++ {
 				if err := ctx.Err(); err != nil {
 					return componentLayout{}, err
 				}
-				p := &r.precincts[(py-grid.Min.Y)*grid.Dx()+px-grid.Min.X]
 				x := max(int64(tile.Min.X), int64(px)*int64(size.X)*(int64(1)<<shift)*int64(component.XStep))
-				y := max(int64(tile.Min.Y), int64(py)*int64(size.Y)*(int64(1)<<shift)*int64(component.YStep))
-				if x > int64(^uint(0)>>1) || y > int64(^uint(0)>>1) {
+				if x > int64(^uint(0)>>1) {
 					return componentLayout{}, FormatError("precinct reference coordinate")
 				}
-				p.position = image.Pt(int(x), int(y))
-				orientations := []bandOrientation{bandLL}
-				bandSize := size
-				if level > 0 {
-					orientations = []bandOrientation{bandHL, bandLH, bandHH}
-					bandSize = image.Pt(size.X/2, size.Y/2)
-				}
-				if err := budget.add(uint64(len(orientations)), 128); err != nil {
-					return componentLayout{}, err
-				}
-				p.bands = make([]packetBand, len(orientations))
-				for i, orientation := range orientations {
-					band := &p.bands[i]
-					band.orientation = orientation
-					band.bounds = subbandBounds(result.bounds, shift, orientation)
-					index := 0
-					if level > 0 {
-						index = 3*(level-1) + int(orientation)
+				for i := range orientations {
+					area := intersectGridCell(bandBounds[i], px, py, bandSize)
+					if area.Empty() {
+						continue
 					}
-					step, err := quant.step(index, coding.levels)
+					bg := image.Rect(area.Min.X/blockSize.X, area.Min.Y/blockSize.Y, ceilDiv(area.Max.X, blockSize.X), ceilDiv(area.Max.Y, blockSize.Y))
+					n := uint64(bg.Dx()) * uint64(bg.Dy())
+					if err := budget.add(n, 144); err != nil {
+						return componentLayout{}, err
+					}
+					nodes, err := tagTreeNodeCount(bg.Dx(), bg.Dy(), budget.limit/32)
 					if err != nil {
 						return componentLayout{}, err
 					}
-					band.maxPlanes = quant.guard + step.exponent - 1
-					area := intersectGridCell(band.bounds, px, py, bandSize)
-					blockSize := image.Pt(min(coding.blockSize.X, bandSize.X), min(coding.blockSize.Y, bandSize.Y))
-					if err := partitionPacketBand(band, area, blockSize, budget); err != nil {
+					if err := budget.add(uint64(nodes)*2+2, 32); err != nil {
 						return componentLayout{}, err
 					}
+					totalBlocks += n
+					totalTrees += 2
+					totalNodes += uint64(nodes) * 2
+				}
+			}
+		}
+		r.precincts = make([]precinctLayout, int(count))
+		bandsArena := make([]packetBand, int(totalBands))
+		var blocksArena []packetBlock
+		if totalBlocks > 0 {
+			blocksArena = make([]packetBlock, int(totalBlocks))
+		}
+		var treesArena []tagTree
+		if totalTrees > 0 {
+			treesArena = make([]tagTree, int(totalTrees))
+		}
+		var nodesArena []tagNode
+		if totalNodes > 0 {
+			nodesArena = make([]tagNode, int(totalNodes))
+		}
+		bandOff, blockOff, treeOff, nodeOff := 0, 0, 0, 0
+		for py := grid.Min.Y; py < grid.Max.Y; py++ {
+			y := int(max(int64(tile.Min.Y), int64(py)*int64(size.Y)*(int64(1)<<shift)*int64(component.YStep)))
+			for px := grid.Min.X; px < grid.Max.X; px++ {
+				p := &r.precincts[(py-grid.Min.Y)*grid.Dx()+px-grid.Min.X]
+				x := int(max(int64(tile.Min.X), int64(px)*int64(size.X)*(int64(1)<<shift)*int64(component.XStep)))
+				p.position = image.Pt(x, y)
+				p.bands = bandsArena[bandOff : bandOff+len(orientations)]
+				bandOff += len(orientations)
+				for i, orientation := range orientations {
+					band := &p.bands[i]
+					band.orientation = orientation
+					band.bounds = bandBounds[i]
+					band.maxPlanes = bandMaxPlanes[i]
+					area := intersectGridCell(bandBounds[i], px, py, bandSize)
+					if area.Empty() {
+						continue
+					}
+					bg := image.Rect(area.Min.X/blockSize.X, area.Min.Y/blockSize.Y, ceilDiv(area.Max.X, blockSize.X), ceilDiv(area.Max.Y, blockSize.Y))
+					n := bg.Dx() * bg.Dy()
+					band.blocks = blocksArena[blockOff : blockOff+n]
+					blockOff += n
+					for by := bg.Min.Y; by < bg.Max.Y; by++ {
+						for bx := bg.Min.X; bx < bg.Max.X; bx++ {
+							block := &band.blocks[(by-bg.Min.Y)*bg.Dx()+bx-bg.Min.X]
+							block.bounds = intersectGridCell(area, bx, by, blockSize)
+							block.budget = budget
+						}
+					}
+					nodes, _ := tagTreeNodeCount(bg.Dx(), bg.Dy(), budget.limit/32)
+					inc := &treesArena[treeOff]
+					zero := &treesArena[treeOff+1]
+					treeOff += 2
+					initTagTree(inc, nodesArena[nodeOff:nodeOff+nodes], bg.Dx(), bg.Dy())
+					nodeOff += nodes
+					initTagTree(zero, nodesArena[nodeOff:nodeOff+nodes], bg.Dx(), bg.Dy())
+					nodeOff += nodes
+					band.inclusion = inc
+					band.zeroPlanes = zero
 				}
 			}
 		}
 	}
 	return result, nil
-}
-
-// partitionPacketBand 创建区域内码块及两棵标签树
-// 入参: band 子带, area 区域边界, size 码块尺寸, budget 分区预算
-// 返回: error 错误信息
-func partitionPacketBand(band *packetBand, area image.Rectangle, size image.Point, budget *layoutBudget) error {
-	if area.Empty() {
-		return nil
-	}
-	grid := image.Rect(area.Min.X/size.X, area.Min.Y/size.Y, ceilDiv(area.Max.X, size.X), ceilDiv(area.Max.Y, size.Y))
-	n := uint64(grid.Dx()) * uint64(grid.Dy())
-	if err := budget.add(n, 128); err != nil {
-		return err
-	}
-	nodes, err := tagTreeNodeCount(grid.Dx(), grid.Dy(), budget.limit/32)
-	if err != nil {
-		return err
-	}
-	if err := budget.add(uint64(nodes)*2+2, 32); err != nil {
-		return err
-	}
-	band.blocks = make([]packetBlock, int(n))
-	for y := grid.Min.Y; y < grid.Max.Y; y++ {
-		for x := grid.Min.X; x < grid.Max.X; x++ {
-			block := &band.blocks[(y-grid.Min.Y)*grid.Dx()+x-grid.Min.X]
-			block.bounds = intersectGridCell(area, x, y, size)
-			block.budget = budget
-		}
-	}
-	band.inclusion, err = newTagTree(grid.Dx(), grid.Dy(), nil, Limits{MaxMemoryBytes: budget.limit})
-	if err != nil {
-		return err
-	}
-	band.zeroPlanes, err = newTagTree(grid.Dx(), grid.Dy(), nil, Limits{MaxMemoryBytes: budget.limit})
-	return err
 }
 
 // reduceBounds 将非负边界映射到指定低分辨率网格

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build amd64
+//go:build amd64 && !purego
 
 #include "textflag.h"
 
@@ -61,6 +61,46 @@ GLOBL sigIdxInit<>(SB), RODATA|NOPTR, $32
 DATA sigConsts<>+0(SB)/2, $0x2000
 DATA sigConsts<>+2(SB)/2, $16
 GLOBL sigConsts<>(SB), RODATA|NOPTR, $4
+
+DATA ictF64Consts<>+0(SB)/8, $1.402
+DATA ictF64Consts<>+8(SB)/8, $0.34413
+DATA ictF64Consts<>+16(SB)/8, $0.71414
+DATA ictF64Consts<>+24(SB)/8, $1.772
+GLOBL ictF64Consts<>(SB), RODATA|NOPTR, $32
+
+DATA ictFwdF64Consts<>+0(SB)/8, $0.299
+DATA ictFwdF64Consts<>+8(SB)/8, $0.587
+DATA ictFwdF64Consts<>+16(SB)/8, $0.114
+DATA ictFwdF64Consts<>+24(SB)/8, $-0.16875
+DATA ictFwdF64Consts<>+32(SB)/8, $0.33126
+DATA ictFwdF64Consts<>+40(SB)/8, $0.5
+DATA ictFwdF64Consts<>+48(SB)/8, $0.41869
+DATA ictFwdF64Consts<>+56(SB)/8, $0.08131
+GLOBL ictFwdF64Consts<>(SB), RODATA|NOPTR, $64
+
+DATA rctI64Consts<>+0(SB)/8, $0x9000000000000000
+DATA rctI64Consts<>+8(SB)/8, $0xa000000000000000
+DATA rctI64Consts<>+16(SB)/8, $0x8000000000000000
+DATA rctI64Consts<>+24(SB)/8, $0x2000000000000000
+GLOBL rctI64Consts<>(SB), RODATA|NOPTR, $32
+
+DATA dequantColConsts<>+0(SB)/4, $30
+DATA dequantColConsts<>+4(SB)/4, $29
+DATA dequantColConsts<>+8(SB)/4, $28
+DATA dequantColConsts<>+12(SB)/4, $27
+DATA dequantColConsts<>+16(SB)/4, $22
+DATA dequantColConsts<>+20(SB)/4, $21
+DATA dequantColConsts<>+24(SB)/4, $20
+DATA dequantColConsts<>+28(SB)/4, $19
+DATA dequantColConsts<>+32(SB)/4, $0x80000000
+DATA dequantColConsts<>+36(SB)/4, $0x80000000
+DATA dequantColConsts<>+40(SB)/4, $0x80000000
+DATA dequantColConsts<>+44(SB)/4, $0x80000000
+DATA dequantColConsts<>+48(SB)/8, $0x8000000000000000
+DATA dequantColConsts<>+56(SB)/8, $0x8000000000000000
+DATA dequantColConsts<>+64(SB)/8, $0x8000000000000000
+DATA dequantColConsts<>+72(SB)/8, $0x8000000000000000
+GLOBL dequantColConsts<>(SB), RODATA|NOPTR, $80
 
 TEXT ·hasAVX2Asm(SB), NOSPLIT, $0-1
 	MOVL $1, AX
@@ -2247,4 +2287,452 @@ tail_next:
 done:
 	VZEROUPPER
 	MOVQ R8, ret+24(FP)
+	RET
+
+TEXT ·ictInverseF64AVX2(SB), NOSPLIT, $0-32
+	MOVQ y+0(FP), DI
+	MOVQ cb+8(FP), SI
+	MOVQ cr+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSD ictF64Consts<>+0(SB), Y0
+	VBROADCASTSD ictF64Consts<>+8(SB), Y1
+	VBROADCASTSD ictF64Consts<>+16(SB), Y2
+	VBROADCASTSD ictF64Consts<>+24(SB), Y3
+	SHLQ $3, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPD (DI)(AX*1), Y4
+	VMOVUPD (SI)(AX*1), Y5
+	VMOVUPD (DX)(AX*1), Y6
+	VMULPD  Y0, Y6, Y7
+	VADDPD  Y4, Y7, Y7
+	VMULPD  Y1, Y5, Y8
+	VSUBPD  Y8, Y4, Y8
+	VMULPD  Y2, Y6, Y9
+	VSUBPD  Y9, Y8, Y8
+	VMULPD  Y3, Y5, Y9
+	VADDPD  Y4, Y9, Y9
+	VMOVUPD Y7, (DI)(AX*1)
+	VMOVUPD Y8, (SI)(AX*1)
+	VMOVUPD Y9, (DX)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·ictForwardF64AVX2(SB), NOSPLIT, $0-32
+	MOVQ rp+0(FP), DI
+	MOVQ gp+8(FP), SI
+	MOVQ bp+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSD ictFwdF64Consts<>+0(SB), Y0
+	VBROADCASTSD ictFwdF64Consts<>+8(SB), Y1
+	VBROADCASTSD ictFwdF64Consts<>+16(SB), Y2
+	VBROADCASTSD ictFwdF64Consts<>+24(SB), Y3
+	VBROADCASTSD ictFwdF64Consts<>+32(SB), Y4
+	VBROADCASTSD ictFwdF64Consts<>+40(SB), Y5
+	VBROADCASTSD ictFwdF64Consts<>+48(SB), Y6
+	VBROADCASTSD ictFwdF64Consts<>+56(SB), Y7
+	SHLQ $3, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  done
+	VMOVUPD (DI)(AX*1), Y8
+	VMOVUPD (SI)(AX*1), Y9
+	VMOVUPD (DX)(AX*1), Y10
+	VMULPD  Y0, Y8, Y11
+	VMULPD  Y1, Y9, Y12
+	VADDPD  Y12, Y11, Y11
+	VMULPD  Y2, Y10, Y12
+	VADDPD  Y12, Y11, Y11
+	VMULPD  Y3, Y8, Y12
+	VMULPD  Y4, Y9, Y13
+	VSUBPD  Y13, Y12, Y12
+	VMULPD  Y5, Y10, Y13
+	VADDPD  Y13, Y12, Y12
+	VMULPD  Y5, Y8, Y13
+	VMULPD  Y6, Y9, Y14
+	VSUBPD  Y14, Y13, Y13
+	VMULPD  Y7, Y10, Y14
+	VSUBPD  Y14, Y13, Y13
+	VMOVUPD Y11, (DI)(AX*1)
+	VMOVUPD Y12, (SI)(AX*1)
+	VMOVUPD Y13, (DX)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·rctInverseI64AVX2(SB), NOSPLIT, $0-33
+	MOVQ y+0(FP), DI
+	MOVQ cb+8(FP), SI
+	MOVQ cr+16(FP), DX
+	MOVQ n+24(FP), CX
+	VPBROADCASTQ rctI64Consts<>+0(SB), Y0
+	VPBROADCASTQ rctI64Consts<>+8(SB), Y1
+	VPBROADCASTQ rctI64Consts<>+16(SB), Y2
+	VPBROADCASTQ rctI64Consts<>+24(SB), Y3
+	SHLQ $3, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  ok
+	VMOVDQU  (DI)(AX*1), Y4
+	VMOVDQU  (SI)(AX*1), Y5
+	VMOVDQU  (DX)(AX*1), Y6
+	VPADDQ   Y0, Y4, Y7
+	VPCMPGTQ Y1, Y7, Y7
+	VPADDQ   Y0, Y5, Y8
+	VPCMPGTQ Y1, Y8, Y8
+	VPOR     Y8, Y7, Y7
+	VPADDQ   Y0, Y6, Y8
+	VPCMPGTQ Y1, Y8, Y8
+	VPOR     Y8, Y7, Y7
+	VPTEST   Y7, Y7
+	JNZ      fail
+	VPADDQ   Y6, Y5, Y7
+	VPXOR    Y2, Y7, Y7
+	VPSRLQ   $2, Y7, Y7
+	VPSUBQ   Y3, Y7, Y7
+	VPSUBQ   Y7, Y4, Y7
+	VPADDQ   Y7, Y6, Y4
+	VPADDQ   Y7, Y5, Y6
+	VMOVDQU  Y4, (DI)(AX*1)
+	VMOVDQU  Y7, (SI)(AX*1)
+	VMOVDQU  Y6, (DX)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+ok:
+	VZEROUPPER
+	MOVB $1, ret+32(FP)
+	RET
+fail:
+	VZEROUPPER
+	MOVB $0, ret+32(FP)
+	RET
+
+TEXT ·rctForwardI64AVX2(SB), NOSPLIT, $0-33
+	MOVQ rp+0(FP), DI
+	MOVQ gp+8(FP), SI
+	MOVQ bp+16(FP), DX
+	MOVQ n+24(FP), CX
+	VPBROADCASTQ rctI64Consts<>+0(SB), Y0
+	VPBROADCASTQ rctI64Consts<>+8(SB), Y1
+	VPBROADCASTQ rctI64Consts<>+16(SB), Y2
+	VPBROADCASTQ rctI64Consts<>+24(SB), Y3
+	SHLQ $3, CX
+	XORQ AX, AX
+loop:
+	CMPQ AX, CX
+	JGE  ok
+	VMOVDQU  (DI)(AX*1), Y4
+	VMOVDQU  (SI)(AX*1), Y5
+	VMOVDQU  (DX)(AX*1), Y6
+	VPADDQ   Y0, Y4, Y7
+	VPCMPGTQ Y1, Y7, Y7
+	VPADDQ   Y0, Y5, Y8
+	VPCMPGTQ Y1, Y8, Y8
+	VPOR     Y8, Y7, Y7
+	VPADDQ   Y0, Y6, Y8
+	VPCMPGTQ Y1, Y8, Y8
+	VPOR     Y8, Y7, Y7
+	VPTEST   Y7, Y7
+	JNZ      fail
+	VPADDQ   Y5, Y5, Y7
+	VPADDQ   Y4, Y7, Y7
+	VPADDQ   Y6, Y7, Y7
+	VPXOR    Y2, Y7, Y7
+	VPSRLQ   $2, Y7, Y7
+	VPSUBQ   Y3, Y7, Y7
+	VPSUBQ   Y5, Y6, Y8
+	VPSUBQ   Y5, Y4, Y9
+	VMOVDQU  Y7, (DI)(AX*1)
+	VMOVDQU  Y8, (SI)(AX*1)
+	VMOVDQU  Y9, (DX)(AX*1)
+	ADDQ $32, AX
+	JMP  loop
+ok:
+	VZEROUPPER
+	MOVB $1, ret+32(FP)
+	RET
+fail:
+	VZEROUPPER
+	MOVB $0, ret+32(FP)
+	RET
+
+TEXT ·dequantStripeF32U32ColAVX2(SB), NOSPLIT, $0-72
+	MOVQ cols+0(FP), DI
+	MOVQ mag32+8(FP), SI
+	MOVQ dst0+16(FP), R8
+	MOVQ dst1+24(FP), R9
+	MOVQ dst2+32(FP), R10
+	MOVQ dst3+40(FP), R11
+	MOVQ n+48(FP), CX
+	VBROADCASTSD commonHalf+56(FP), Y0
+	VBROADCASTSD scale+64(FP), Y1
+	VMOVDQU dequantColConsts<>+0(SB), X2
+	VMOVDQU dequantColConsts<>+16(SB), X3
+	VMOVDQU dequantColConsts<>+32(SB), X12
+	VPXOR   X13, X13, X13
+loop:
+	TESTQ CX, CX
+	JLE   done
+	MOVL  0(DI), AX
+	ORL   4(DI), AX
+	ORL   8(DI), AX
+	ORL   12(DI), AX
+	TESTL $0x1e, AX
+	JZ    skip4
+	VMOVDQU      0(SI), X4
+	VCVTDQ2PD    X4, Y15
+	VADDPD       Y0, Y15, Y15
+	VMULPD       Y1, Y15, Y15
+	VCVTPD2PSY   Y15, X15
+	VPCMPEQD     X13, X4, X4
+	VPBROADCASTD 0(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X4, X4
+	VPSLLVD      X3, X14, X8
+	VPAND        X12, X8, X8
+	VPXOR        X8, X15, X15
+	VPAND        X4, X15, X4
+	VMOVDQU      16(SI), X5
+	VCVTDQ2PD    X5, Y15
+	VADDPD       Y0, Y15, Y15
+	VMULPD       Y1, Y15, Y15
+	VCVTPD2PSY   Y15, X15
+	VPCMPEQD     X13, X5, X5
+	VPBROADCASTD 4(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X5, X5
+	VPSLLVD      X3, X14, X8
+	VPAND        X12, X8, X8
+	VPXOR        X8, X15, X15
+	VPAND        X5, X15, X5
+	VMOVDQU      32(SI), X6
+	VCVTDQ2PD    X6, Y15
+	VADDPD       Y0, Y15, Y15
+	VMULPD       Y1, Y15, Y15
+	VCVTPD2PSY   Y15, X15
+	VPCMPEQD     X13, X6, X6
+	VPBROADCASTD 8(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X6, X6
+	VPSLLVD      X3, X14, X8
+	VPAND        X12, X8, X8
+	VPXOR        X8, X15, X15
+	VPAND        X6, X15, X6
+	VMOVDQU      48(SI), X7
+	VCVTDQ2PD    X7, Y15
+	VADDPD       Y0, Y15, Y15
+	VMULPD       Y1, Y15, Y15
+	VCVTPD2PSY   Y15, X15
+	VPCMPEQD     X13, X7, X7
+	VPBROADCASTD 12(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X7, X7
+	VPSLLVD      X3, X14, X8
+	VPAND        X12, X8, X8
+	VPXOR        X8, X15, X15
+	VPAND        X7, X15, X7
+	VUNPCKLPS    X5, X4, X8
+	VUNPCKHPS    X5, X4, X9
+	VUNPCKLPS    X7, X6, X10
+	VUNPCKHPS    X7, X6, X11
+	VSHUFPS      $0x44, X10, X8, X4
+	VSHUFPS      $0xee, X10, X8, X5
+	VSHUFPS      $0x44, X11, X9, X6
+	VSHUFPS      $0xee, X11, X9, X7
+	VMOVUPS      X4, (R8)
+	VMOVUPS      X5, (R9)
+	VMOVUPS      X6, (R10)
+	VMOVUPS      X7, (R11)
+skip4:
+	ADDQ $16, DI
+	ADDQ $64, SI
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $4, CX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·storeStripeI32U32ColAVX2(SB), NOSPLIT, $0-60
+	MOVQ cols+0(FP), DI
+	MOVQ mag32+8(FP), SI
+	MOVQ dst0+16(FP), R8
+	MOVQ dst1+24(FP), R9
+	MOVQ dst2+32(FP), R10
+	MOVQ dst3+40(FP), R11
+	MOVQ n+48(FP), CX
+	MOVL midBit+56(FP), AX
+	VMOVD AX, X0
+	VPBROADCASTD X0, X0
+	VMOVDQU dequantColConsts<>+0(SB), X2
+	VMOVDQU dequantColConsts<>+16(SB), X3
+	VPXOR   X13, X13, X13
+loop:
+	TESTQ CX, CX
+	JLE   done
+	MOVL  0(DI), AX
+	ORL   4(DI), AX
+	ORL   8(DI), AX
+	ORL   12(DI), AX
+	TESTL $0x1e, AX
+	JZ    skip4
+	VMOVDQU      0(SI), X4
+	VPCMPEQD     X13, X4, X15
+	VPBROADCASTD 0(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X15, X15
+	VPSLLVD      X3, X14, X8
+	VPSRAD       $31, X8, X8
+	VPOR         X0, X4, X4
+	VPXOR        X8, X4, X4
+	VPSUBD       X8, X4, X4
+	VPAND        X15, X4, X4
+	VMOVDQU      16(SI), X5
+	VPCMPEQD     X13, X5, X15
+	VPBROADCASTD 4(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X15, X15
+	VPSLLVD      X3, X14, X8
+	VPSRAD       $31, X8, X8
+	VPOR         X0, X5, X5
+	VPXOR        X8, X5, X5
+	VPSUBD       X8, X5, X5
+	VPAND        X15, X5, X5
+	VMOVDQU      32(SI), X6
+	VPCMPEQD     X13, X6, X15
+	VPBROADCASTD 8(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X15, X15
+	VPSLLVD      X3, X14, X8
+	VPSRAD       $31, X8, X8
+	VPOR         X0, X6, X6
+	VPXOR        X8, X6, X6
+	VPSUBD       X8, X6, X6
+	VPAND        X15, X6, X6
+	VMOVDQU      48(SI), X7
+	VPCMPEQD     X13, X7, X15
+	VPBROADCASTD 12(DI), X14
+	VPSLLVD      X2, X14, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X15, X15
+	VPSLLVD      X3, X14, X8
+	VPSRAD       $31, X8, X8
+	VPOR         X0, X7, X7
+	VPXOR        X8, X7, X7
+	VPSUBD       X8, X7, X7
+	VPAND        X15, X7, X7
+	VPUNPCKLDQ   X5, X4, X8
+	VPUNPCKHDQ   X5, X4, X9
+	VPUNPCKLDQ   X7, X6, X10
+	VPUNPCKHDQ   X7, X6, X11
+	VPUNPCKLQDQ  X10, X8, X4
+	VPUNPCKHQDQ  X10, X8, X5
+	VPUNPCKLQDQ  X11, X9, X6
+	VPUNPCKHQDQ  X11, X9, X7
+	VMOVDQU      X4, (R8)
+	VMOVDQU      X5, (R9)
+	VMOVDQU      X6, (R10)
+	VMOVDQU      X7, (R11)
+skip4:
+	ADDQ $16, DI
+	ADDQ $64, SI
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $4, CX
+	JMP  loop
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·dequantStripeF64U32ColAVX2(SB), NOSPLIT, $0-72
+	MOVQ cols+0(FP), DI
+	MOVQ mag32+8(FP), SI
+	MOVQ dst0+16(FP), R8
+	MOVQ dst1+24(FP), R9
+	MOVQ dst2+32(FP), R10
+	MOVQ dst3+40(FP), R11
+	MOVQ n+48(FP), CX
+	VBROADCASTSD commonHalf+56(FP), Y0
+	VBROADCASTSD scale+64(FP), Y1
+	VMOVDQU dequantColConsts<>+0(SB), X2
+	VMOVDQU dequantColConsts<>+16(SB), X3
+	VMOVDQU dequantColConsts<>+48(SB), Y12
+	VPXOR   X13, X13, X13
+loop:
+	TESTQ CX, CX
+	JLE   done
+	MOVL  0(DI), AX
+	ORL   4(DI), AX
+	TESTL $0x1e, AX
+	JZ    skip2
+	VMOVDQU      0(SI), X14
+	VCVTDQ2PD    X14, Y4
+	VADDPD       Y0, Y4, Y4
+	VMULPD       Y1, Y4, Y4
+	VPCMPEQD     X13, X14, X14
+	VPBROADCASTD 0(DI), X15
+	VPSLLVD      X2, X15, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X14, X14
+	VPMOVSXDQ    X14, Y14
+	VPSLLVD      X3, X15, X8
+	VPSRAD       $31, X8, X8
+	VPMOVSXDQ    X8, Y8
+	VANDPD       Y12, Y8, Y8
+	VXORPD       Y8, Y4, Y4
+	VANDPD       Y14, Y4, Y4
+	VMOVDQU      16(SI), X14
+	VCVTDQ2PD    X14, Y5
+	VADDPD       Y0, Y5, Y5
+	VMULPD       Y1, Y5, Y5
+	VPCMPEQD     X13, X14, X14
+	VPBROADCASTD 4(DI), X15
+	VPSLLVD      X2, X15, X8
+	VPSRAD       $31, X8, X8
+	VPANDN       X8, X14, X14
+	VPMOVSXDQ    X14, Y14
+	VPSLLVD      X3, X15, X8
+	VPSRAD       $31, X8, X8
+	VPMOVSXDQ    X8, Y8
+	VANDPD       Y12, Y8, Y8
+	VXORPD       Y8, Y5, Y5
+	VANDPD       Y14, Y5, Y5
+	VUNPCKLPD    Y5, Y4, Y6
+	VUNPCKHPD    Y5, Y4, Y7
+	VMOVUPD      X6, (R8)
+	VMOVUPD      X7, (R9)
+	VEXTRACTF128 $1, Y6, (R10)
+	VEXTRACTF128 $1, Y7, (R11)
+skip2:
+	ADDQ $8, DI
+	ADDQ $32, SI
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $2, CX
+	JMP  loop
+done:
+	VZEROUPPER
 	RET

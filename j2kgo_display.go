@@ -2187,6 +2187,25 @@ func (d *Decoder) decodeTileDirectWorkers(ctx context.Context, tile int, target 
 // 返回: error 错误信息
 func (d *Decoder) reconstructTileDirectWorkers(ctx context.Context, tile *tileDecoding, target *directDisplayTarget, limits Limits, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
+	var firstBatch tileBatchLayouts
+	hasFirstBatch := false
+	if n := len(layouts); n > 0 && n <= 4 {
+		minCount := 1
+		if params.defaults.mct {
+			minCount = 3
+		}
+		var windows [4]image.Rectangle
+		var precisions [4]uint8
+		for c := range n {
+			windows[c] = target.grid
+			precisions[c] = 8
+		}
+		firstBatch = d.prepareTileBatchLayouts(tile, 0, minCount, n, windows[:n], precisions[:n])
+		hasFirstBatch = true
+		if canUseRollingComponents(firstBatch.compLayouts[:n], firstBatch.areas[:n], firstBatch.useCompact[:n], limits, workers) {
+			return reconstructRollingToDirect(ctx, d.source, firstBatch.compLayouts[:n], firstBatch.quants[:n], target, params.defaults.mct, firstBatch.useCompact[0], limits, workers, pool)
+		}
+	}
 	syccDone := false
 	for first := 0; first < len(layouts); {
 		minCount := 1
@@ -2200,7 +2219,13 @@ func (d *Decoder) reconstructTileDirectWorkers(ctx context.Context, tile *tileDe
 			windows[c] = target.grid
 			precisions[c] = 8
 		}
-		samples, count, err := d.reconstructTileBatch(ctx, tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount], limits, workers, pool)
+		var batch tileBatchLayouts
+		if first == 0 && hasFirstBatch {
+			batch = firstBatch
+		} else {
+			batch = d.prepareTileBatchLayouts(tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount])
+		}
+		samples, count, err := d.reconstructTileBatch(ctx, tile, minCount, maxCount, precisions[:maxCount], &batch, limits, workers, pool)
 		if err != nil {
 			return err
 		}

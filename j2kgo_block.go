@@ -34,15 +34,15 @@ const t1MaxStateElems = 8192
 // t1MaxColElems 含左右1列哨兵的最大合法码块条带列打包状态数量，覆盖819×5宽扁码块上界1642并取2048
 const t1MaxColElems = 2048
 
+// t1MaxMagElems 解码端4行条带列优先幅度与最低位平面缓冲上界，覆盖819×5宽扁码块6552并取8192
+const t1MaxMagElems = 8192
+
 // 单uint32解码列打包状态字位布局，覆盖本列4行及上下相邻条带各1行边界
 const (
 	colSigMask  uint32 = 0x0000003f
-	colSig4Mask uint32 = 0x0000001e
 	colVisMask  uint32 = 0x000f0000
 	colUpSigBit uint32 = 1 << 0
-	colUpNegBit uint32 = 1 << 8
 	colDnSigBit uint32 = 1 << 5
-	colDnNegBit uint32 = 1 << 13
 )
 
 // 单uint16码块状态字位布局，合并8邻域显著掩码、正交邻域符号与样本状态
@@ -56,10 +56,6 @@ const (
 	t1NbrSW   uint16 = 1 << 6
 	t1NbrSE   uint16 = 1 << 7
 	t1NbrMask uint16 = 0xff
-	t1NegW    uint16 = 1 << 8
-	t1NegE    uint16 = 1 << 9
-	t1NegN    uint16 = 1 << 10
-	t1NegS    uint16 = 1 << 11
 	t1Sig     uint16 = 1 << 12
 	t1Neg     uint16 = 1 << 13
 	t1Visited uint16 = 1 << 14
@@ -128,7 +124,7 @@ type codeBlock struct {
 	stripeUnsig     [256]uint16
 	stripeOr32      [256]uint32
 	stripeOr32Valid bool
-	roiBits         [64]uint64
+	roiBits         [128]uint64
 }
 
 // reuseCodeBlock 校验码块参数，按位宽选择幅度缓冲并清空条带列优先紧凑状态表
@@ -209,15 +205,24 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 	colStride := width + 2
 	stripes := (height + 3) >> 2
 	colN := stripes * colStride
-	if buffer == nil || cap(buffer.mag32) < n || cap(buffer.lowest) < n {
+	magN := stripes * (width << 2)
+	if buffer == nil {
 		buffer = &codeBlock{
-			mag32:     make([]uint32, n),
+			mag32:     make([]uint32, magN),
 			colStates: make([]uint32, max(colN, t1MaxColElems)),
-			lowest:    make([]uint8, n),
+			lowest:    make([]uint8, magN),
 		}
-	} else if cap(buffer.colStates) < colN {
-		buffer.colStates = make([]uint32, max(colN, t1MaxColElems))
-		buffer.colDirtyLen = 0
+	} else {
+		if cap(buffer.mag32) < magN {
+			buffer.mag32 = make([]uint32, max(magN, t1MaxMagElems))
+		}
+		if cap(buffer.lowest) < magN {
+			buffer.lowest = make([]uint8, max(magN, t1MaxMagElems))
+		}
+		if cap(buffer.colStates) < colN {
+			buffer.colStates = make([]uint32, max(colN, t1MaxColElems))
+			buffer.colDirtyLen = 0
+		}
 	}
 	needUnsig := !buffer.useColStates || buffer.width != width || buffer.height != height
 	if !buffer.useColStates {
@@ -252,14 +257,14 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 		clear(buffer.roiBits[:])
 		buffer.roiDirty = false
 	}
-	lowest := buffer.lowest[:n]
-	mag32 := buffer.mag32[:n]
+	lowest := buffer.lowest[:magN]
+	mag32 := buffer.mag32[:magN]
 	mag64 := buffer.magnitude
 	if !use32 {
-		if cap(mag64) < n {
-			mag64 = make([]uint64, n)
+		if cap(mag64) < magN {
+			mag64 = make([]uint64, magN)
 		} else {
-			mag64 = mag64[:n]
+			mag64 = mag64[:magN]
 		}
 	}
 	buffer.width = width
@@ -282,11 +287,29 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 	return buffer, nil
 }
 
-// prepareColStates 将外部通过reuseCodeBlock初始化的码块切换至干净的列打包解码状态
+// prepareColStates 将外部通过reuseCodeBlock初始化的码块切换至干净的列打包解码状态与条带列优先幅度缓冲
 func (b *codeBlock) prepareColStates() {
 	colStride := b.width + 2
 	stripes := (b.height + 3) >> 2
 	colN := stripes * colStride
+	magN := stripes * (b.width << 2)
+	if cap(b.mag32) < magN {
+		b.mag32 = make([]uint32, max(magN, t1MaxMagElems))
+	} else {
+		b.mag32 = b.mag32[:magN]
+	}
+	if cap(b.lowest) < magN {
+		b.lowest = make([]uint8, max(magN, t1MaxMagElems))
+	} else {
+		b.lowest = b.lowest[:magN]
+	}
+	if !b.use32 {
+		if cap(b.magnitude) < magN {
+			b.magnitude = make([]uint64, magN)
+		} else {
+			b.magnitude = b.magnitude[:magN]
+		}
+	}
 	if cap(b.colStates) < colN {
 		b.colStates = make([]uint32, max(colN, t1MaxColElems))
 	} else {
@@ -930,7 +953,7 @@ func (b *codeBlock) decodeSPPMQ(plane int, mq *mqDecoder) {
 	b.decodeSPPMQSlow(plane, mq)
 }
 
-// decodeSPPMQUniform32 在统一最低精度32位模式下采用64位打包MQ状态、3次查表OR与8寄存器符号调用执行显著性传播遍
+// decodeSPPMQUniform32 在统一最低精度32位模式下采用64位打包MQ状态、条带列优先幅度与8寄存器符号调用执行显著性传播遍
 // 入参: plane 位平面, mq MQ解码器
 func (b *codeBlock) decodeSPPMQUniform32(plane int, mq *mqDecoder) {
 	w, h, colStride := b.width, b.height, b.colStride
@@ -948,7 +971,7 @@ func (b *codeBlock) decodeSPPMQUniform32(plane int, mq *mqDecoder) {
 		b.stripeState[sIdx&255] |= stripeHasVisited
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+w+2]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
 		cL := uint32(0)
@@ -971,6 +994,7 @@ func (b *codeBlock) decodeSPPMQUniform32(plane int, mq *mqDecoder) {
 			}
 			cM |= cand << 16
 			nbr32 := t1NbrLeftLUT[l6] | t1NbrMidLUT[m6] | t1NbrRightLUT[r6]
+			mCol := mStripe0 + ((x - 1) << 2)
 			for cand != 0 {
 				r := bits.TrailingZeros32(cand)
 				cand &= cand - 1
@@ -1035,7 +1059,7 @@ func (b *codeBlock) decodeSPPMQUniform32(plane int, mq *mqDecoder) {
 						continue
 					}
 				}
-				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mCol+r)<<32 | planeHi
 				cM, a, c, ct, cLimit = b.decodeSignColUniform32(mq, cM, posInfo, a, c, ct, cLimit)
 				if r+1 < rows {
 					nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -1070,7 +1094,7 @@ func (b *codeBlock) decodeSPPMQSlow(plane int, mq *mqDecoder) {
 		b.stripeState[sIdx&255] |= stripeHasVisited
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+w+2]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
 		cL := uint32(0)
@@ -1157,7 +1181,7 @@ func (b *codeBlock) decodeSPPMQSlow(plane int, mq *mqDecoder) {
 						continue
 					}
 				}
-				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mStripe0+((x-1)<<2)+r)<<32 | planeHi
 				cM, a, c, ct, cLimit = b.decodeSignCol(mq, cM, posInfo, a, c, ct, cLimit)
 				if r+1 < rows {
 					nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -1188,7 +1212,7 @@ func (b *codeBlock) decodeSPPRaw(plane int, raw *rawBits) error {
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+colStride]
 		_ = sCols[w+1]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
 		cL := uint32(0)
@@ -1222,7 +1246,7 @@ func (b *codeBlock) decodeSPPRaw(plane int, raw *rawBits) error {
 				}
 				if bit != 0 {
 					var err error
-					cM, err = b.decodeSignColRaw(cM, sBase, x, stripe+r, r, mRow0+r*w+x0, plane, raw)
+					cM, err = b.decodeSignColRaw(cM, sBase, x, stripe+r, r, mStripe0+(x0<<2)+r, plane, raw)
 					if err != nil {
 						sCols[x] = cM
 						return err
@@ -1271,10 +1295,10 @@ func (b *codeBlock) decodeMRPMQUniform32(plane int, mq *mqDecoder) {
 		}
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+w+2]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
-		mSlice := mag32[mRow0 : mRow0+rows*w]
+		mSlice := mag32[mStripe0 : mStripe0+(w<<2)]
 		for x := 1; x <= w; x++ {
 			cM := sCols[x]
 			m := ((cM >> 1) &^ (cM >> 16)) & rowMask4
@@ -1290,17 +1314,17 @@ func (b *codeBlock) decodeMRPMQUniform32(plane int, mq *mqDecoder) {
 				pack := m | (firstRef << 8) | (hasNbr4 << 16)
 				if firstRef != m {
 					mq.states[16] = st16
-					a, c, ct, cLimit = b.decodeMRPFirstCol32(mq, uint32(mRow0+x-1), pack, bitMask, a, c, ct, cLimit)
+					a, c, ct, cLimit = b.decodeMRPFirstCol32(mq, uint32(mStripe0+((x-1)<<2)), pack, bitMask, a, c, ct, cLimit)
 					st16 = mq.states[16]
 				} else {
-					a, c, ct, cLimit = b.decodeMRPFirstCol32(mq, uint32(mRow0+x-1), pack, bitMask, a, c, ct, cLimit)
+					a, c, ct, cLimit = b.decodeMRPFirstCol32(mq, uint32(mStripe0+((x-1)<<2)), pack, bitMask, a, c, ct, cLimit)
 				}
 				continue
 			}
-			x0 := x - 1
+			mCol := (x - 1) << 2
 			if m == 0xf {
-				mi := x0
-				for range 4 {
+				colMag := mSlice[mCol : mCol+4]
+				for r := range 4 {
 					qe := uint32(st16 >> 32)
 					a -= qe
 					var bit uint8
@@ -1348,8 +1372,7 @@ func (b *codeBlock) decodeMRPMQUniform32(plane int, mq *mqDecoder) {
 					} else {
 						bit, st16, a, c, ct, cLimit = mq.decodeSlowStdReg(st16, a, c, ct)
 					}
-					mSlice[mi] |= (-uint32(bit)) & bitMask
-					mi += w
+					colMag[r] |= (-uint32(bit)) & bitMask
 				}
 				continue
 			}
@@ -1403,7 +1426,7 @@ func (b *codeBlock) decodeMRPMQUniform32(plane int, mq *mqDecoder) {
 				} else {
 					bit, st16, a, c, ct, cLimit = mq.decodeSlowStdReg(st16, a, c, ct)
 				}
-				mSlice[r*w+x0] |= (-uint32(bit)) & bitMask
+				mSlice[mCol+r] |= (-uint32(bit)) & bitMask
 			}
 		}
 	}
@@ -1418,9 +1441,7 @@ func (b *codeBlock) decodeMRPFirstCol32(mq *mqDecoder, mColOff, pack, bitMask ui
 	m := pack & 0xf
 	firstRef := (pack >> 8) & 0xf
 	hasNbr4 := (pack >> 16) & 0xf
-	w := b.width
-	mag32 := b.mag32
-	base := int(mColOff)
+	colMag := b.mag32[int(mColOff) : int(mColOff)+4]
 	if firstRef == m && hasNbr4&m == m {
 		st15 := mq.states[15]
 		for m != 0 {
@@ -1473,7 +1494,7 @@ func (b *codeBlock) decodeMRPFirstCol32(mq *mqDecoder, mColOff, pack, bitMask ui
 			} else {
 				bit, st15, a, c, ct, cLimit = mq.decodeSlowStdReg(st15, a, c, ct)
 			}
-			mag32[base+r*w] |= (-uint32(bit)) & bitMask
+			colMag[r] |= (-uint32(bit)) & bitMask
 		}
 		mq.states[15] = st15
 		return a, c, ct, cLimit
@@ -1547,7 +1568,7 @@ func (b *codeBlock) decodeMRPFirstCol32(mq *mqDecoder, mColOff, pack, bitMask ui
 					st14 = nextSt
 				}
 			}
-			mag32[base+r*w] |= (-uint32(bit)) & bitMask
+			colMag[r] |= (-uint32(bit)) & bitMask
 		}
 		mq.states[14], mq.states[15] = st14, st15
 		return a, c, ct, cLimit
@@ -1632,7 +1653,7 @@ func (b *codeBlock) decodeMRPFirstCol32(mq *mqDecoder, mColOff, pack, bitMask ui
 				st14 = nextSt
 			}
 		}
-		mag32[base+r*w] |= (-uint32(bit)) & bitMask
+		colMag[r] |= (-uint32(bit)) & bitMask
 	}
 	mq.states[14], mq.states[15], mq.states[16] = st14, st15, st16
 	return a, c, ct, cLimit
@@ -1657,11 +1678,11 @@ func (b *codeBlock) decodeMRPMQFast32(plane int, mq *mqDecoder) {
 		}
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+w+2]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
-		mSlice := mag32[mRow0 : mRow0+rows*w]
-		lSlice := lowest[mRow0 : mRow0+rows*w]
+		mSlice := mag32[mStripe0 : mStripe0+(w<<2)]
+		lSlice := lowest[mStripe0 : mStripe0+(w<<2)]
 		for x := 1; x <= w; x++ {
 			cM := sCols[x]
 			m := ((cM >> 1) &^ (cM >> 16)) & rowMask4
@@ -1677,14 +1698,14 @@ func (b *codeBlock) decodeMRPMQFast32(plane int, mq *mqDecoder) {
 				pack := m | (firstRef << 8) | (hasNbr4 << 16)
 				if firstRef != m {
 					mq.states[16] = st16
-					a, c, ct, cLimit = b.decodeMRPFirstColFast32(mq, uint32(mRow0+x-1), pack, uint32(plane), a, c, ct, cLimit)
+					a, c, ct, cLimit = b.decodeMRPFirstColFast32(mq, uint32(mStripe0+((x-1)<<2)), pack, uint32(plane), a, c, ct, cLimit)
 					st16 = mq.states[16]
 				} else {
-					a, c, ct, cLimit = b.decodeMRPFirstColFast32(mq, uint32(mRow0+x-1), pack, uint32(plane), a, c, ct, cLimit)
+					a, c, ct, cLimit = b.decodeMRPFirstColFast32(mq, uint32(mStripe0+((x-1)<<2)), pack, uint32(plane), a, c, ct, cLimit)
 				}
 				continue
 			}
-			x0 := x - 1
+			mCol := (x - 1) << 2
 			for m != 0 {
 				r := bits.TrailingZeros32(m)
 				m &= m - 1
@@ -1735,7 +1756,7 @@ func (b *codeBlock) decodeMRPMQFast32(plane int, mq *mqDecoder) {
 				} else {
 					bit, st16, a, c, ct, cLimit = mq.decodeSlowStdReg(st16, a, c, ct)
 				}
-				mi := r*w + x0
+				mi := mCol + r
 				mSlice[mi] |= (-uint32(bit)) & bitMask
 				lSlice[mi] = low
 			}
@@ -1752,9 +1773,8 @@ func (b *codeBlock) decodeMRPFirstColFast32(mq *mqDecoder, mColOff, pack, plane 
 	m := pack & 0xf
 	firstRef := (pack >> 8) & 0xf
 	hasNbr4 := (pack >> 16) & 0xf
-	w := b.width
-	mag32, lowest := b.mag32, b.lowest
-	base := int(mColOff)
+	colMag := b.mag32[int(mColOff) : int(mColOff)+4]
+	colLow := b.lowest[int(mColOff) : int(mColOff)+4]
 	bitMask := uint32(1) << (plane & 31)
 	low := uint8(plane)
 	if firstRef == m {
@@ -1826,9 +1846,8 @@ func (b *codeBlock) decodeMRPFirstColFast32(mq *mqDecoder, mColOff, pack, plane 
 					st14 = nextSt
 				}
 			}
-			mi := base + r*w
-			mag32[mi] |= (-uint32(bit)) & bitMask
-			lowest[mi] = low
+			colMag[r] |= (-uint32(bit)) & bitMask
+			colLow[r] = low
 		}
 		mq.states[14], mq.states[15] = st14, st15
 		return a, c, ct, cLimit
@@ -1913,9 +1932,8 @@ func (b *codeBlock) decodeMRPFirstColFast32(mq *mqDecoder, mColOff, pack, plane 
 				st14 = nextSt
 			}
 		}
-		mi := base + r*w
-		mag32[mi] |= (-uint32(bit)) & bitMask
-		lowest[mi] = low
+		colMag[r] |= (-uint32(bit)) & bitMask
+		colLow[r] = low
 	}
 	mq.states[14], mq.states[15], mq.states[16] = st14, st15, st16
 	return a, c, ct, cLimit
@@ -1940,7 +1958,7 @@ func (b *codeBlock) decodeMRPMQSlow(plane int, mq *mqDecoder) {
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+colStride]
 		_ = sCols[w+1]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
 		for x := 1; x <= w; x++ {
@@ -1957,7 +1975,7 @@ func (b *codeBlock) decodeMRPMQSlow(plane int, mq *mqDecoder) {
 				hasNbr4 = (lr | (lr >> 1) | (lr >> 2) | m6 | (m6 >> 2)) & 0xf
 				sCols[x] = cM | (firstRef << 24)
 			}
-			x0 := x - 1
+			mCol := mStripe0 + ((x - 1) << 2)
 			for m != 0 {
 				r := bits.TrailingZeros32(m)
 				m &= m - 1
@@ -1985,7 +2003,7 @@ func (b *codeBlock) decodeMRPMQSlow(plane int, mq *mqDecoder) {
 						bit, st14, a, cLimit = mq.decodeSlowState(st14, a)
 					}
 				}
-				mi := mRow0 + r*w + x0
+				mi := mCol + r
 				if fast64 {
 					if bit != 0 {
 						mag64[mi] |= bitMask
@@ -2021,7 +2039,7 @@ func (b *codeBlock) decodeMRPRaw(plane int, raw *rawBits) error {
 		sBase := sIdx * colStride
 		sCols := cols[sBase : sBase+colStride]
 		_ = sCols[w+1]
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		rows := min(4, h-stripe)
 		rowMask4 := uint32((1 << uint(rows)) - 1)
 		for x := 1; x <= w; x++ {
@@ -2033,7 +2051,7 @@ func (b *codeBlock) decodeMRPRaw(plane int, raw *rawBits) error {
 			if firstRef := m &^ (cM >> 24); firstRef != 0 {
 				sCols[x] = cM | (firstRef << 24)
 			}
-			x0 := x - 1
+			mCol := mStripe0 + ((x - 1) << 2)
 			for m != 0 {
 				r := bits.TrailingZeros32(m)
 				m &= m - 1
@@ -2041,7 +2059,7 @@ func (b *codeBlock) decodeMRPRaw(plane int, raw *rawBits) error {
 				if err != nil {
 					return err
 				}
-				mi := mRow0 + r*w + x0
+				mi := mCol + r
 				if fast32 {
 					if value != 0 {
 						mag32[mi] |= bitMask
@@ -2080,7 +2098,7 @@ func (b *codeBlock) decodeCUPMQ(plane int, mq *mqDecoder) error {
 	return nil
 }
 
-// decodeCUPMQUniform32 在统一最低精度32位模式下执行清理遍，分离满4行热循环与尾条带冷路径并支持非全零条带连续零列批跳
+// decodeCUPMQUniform32 在统一最低精度32位模式下执行清理遍，分离满4行热循环与尾条带冷路径并支持条带列优先幅度与连续零列批跳
 // 入参: plane 位平面, mq MQ解码器
 func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 	w, h, colStride := b.width, b.height, b.colStride
@@ -2104,9 +2122,9 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 			}
 			continue
 		}
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		if stripe+4 > h {
-			a, c, ct, cLimit = b.decodeCUPMQTailUniform32(sBase, stripe, mRow0, h-stripe, planeHi, ctxTable, mq, a, c, ct, cLimit)
+			a, c, ct, cLimit = b.decodeCUPMQTailUniform32(sBase, stripe, mStripe0, h-stripe, planeHi, ctxTable, mq, a, c, ct, cLimit)
 			b.stripeState[sIdx&255] &^= stripeHasVisited
 			continue
 		}
@@ -2143,7 +2161,7 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 			}
 			var run int
 			run, a, c, ct, cLimit = mq.decodeUniform2Reg(a, c, ct, cLimit)
-			runPos := uint64(sBase+x) | uint64(stripe)<<16 | uint64(mRow0+x-1)<<32 | planeHi
+			runPos := uint64(sBase+x) | uint64(stripe)<<16 | uint64(mStripe0+((x-1)<<2))<<32 | planeHi
 			var cM uint32
 			cM, a, c, ct, cLimit = b.decodeCUPRunColUniform32(mq, runPos, uint32(run)|vertBits, a, c, ct, cLimit)
 			sCols[x] = cM
@@ -2203,7 +2221,7 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 					}
 					var run int
 					run, a, c, ct, cLimit = mq.decodeUniform2Reg(a, c, ct, cLimit)
-					runPos := uint64(sBase+x) | uint64(stripe)<<16 | uint64(mRow0+x-1)<<32 | planeHi
+					runPos := uint64(sBase+x) | uint64(stripe)<<16 | uint64(mStripe0+((x-1)<<2))<<32 | planeHi
 					cM, a, c, ct, cLimit = b.decodeCUPRunColUniform32(mq, runPos, uint32(run)|vertBits, a, c, ct, cLimit)
 					sCols[x] = cM
 					cL, cM = cM, cR
@@ -2215,6 +2233,7 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 				cM &^= colVisMask
 				if mask != 0 {
 					nbr32 := t1NbrLeftLUT[cL&colSigMask] | t1NbrMidLUT[cM&colSigMask] | t1NbrRightLUT[cR&colSigMask]
+					mCol := mStripe0 + ((x - 1) << 2)
 					for mask != 0 {
 						r := bits.TrailingZeros32(mask)
 						mask &= mask - 1
@@ -2279,7 +2298,7 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 								continue
 							}
 						}
-						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mCol+r)<<32 | planeHi
 						cM, a, c, ct, cLimit = b.decodeSignColUniform32(mq, cM, posInfo, a, c, ct, cLimit)
 						if r < 3 {
 							nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -2300,9 +2319,9 @@ func (b *codeBlock) decodeCUPMQUniform32(plane int, mq *mqDecoder) {
 }
 
 // decodeCUPMQTailUniform32 处理统一32位模式下不足4行的尾条带清理遍
-// 入参: sBase 条带列基址, stripe 条带起始行, mRow0 条带幅度首行索引, rows 尾条带行数, planeHi 左移48位的位平面, ctxTable 显著性上下文表, mq MQ解码器, a 区间长度, c 码字寄存器, ct 剩余有效位数, cLimit 快速路径阈值
+// 入参: sBase 条带列基址, stripe 条带起始行, mStripe0 条带幅度首索引, rows 尾条带行数, planeHi 左移48位的位平面, ctxTable 显著性上下文表, mq MQ解码器, a 区间长度, c 码字寄存器, ct 剩余有效位数, cLimit 快速路径阈值
 // 返回: uint32 区间长度, uint64 码字寄存器, uint32 剩余有效位数, uint32 快速路径阈值
-func (b *codeBlock) decodeCUPMQTailUniform32(sBase, stripe, mRow0, rows int, planeHi uint64, ctxTable *[256]uint8, mq *mqDecoder, a uint32, c uint64, ct, cLimit uint32) (uint32, uint64, uint32, uint32) {
+func (b *codeBlock) decodeCUPMQTailUniform32(sBase, stripe, mStripe0, rows int, planeHi uint64, ctxTable *[256]uint8, mq *mqDecoder, a uint32, c uint64, ct, cLimit uint32) (uint32, uint64, uint32, uint32) {
 	w := b.width
 	sCols := b.colStates[sBase : sBase+w+2]
 	rowMask4 := uint32((1 << uint(rows)) - 1)
@@ -2315,6 +2334,7 @@ func (b *codeBlock) decodeCUPMQTailUniform32(sBase, stripe, mRow0, rows int, pla
 		cM &^= colVisMask
 		if mask != 0 {
 			nbr32 := t1NbrLeftLUT[cL&colSigMask] | t1NbrMidLUT[cM&colSigMask] | t1NbrRightLUT[cR&colSigMask]
+			mCol := mStripe0 + ((x - 1) << 2)
 			for mask != 0 {
 				r := bits.TrailingZeros32(mask)
 				mask &= mask - 1
@@ -2333,7 +2353,7 @@ func (b *codeBlock) decodeCUPMQTailUniform32(sBase, stripe, mRow0, rows int, pla
 						continue
 					}
 				}
-				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+				posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mCol+r)<<32 | planeHi
 				cM, a, c, ct, cLimit = b.decodeSignColUniform32(mq, cM, posInfo, a, c, ct, cLimit)
 				if r+1 < rows {
 					nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -2372,7 +2392,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 			}
 			continue
 		}
-		mRow0 := stripe * w
+		mStripe0 := sIdx * (w << 2)
 		if stripe+4 > h {
 			rows := h - stripe
 			rowMask4 := uint32((1 << uint(rows)) - 1)
@@ -2385,6 +2405,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 				cM &^= colVisMask
 				if mask != 0 {
 					nbr32 := t1NbrLeftLUT[cL&colSigMask] | t1NbrMidLUT[cM&colSigMask] | t1NbrRightLUT[cR&colSigMask]
+					mCol := mStripe0 + ((x - 1) << 2)
 					for mask != 0 {
 						r := bits.TrailingZeros32(mask)
 						mask &= mask - 1
@@ -2403,7 +2424,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 								continue
 							}
 						}
-						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mCol+r)<<32 | planeHi
 						cM, a, c, ct, cLimit = b.decodeSignCol(mq, cM, posInfo, a, c, ct, cLimit)
 						if r+1 < rows {
 							nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -2452,7 +2473,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 			var run int
 			run, a, c, ct, cLimit = mq.decodeUniform2Reg(a, c, ct, cLimit)
 			var cM uint32
-			cM, a, c, ct, cLimit = b.decodeCUPRunCol(sBase, x, stripe, mRow0, run, plane, bitMask, false, vertCtx, mq, a, c, ct, cLimit)
+			cM, a, c, ct, cLimit = b.decodeCUPRunCol(sBase, x, stripe, mStripe0, run, plane, bitMask, false, vertCtx, mq, a, c, ct, cLimit)
 			sCols[x] = cM
 			cL = cM
 			x++
@@ -2510,7 +2531,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 					}
 					var run int
 					run, a, c, ct, cLimit = mq.decodeUniform2Reg(a, c, ct, cLimit)
-					cM, a, c, ct, cLimit = b.decodeCUPRunCol(sBase, x, stripe, mRow0, run, plane, bitMask, false, vertCtx, mq, a, c, ct, cLimit)
+					cM, a, c, ct, cLimit = b.decodeCUPRunCol(sBase, x, stripe, mStripe0, run, plane, bitMask, false, vertCtx, mq, a, c, ct, cLimit)
 					sCols[x] = cM
 					cL, cM = cM, cR
 					x++
@@ -2521,6 +2542,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 				cM &^= colVisMask
 				if mask != 0 {
 					nbr32 := t1NbrLeftLUT[cL&colSigMask] | t1NbrMidLUT[cM&colSigMask] | t1NbrRightLUT[cR&colSigMask]
+					mCol := mStripe0 + ((x - 1) << 2)
 					for mask != 0 {
 						r := bits.TrailingZeros32(mask)
 						mask &= mask - 1
@@ -2585,7 +2607,7 @@ func (b *codeBlock) decodeCUPMQSlow(plane int, mq *mqDecoder) {
 								continue
 							}
 						}
-						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mRow0+r*w+x-1)<<32 | planeHi
+						posInfo := uint64(sBase+x) | uint64(stripe+r)<<16 | uint64(mCol+r)<<32 | planeHi
 						cM, a, c, ct, cLimit = b.decodeSignCol(mq, cM, posInfo, a, c, ct, cLimit)
 						if r < 3 {
 							nbr32 |= uint32(t1NbrN) << (((ur + 1) << 3) & 31)
@@ -2613,12 +2635,86 @@ func (b *codeBlock) decodeCUPRunColUniform32(mq *mqDecoder, posInfo uint64, runV
 	stripe := int((posInfo >> 16) & 0xffff)
 	mCol0 := int((posInfo >> 32) & 0xffff)
 	planeHi := posInfo & (uint64(0xffff) << 48)
+	bitMask := uint32(1) << (uint(posInfo>>48) & 31)
 	run := int(runVert & 3)
 	v0 := int((runVert >> 8) & 15)
 	v1 := int((runVert >> 16) & 15)
-	w := b.width
-	signPos := colPos | uint64(stripe+run)<<16 | uint64(mCol0+run*w)<<32 | planeHi
-	cM, a, c, ct, cLimit := b.decodeSignColKnownUniform32(mq, 0, signPos, 9, a, c, ct, cLimit)
+	st9 := mq.states[9]
+	qe9 := uint32(st9 >> 32)
+	a -= qe9
+	var sym uint8
+	if a > cLimit {
+		sym = uint8(st9 & 1)
+	} else if cLimit != ^uint32(0) {
+		var shift uint32
+		var nextIdx uint8
+		if uint32(c>>32) >= a {
+			c -= uint64(a) << 32
+			if a < qe9 {
+				sym = uint8(st9 & 1)
+				nextIdx = uint8(st9 >> 8)
+			} else {
+				sym = uint8(st9&1) ^ 1
+				nextIdx = uint8(st9 >> 16)
+			}
+			a = qe9
+			shift = uint32(st9>>24) & 15
+		} else {
+			if a < qe9 {
+				sym = uint8(st9&1) ^ 1
+				nextIdx = uint8(st9 >> 16)
+			} else {
+				sym = uint8(st9 & 1)
+				nextIdx = uint8(st9 >> 8)
+			}
+			shift = (2 - (a >> 30)) & 3
+		}
+		mq.states[9] = mqPackedStates[nextIdx]
+		shift &= 15
+		a <<= shift
+		if shift <= ct {
+			c <<= shift
+			ct -= shift
+			cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+		} else {
+			c, ct = mq.renormBytes(a, c, ct, shift)
+			if mq.stdMode {
+				cLimit = ^uint32(0)
+			} else {
+				cLimit = max(uint32(c>>32), mqDefaultAShifted-1)
+			}
+		}
+	} else {
+		var nextSt uint64
+		sym, nextSt, a, c, ct, cLimit = mq.decodeSlowStdReg(st9, a, c, ct)
+		mq.states[9] = nextSt
+	}
+	neg := uint32(sym)
+	uRun := uint(run) & 3
+	cM := (uint32(1) << (uRun + 1)) | (neg << (uRun + 9))
+	cols := b.colStates
+	if !b.hasSig {
+		b.hasSig = true
+		b.colDirtyLen = len(cols)
+		b.colDirtyStripes = (b.height + 3) >> 2
+	}
+	yRun := stripe + run
+	b.rowSig[(yRun>>6)&15] |= uint64(1) << (uint(yRun) & 63)
+	b.mag32[mCol0+run] = bitMask
+	sIdx := stripe >> 2
+	b.stripeState[sIdx&255] |= stripeHasSig | stripeHasNbr
+	b.stripeUnsig[sIdx&255]--
+	if (run+1)&2 == 0 {
+		if run == 0 {
+			if sIdx > 0 && b.style&CodeBlockCausal == 0 {
+				cols[int(colPos)-b.colStride] |= colDnSigBit | (neg << 13)
+				b.stripeState[(sIdx-1)&255] |= stripeHasNbr
+			}
+		} else if yRun+1 < b.height {
+			cols[int(colPos)+b.colStride] |= colUpSigBit | (neg << 8)
+			b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+		}
+	}
 	for r := run + 1; r < 4; r++ {
 		ur := uint(r) & 3
 		north := (cM >> ur) & 1
@@ -2689,7 +2785,7 @@ func (b *codeBlock) decodeCUPRunColUniform32(mq *mqDecoder, posInfo uint64, runV
 		if north != 0 {
 			cxXor = 10 | (((cM >> (ur + 8)) & 1) << 4)
 		}
-		signPos = colPos | uint64(stripe+r)<<16 | uint64(mCol0+r*w)<<32 | planeHi
+		signPos := colPos | uint64(stripe+r)<<16 | uint64(mCol0+r)<<32 | planeHi
 		cM, a, c, ct, cLimit = b.decodeSignColKnownUniform32(mq, cM, signPos, cxXor, a, c, ct, cLimit)
 	}
 	return cM, a, c, ct, cLimit
@@ -2769,23 +2865,26 @@ func (b *codeBlock) decodeSignColKnownUniform32(mq *mqDecoder, cM uint32, posInf
 	sIdx := y >> 2
 	b.stripeState[sIdx&255] |= stripeHasSig | stripeHasNbr
 	b.stripeUnsig[sIdx&255]--
-	if r == 0 && sIdx > 0 && b.style&CodeBlockCausal == 0 {
-		cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
-		b.stripeState[(sIdx-1)&255] |= stripeHasNbr
-	} else if r == 3 && y+1 < b.height {
-		cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
-		b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+	if (r+1)&2 == 0 {
+		if r == 0 {
+			if sIdx > 0 && b.style&CodeBlockCausal == 0 {
+				cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
+				b.stripeState[(sIdx-1)&255] |= stripeHasNbr
+			}
+		} else if y+1 < b.height {
+			cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
+			b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+		}
 	}
 	return cM, a, c, ct, cLimit
 }
 
 // decodeCUPRunCol 处理清理遍聚合游程命中列的符号与剩余行显著性解码，左右与南邻均恒零
-// 入参: sBase 当前条带列基址, x 1起始列索引, stripe 条带起始行, mRow0 条带幅度首行索引, run 首个显著行号, plane 位平面, bitMask 位平面掩码, fastUniform 是否统一32位快路, vertCtx 仅北邻上下文表, mq MQ解码器, a 区间长度, c 码字寄存器, ct 剩余有效位数, cLimit 快速路径阈值
+// 入参: sBase 当前条带列基址, x 从1起始的列索引, stripe 条带起始行, mStripe0 条带幅度首索引, run 首个显著行号, plane 位平面, bitMask 位平面掩码, fastUniform 是否统一32位快路, vertCtx 仅北邻上下文表, mq MQ解码器, a 区间长度, c 码字寄存器, ct 剩余有效位数, cLimit 快速路径阈值
 // 返回: uint32 更新后的列状态, uint32 区间长度, uint64 码字寄存器, uint32 剩余有效位数, uint32 快速路径阈值
-func (b *codeBlock) decodeCUPRunCol(sBase, x, stripe, mRow0, run, plane int, bitMask uint32, fastUniform bool, vertCtx [2]uint8, mq *mqDecoder, a uint32, c uint64, ct, cLimit uint32) (uint32, uint32, uint64, uint32, uint32) {
-	w := b.width
-	x0 := x - 1
-	cM, a, c, ct, cLimit := b.decodeSignColKnownCtx(0, sBase, x, stripe+run, run, mRow0+run*w+x0, plane, bitMask, fastUniform, 9, 0, mq, a, c, ct, cLimit)
+func (b *codeBlock) decodeCUPRunCol(sBase, x, stripe, mStripe0, run, plane int, bitMask uint32, fastUniform bool, vertCtx [2]uint8, mq *mqDecoder, a uint32, c uint64, ct, cLimit uint32) (uint32, uint32, uint64, uint32, uint32) {
+	mCol := mStripe0 + ((x - 1) << 2)
+	cM, a, c, ct, cLimit := b.decodeSignColKnownCtx(0, sBase, x, stripe+run, run, mCol+run, plane, bitMask, fastUniform, 9, 0, mq, a, c, ct, cLimit)
 	for r := run + 1; r < 4; r++ {
 		ur := uint(r)
 		north := (cM >> ur) & 1
@@ -2855,7 +2954,7 @@ func (b *codeBlock) decodeCUPRunCol(sBase, x, stripe, mRow0, run, plane int, bit
 			signCx = 10
 			xorBit = uint8((cM >> (ur + 8)) & 1)
 		}
-		cM, a, c, ct, cLimit = b.decodeSignColKnownCtx(cM, sBase, x, stripe+r, r, mRow0+r*w+x0, plane, bitMask, fastUniform, signCx, xorBit, mq, a, c, ct, cLimit)
+		cM, a, c, ct, cLimit = b.decodeSignColKnownCtx(cM, sBase, x, stripe+r, r, mCol+r, plane, bitMask, fastUniform, signCx, xorBit, mq, a, c, ct, cLimit)
 	}
 	return cM, a, c, ct, cLimit
 }
@@ -3772,12 +3871,16 @@ func (b *codeBlock) decodeSignColUniform32(mq *mqDecoder, cM uint32, posInfo uin
 	sIdx := y >> 2
 	b.stripeState[sIdx&255] |= stripeHasSig | stripeHasNbr
 	b.stripeUnsig[sIdx&255]--
-	if r == 0 && sIdx > 0 && b.style&CodeBlockCausal == 0 {
-		cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
-		b.stripeState[(sIdx-1)&255] |= stripeHasNbr
-	} else if r == 3 && y+1 < b.height {
-		cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
-		b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+	if (r+1)&2 == 0 {
+		if r == 0 {
+			if sIdx > 0 && b.style&CodeBlockCausal == 0 {
+				cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
+				b.stripeState[(sIdx-1)&255] |= stripeHasNbr
+			}
+		} else if y+1 < b.height {
+			cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
+			b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+		}
 	}
 	return cM, a, c, ct, cLimit
 }
@@ -3958,12 +4061,16 @@ func (b *codeBlock) decodeSignCol(mq *mqDecoder, cM uint32, posInfo uint64, a ui
 	sIdx := y >> 2
 	b.stripeState[sIdx&255] |= stripeHasSig | stripeHasNbr
 	b.stripeUnsig[sIdx&255]--
-	if r == 0 && sIdx > 0 && b.style&CodeBlockCausal == 0 {
-		cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
-		b.stripeState[(sIdx-1)&255] |= stripeHasNbr
-	} else if r == 3 && y+1 < b.height {
-		cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
-		b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+	if (r+1)&2 == 0 {
+		if r == 0 {
+			if sIdx > 0 && b.style&CodeBlockCausal == 0 {
+				cols[colPos-b.colStride] |= colDnSigBit | (negative << 13)
+				b.stripeState[(sIdx-1)&255] |= stripeHasNbr
+			}
+		} else if y+1 < b.height {
+			cols[colPos+b.colStride] |= colUpSigBit | (negative << 8)
+			b.stripeState[(sIdx+1)&255] |= stripeHasNbr
+		}
 	}
 	return cM, a, c, ct, cLimit
 }
@@ -4373,6 +4480,7 @@ func (b *codeBlock) markNeighbors(col, y int, neg uint16) {
 func (b *codeBlock) coefficient(index int, midpoint bool) int64 {
 	y, x := index/b.width, index%b.width
 	var neg bool
+	mi := index
 	if b.useColStates {
 		col := b.colStates[(y>>2)*b.colStride+x+1]
 		ur := uint(y & 3)
@@ -4380,6 +4488,7 @@ func (b *codeBlock) coefficient(index int, midpoint bool) int64 {
 			return 0
 		}
 		neg = col&(uint32(1)<<(ur+9)) != 0
+		mi = (y>>2)*(b.width<<2) + (x << 2) + (y & 3)
 	} else {
 		st := b.states[b.stateIndex(x, y)]
 		if st&t1Sig == 0 {
@@ -4389,9 +4498,9 @@ func (b *codeBlock) coefficient(index int, midpoint bool) int64 {
 	}
 	var v uint64
 	if b.use32 {
-		v = uint64(b.mag32[index])
+		v = uint64(b.mag32[mi])
 	} else {
-		v = b.magnitude[index]
+		v = b.magnitude[mi]
 	}
 	if v == 0 {
 		return 0
@@ -4399,7 +4508,7 @@ func (b *codeBlock) coefficient(index int, midpoint bool) int64 {
 	if midpoint {
 		low := b.commonLow
 		if !b.uniformLow {
-			low = b.lowest[index]
+			low = b.lowest[mi]
 		}
 		if low > 0 {
 			v |= uint64(1) << (low - 1)

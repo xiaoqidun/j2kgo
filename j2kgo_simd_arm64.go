@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build arm64
+//go:build arm64 && !purego
 
 package j2kgo
 
@@ -235,6 +235,41 @@ func packRGBU8ToRGBAOpaqueNEON(dst, rp, gp, bp *byte, n int)
 //
 //go:noescape
 func packRGBAU8ToRGBANEON(dst, rp, gp, bp, ap *byte, n int)
+
+// ictInverseF64NEON 使用ARM64 NEON处理2对齐长度的float64 ICT逆变换
+//
+//go:noescape
+func ictInverseF64NEON(y, cb, cr *float64, n int)
+
+// ictForwardF64NEON 使用ARM64 NEON处理2对齐长度的float64 ICT正变换
+//
+//go:noescape
+func ictForwardF64NEON(rp, gp, bp *float64, n int)
+
+// rctInverseI64NEON 使用ARM64 NEON处理2对齐长度的int64 RCT逆变换并校验算术范围
+//
+//go:noescape
+func rctInverseI64NEON(y, cb, cr *int64, n int) bool
+
+// rctForwardI64NEON 使用ARM64 NEON处理2对齐长度的int64 RCT正变换并校验算术范围
+//
+//go:noescape
+func rctForwardI64NEON(rp, gp, bp *int64, n int) bool
+
+// dequantStripeF32U32ColNEON 使用ARM64 NEON处理4列对齐条带列优先32位幅度反量化并转置写入4行float32
+//
+//go:noescape
+func dequantStripeF32U32ColNEON(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float32, n int, commonHalf, scale float64)
+
+// storeStripeI32U32ColNEON 使用ARM64 NEON处理4列对齐条带列优先32位无损幅度并转置写入4行int32
+//
+//go:noescape
+func storeStripeI32U32ColNEON(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *int32, n int, midBit uint32)
+
+// dequantStripeF64U32ColNEON 使用ARM64 NEON处理4列对齐条带列优先32位幅度反量化并转置写入4行float64
+//
+//go:noescape
+func dequantStripeF64U32ColNEON(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float64, n int, commonHalf, scale float64)
 
 // simdLift53InvPredictRowI32 通过ARM64 NEON执行单行5/3垂直逆变换偶位预测，不足4元素部分回退纯Go
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
@@ -1150,4 +1185,159 @@ func simdCollectSigNegU16(states, out []uint16) int {
 		return collectSigNegU16NEON(&states[0], n, &out[0])
 	}
 	return collectSigNegU16Generic(states, out)
+}
+
+// simdICTInverseF64 通过ARM64 NEON执行float64不可逆分量逆变换，不足2元素部分回退纯Go
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+func simdICTInverseF64(y, cb, cr []float64) {
+	n := len(y)
+	if n == 0 {
+		return
+	}
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if n >= 2 {
+		n2 := n &^ 1
+		ictInverseF64NEON(&y[0], &cb[0], &cr[0], n2)
+		if n2 < n {
+			ictInverseF64Generic(y[n2:], cb[n2:], cr[n2:])
+		}
+		return
+	}
+	ictInverseF64Generic(y, cb, cr)
+}
+
+// simdICTForwardF64 通过ARM64 NEON执行float64不可逆分量正变换，不足2元素部分回退纯Go
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdICTForwardF64(r, g, b []float64) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	if n >= 2 {
+		n2 := n &^ 1
+		ictForwardF64NEON(&r[0], &g[0], &b[0], n2)
+		if n2 < n {
+			ictForwardF64Generic(r[n2:], g[n2:], b[n2:])
+		}
+		return
+	}
+	ictForwardF64Generic(r, g, b)
+}
+
+// simdRCTInverseI64 通过ARM64 NEON执行int64可逆分量逆变换并校验算术范围，不足2元素部分回退纯Go
+// 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func simdRCTInverseI64(y, cb, cr []int64) bool {
+	n := len(y)
+	if n == 0 {
+		return true
+	}
+	_ = cb[n-1]
+	_ = cr[n-1]
+	if n >= 2 {
+		n2 := n &^ 1
+		if !rctInverseI64NEON(&y[0], &cb[0], &cr[0], n2) {
+			return false
+		}
+		if n2 < n {
+			return rctInverseI64Generic(y[n2:], cb[n2:], cr[n2:])
+		}
+		return true
+	}
+	return rctInverseI64Generic(y, cb, cr)
+}
+
+// simdRCTForwardI64 通过ARM64 NEON执行int64可逆分量正变换并校验算术范围，不足2元素部分回退纯Go
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+// 返回: bool 输入是否全部在合法算术范围内
+func simdRCTForwardI64(r, g, b []int64) bool {
+	n := len(r)
+	if n == 0 {
+		return true
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	if n >= 2 {
+		n2 := n &^ 1
+		if !rctForwardI64NEON(&r[0], &g[0], &b[0], n2) {
+			return false
+		}
+		if n2 < n {
+			return rctForwardI64Generic(r[n2:], g[n2:], b[n2:])
+		}
+		return true
+	}
+	return rctForwardI64Generic(r, g, b)
+}
+
+// simdDequantStripeF32U32Col 通过ARM64 NEON执行4行条带列优先32位幅度反量化写回float32，不足4列部分回退纯Go
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func simdDequantStripeF32U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, commonHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if n >= 4 {
+		n4 := n &^ 3
+		dequantStripeF32U32ColNEON(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n4, commonHalf, scale)
+		if n4 < n {
+			dequantStripeF32U32ColGeneric(cols[n4:], mag32[n4*4:], dst0[n4:], dst1[n4:], dst2[n4:], dst3[n4:], commonHalf, scale)
+		}
+		return
+	}
+	dequantStripeF32U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
+}
+
+// simdStoreStripeI32U32Col 通过ARM64 NEON执行4行条带列优先32位无损幅度写回int32，不足4列部分回退纯Go
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, midBit 统一中点位掩码
+func simdStoreStripeI32U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, midBit uint32) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if n >= 4 {
+		n4 := n &^ 3
+		storeStripeI32U32ColNEON(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n4, midBit)
+		if n4 < n {
+			storeStripeI32U32ColGeneric(cols[n4:], mag32[n4*4:], dst0[n4:], dst1[n4:], dst2[n4:], dst3[n4:], midBit)
+		}
+		return
+	}
+	storeStripeI32U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, midBit)
+}
+
+// simdDequantStripeF64U32Col 通过ARM64 NEON执行4行条带列优先32位幅度反量化写回float64，不足4列部分回退纯Go
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, commonHalf 统一中点偏移, scale 量化步长
+func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, commonHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if n >= 4 {
+		n4 := n &^ 3
+		dequantStripeF64U32ColNEON(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n4, commonHalf, scale)
+		if n4 < n {
+			dequantStripeF64U32ColGeneric(cols[n4:], mag32[n4*4:], dst0[n4:], dst1[n4:], dst2[n4:], dst3[n4:], commonHalf, scale)
+		}
+		return
+	}
+	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
 }
