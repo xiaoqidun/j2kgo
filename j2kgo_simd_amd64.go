@@ -133,6 +133,11 @@ func deinterleaveF64AVX2(evenDst, oddDst, src *float64, n int)
 //go:noescape
 func rctInverseI32AVX2(y, cb, cr *int32, n int)
 
+// rctForwardI32AVX2 使用AVX2处理8对齐长度的int32 RCT正变换
+//
+//go:noescape
+func rctForwardI32AVX2(rp, gp, bp *int32, n int)
+
 // storeComponentI32ToU8AVX2 使用AVX2处理8对齐长度的int32样本裁剪偏移写8位字节行
 //
 //go:noescape
@@ -715,6 +720,26 @@ func simdRCTInverseI32(y, cb, cr []int32) {
 		return
 	}
 	rctInverseI32Generic(y, cb, cr)
+}
+
+// simdRCTForwardI32 优先通过AVX2执行int32可逆分量正变换，不足8元素部分回退纯Go
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdRCTForwardI32(r, g, b []int32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		rctForwardI32AVX2(&r[0], &g[0], &b[0], n8)
+		if n8 < n {
+			rctForwardI32Generic(r[n8:], g[n8:], b[n8:])
+		}
+		return
+	}
+	rctForwardI32Generic(r, g, b)
 }
 
 // simdStoreComponentI32ToU8 优先通过AVX2将int32样本裁剪偏移写入8位分量行

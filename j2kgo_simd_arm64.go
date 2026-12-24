@@ -126,6 +126,11 @@ func collectSigNegU16NEON(states *uint16, n int, out *uint16) int
 //go:noescape
 func rctInverseI32NEON(y, cb, cr *int32, n int)
 
+// rctForwardI32NEON 使用ARM64 NEON处理4对齐长度的int32 RCT正变换
+//
+//go:noescape
+func rctForwardI32NEON(rp, gp, bp *int32, n int)
+
 // storeComponentI32ToU8NEON 使用ARM64 NEON处理4对齐长度的int32样本裁剪偏移写8位字节行
 //
 //go:noescape
@@ -708,6 +713,26 @@ func simdRCTInverseI32(y, cb, cr []int32) {
 		return
 	}
 	rctInverseI32Generic(y, cb, cr)
+}
+
+// simdRCTForwardI32 通过ARM64 NEON执行int32可逆分量正变换，不足4元素部分回退纯Go
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdRCTForwardI32(r, g, b []int32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	if n >= 4 {
+		n4 := n &^ 3
+		rctForwardI32NEON(&r[0], &g[0], &b[0], n4)
+		if n4 < n {
+			rctForwardI32Generic(r[n4:], g[n4:], b[n4:])
+		}
+		return
+	}
+	rctForwardI32Generic(r, g, b)
 }
 
 // simdStoreComponentI32ToU8 通过ARM64 NEON将int32样本裁剪偏移写入8位分量行

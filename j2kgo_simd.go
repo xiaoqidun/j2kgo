@@ -396,6 +396,21 @@ func rctInverseI32Generic(y, cb, cr []int32) {
 	}
 }
 
+// rctForwardI32Generic 纯Go执行int32可逆分量正变换
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func rctForwardI32Generic(r, g, b []int32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		rv, gv, bv := r[i], g[i], b[i]
+		r[i], g[i], b[i] = (rv+2*gv+bv)>>2, bv-gv, rv-gv
+	}
+}
+
 // storeComponentI32ToU8Generic 纯Go将int32样本裁剪偏移后写入8位分量行
 // 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
 func storeComponentI32ToU8Generic(dst []byte, src []int32, lo, hi, off int32) {

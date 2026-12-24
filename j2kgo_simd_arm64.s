@@ -509,6 +509,51 @@ loop:
 done:
 	RET
 
+TEXT ·rctForwardI32NEON(SB), NOSPLIT, $0-32
+	MOVD rp+0(FP), R0
+	MOVD gp+8(FP), R1
+	MOVD bp+16(FP), R2
+	MOVD n+24(FP), R3
+loop8:
+	CMP    $8, R3
+	BLT    loop4
+	VLD1   (R0), [V0.S4, V1.S4]
+	VLD1   (R1), [V2.S4, V3.S4]
+	VLD1   (R2), [V4.S4, V5.S4]
+	VADD   V2.S4, V2.S4, V6.S4
+	VADD   V3.S4, V3.S4, V7.S4
+	VADD   V0.S4, V6.S4, V6.S4
+	VADD   V1.S4, V7.S4, V7.S4
+	VADD   V4.S4, V6.S4, V6.S4
+	VADD   V5.S4, V7.S4, V7.S4
+	VSSHR  $2, V6.S4, V6.S4
+	VSSHR  $2, V7.S4, V7.S4
+	VSUB   V2.S4, V4.S4, V4.S4
+	VSUB   V3.S4, V5.S4, V5.S4
+	VSUB   V2.S4, V0.S4, V0.S4
+	VSUB   V3.S4, V1.S4, V1.S4
+	VST1.P [V6.S4, V7.S4], 32(R0)
+	VST1.P [V4.S4, V5.S4], 32(R1)
+	VST1.P [V0.S4, V1.S4], 32(R2)
+	SUB    $8, R3
+	B      loop8
+loop4:
+	CBZ    R3, done
+	VLD1   (R0), [V0.S4]
+	VLD1   (R1), [V1.S4]
+	VLD1   (R2), [V2.S4]
+	VADD   V1.S4, V1.S4, V3.S4
+	VADD   V0.S4, V3.S4, V3.S4
+	VADD   V2.S4, V3.S4, V3.S4
+	VSSHR  $2, V3.S4, V3.S4
+	VSUB   V1.S4, V2.S4, V2.S4
+	VSUB   V1.S4, V0.S4, V0.S4
+	VST1.P [V3.S4], 16(R0)
+	VST1.P [V2.S4], 16(R1)
+	VST1.P [V0.S4], 16(R2)
+done:
+	RET
+
 TEXT ·storeComponentI32ToU8NEON(SB), NOSPLIT, $0-36
 	MOVD dst+0(FP), R0
 	MOVD src+8(FP), R1

@@ -3930,15 +3930,15 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 	}
 	p0, p1, p2 := planes[0], planes[1], planes[2]
 	if _, is32 := any(p0).([]int32); is32 {
+		c0, c1, c2 := any(p0).([]int32), any(p1).([]int32), any(p2).([]int32)
 		if inverse {
-			y32, cb32, cr32 := any(p0).([]int32), any(p1).([]int32), any(p2).([]int32)
 			return runStripeWorkersWithPool(ctx, pool, workers, total, colorParallelSamples/2, true, func(wctx context.Context, start, end int) error {
 				for base := start; base < end; base += colorChunkSamples {
 					if err := wctx.Err(); err != nil {
 						return err
 					}
 					hi := min(base+colorChunkSamples, end)
-					simdRCTInverseI32(y32[base:hi], cb32[base:hi], cr32[base:hi])
+					simdRCTInverseI32(c0[base:hi], c1[base:hi], c2[base:hi])
 				}
 				return nil
 			})
@@ -3949,14 +3949,7 @@ func transformRCT[T int32 | int64](ctx context.Context, pool *waveletPool, plane
 					return err
 				}
 				hi := min(base+colorChunkSamples, end)
-				s0, s1, s2 := p0[base:hi], p1[base:hi], p2[base:hi]
-				n := len(s0)
-				_ = s1[n-1]
-				_ = s2[n-1]
-				for i := range s0 {
-					a, b, c := s0[i], s1[i], s2[i]
-					s0[i], s1[i], s2[i] = (a+2*b+c)>>2, c-b, a-b
-				}
+				simdRCTForwardI32(c0[base:hi], c1[base:hi], c2[base:hi])
 			}
 			return nil
 		})

@@ -142,6 +142,12 @@ func simdRCTInverseI32(y, cb, cr []int32) {
 	rctInverseI32Generic(y, cb, cr)
 }
 
+// simdRCTForwardI32 在非SIMD平台回退至纯Go实现
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdRCTForwardI32(r, g, b []int32) {
+	rctForwardI32Generic(r, g, b)
+}
+
 // simdStoreComponentI32ToU8 在非SIMD平台回退至纯Go实现
 // 入参: dst 目标字节行, src 源int32行, lo 裁剪下界, hi 裁剪上界, off 直流偏移
 func simdStoreComponentI32ToU8(dst []byte, src []int32, lo, hi, off int32) {

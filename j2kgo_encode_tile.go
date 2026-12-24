@@ -174,6 +174,10 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 		if useInt32 {
 			elemBytes = 4
 		}
+		var offsets [3]int64
+		var heights [3]int
+		totalRows := 0
+		totalSamples := 0
 		for c := range count {
 			component := &raster.components[first+c]
 			bounds := tile.layouts[first+c].bounds
@@ -198,39 +202,32 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 			} else {
 				planes[c].floats = acquireFloat64Slice(int(n), false)
 			}
-			offset := int64(0)
-			if !component.info.Signed {
-				offset = int64(1) << (component.info.Precision - 1)
+			if bounds.Dy() > 0 && (bounds.Min.Y < component.bounds.Min.Y || bounds.Max.Y > component.bounds.Max.Y || bounds.Min.X < component.bounds.Min.X || bounds.Max.X > component.bounds.Max.X) {
+				releasePlanes()
+				return nil, fmt.Errorf("sample span out of bounds")
 			}
-			w := bounds.Dx()
-			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-				if (y-bounds.Min.Y)&31 == 0 {
-					if err := ctx.Err(); err != nil {
-						releasePlanes()
-						return nil, err
-					}
+			if !component.info.Signed {
+				offsets[c] = int64(1) << (component.info.Precision - 1)
+			}
+			heights[c] = bounds.Dy()
+			totalRows += heights[c]
+			totalSamples += int(n)
+		}
+		if totalRows > 0 {
+			avgWidth := max(1, totalSamples/totalRows)
+			minRows := max(16, (colorParallelSamples/2)/avgWidth)
+			if resolveWorkers(workers) > 1 && totalRows >= minRows*2 {
+				if err := loadTilePlanesParallel(ctx, pool, workers, totalRows, minRows, raster, first, count, planes, offsets, heights, reversible, useInt32); err != nil {
+					releasePlanes()
+					return nil, err
 				}
-				start := (y - bounds.Min.Y) * w
-				if useInt32 {
-					if err := component.readRowInt32(planes[c].int32s[start:start+w], bounds.Min.X, y, int32(offset)); err != nil {
-						releasePlanes()
-						return nil, err
-					}
-				} else if reversible {
-					if err := component.readRowInt64(planes[c].integers[start:start+w], bounds.Min.X, y, offset); err != nil {
-						releasePlanes()
-						return nil, err
-					}
-				} else {
-					if err := component.readRowFloat64(planes[c].floats[start:start+w], bounds.Min.X, y, offset); err != nil {
-						releasePlanes()
-						return nil, err
-					}
-				}
+			} else if err := loadTilePlaneRows(ctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, 0, totalRows); err != nil {
+				releasePlanes()
+				return nil, err
 			}
 		}
 		if count == 3 {
-			if err := applyColorTransform(ctx, planes, reversible, false, workers); err != nil {
+			if err := applyColorTransformWithPool(ctx, pool, planes, reversible, false, workers); err != nil {
 				releasePlanes()
 				return nil, err
 			}
@@ -247,6 +244,61 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 		return nil, err
 	}
 	return tile, nil
+}
+
+// loadTilePlanesParallel 复用持久化工作池按行带并发加载瓦片各分量样本
+// 入参: ctx Context, pool 持久化工作池, workers 并发上限, totalRows 合并总行数, minRows 单核最小行数, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储
+// 返回: error 错误信息
+func loadTilePlanesParallel(ctx context.Context, pool *waveletPool, workers, totalRows, minRows int, raster *Raster, first, count int, planes [3]tileSamples, offsets [3]int64, heights [3]int, reversible, useInt32 bool) error {
+	return runStripeWorkersWithPool(ctx, pool, workers, totalRows, minRows, true, func(wctx context.Context, start, end int) error {
+		return loadTilePlaneRows(wctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, start, end)
+	})
+}
+
+// loadTilePlaneRows 按行区间将原始分量样本加载并施加直流偏移到瓦片平面切片
+// 入参: ctx Context, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储, start 起始合并行号, end 结束合并行号
+// 返回: error 错误信息
+func loadTilePlaneRows(ctx context.Context, raster *Raster, first, count int, planes []tileSamples, offsets []int64, heights []int, reversible, useInt32 bool, start, end int) error {
+	c := 0
+	dy := start
+	for c < count && dy >= heights[c] {
+		dy -= heights[c]
+		c++
+	}
+	for rem := end - start; rem > 0; {
+		take := min(rem, heights[c]-dy)
+		component := &raster.components[first+c]
+		bounds := planes[c].bounds
+		w := bounds.Dx()
+		off := offsets[c]
+		for k := range take {
+			if k&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			row := dy + k
+			y := bounds.Min.Y + row
+			rowStart := row * w
+			if useInt32 {
+				if err := component.readRowInt32(planes[c].int32s[rowStart:rowStart+w], bounds.Min.X, y, int32(off)); err != nil {
+					return err
+				}
+			} else if reversible {
+				if err := component.readRowInt64(planes[c].integers[rowStart:rowStart+w], bounds.Min.X, y, off); err != nil {
+					return err
+				}
+			} else {
+				if err := component.readRowFloat64(planes[c].floats[rowStart:rowStart+w], bounds.Min.X, y, off); err != nil {
+					return err
+				}
+			}
+		}
+		rem -= take
+		c++
+		dy = 0
+	}
+	return ctx.Err()
 }
 
 // tile 编码一个瓦片并直接写出各段码字
