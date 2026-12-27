@@ -287,41 +287,6 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 	return buffer, nil
 }
 
-// prepareColStates 将外部通过reuseCodeBlock初始化的码块切换至干净的列打包解码状态与条带列优先幅度缓冲
-func (b *codeBlock) prepareColStates() {
-	colStride := b.width + 2
-	stripes := (b.height + 3) >> 2
-	colN := stripes * colStride
-	magN := stripes * (b.width << 2)
-	if cap(b.mag32) < magN {
-		b.mag32 = make([]uint32, max(magN, t1MaxMagElems))
-	} else {
-		b.mag32 = b.mag32[:magN]
-	}
-	if cap(b.lowest) < magN {
-		b.lowest = make([]uint8, max(magN, t1MaxMagElems))
-	} else {
-		b.lowest = b.lowest[:magN]
-	}
-	if !b.use32 {
-		if cap(b.magnitude) < magN {
-			b.magnitude = make([]uint64, magN)
-		} else {
-			b.magnitude = b.magnitude[:magN]
-		}
-	}
-	if cap(b.colStates) < colN {
-		b.colStates = make([]uint32, max(colN, t1MaxColElems))
-	} else {
-		b.colStates = b.colStates[:colN]
-		clear(b.colStates)
-	}
-	b.colStride = colStride
-	b.colDirtyLen = 0
-	b.colDirtyStripes = 0
-	b.useColStates = true
-}
-
 // newScratchBlockBuffer 分配工作池复用的轻量化码块缓冲，按编解码路径延迟分配对应状态表
 // 入参: samples 最大码块样本数
 // 返回: *codeBlock 空白工作缓冲
@@ -348,27 +313,6 @@ func newBlockBufferSized(samples, stateN int) *codeBlock {
 		states: make([]uint16, stateN),
 		lowest: make([]uint8, samples),
 	}
-}
-
-// stateIndex 返回样本坐标在条带列优先紧凑状态表中的下标
-// 入参: x 横坐标, y 纵坐标
-// 返回: int 状态字下标
-func (b *codeBlock) stateIndex(x, y int) int {
-	return (y>>2)*b.stripeStride + (x+1)*4 + (y & 3)
-}
-
-// isROI 查询指定样本紧凑索引是否属于ROI区域
-// 入参: index 样本紧凑索引
-// 返回: bool 是否为ROI样本
-func (b *codeBlock) isROI(index int) bool {
-	return b.roiBits[index>>6]&(uint64(1)<<(uint(index)&63)) != 0
-}
-
-// setROI 标记指定样本紧凑索引属于ROI区域
-// 入参: index 样本紧凑索引
-func (b *codeBlock) setROI(index int) {
-	b.roiBits[index>>6] |= uint64(1) << (uint(index) & 63)
-	b.roiDirty = true
 }
 
 // encodePreparedBlock 在已填充样本的复用码块上执行T1编码并按需增量计算率失真点
@@ -817,6 +761,62 @@ func makeColSignLUT() [256]uint8 {
 		table[idx] = uint8(cx) | xor<<4
 	}
 	return table
+}
+
+// prepareColStates 将外部通过reuseCodeBlock初始化的码块切换至干净的列打包解码状态与条带列优先幅度缓冲
+func (b *codeBlock) prepareColStates() {
+	colStride := b.width + 2
+	stripes := (b.height + 3) >> 2
+	colN := stripes * colStride
+	magN := stripes * (b.width << 2)
+	if cap(b.mag32) < magN {
+		b.mag32 = make([]uint32, max(magN, t1MaxMagElems))
+	} else {
+		b.mag32 = b.mag32[:magN]
+	}
+	if cap(b.lowest) < magN {
+		b.lowest = make([]uint8, max(magN, t1MaxMagElems))
+	} else {
+		b.lowest = b.lowest[:magN]
+	}
+	if !b.use32 {
+		if cap(b.magnitude) < magN {
+			b.magnitude = make([]uint64, magN)
+		} else {
+			b.magnitude = b.magnitude[:magN]
+		}
+	}
+	if cap(b.colStates) < colN {
+		b.colStates = make([]uint32, max(colN, t1MaxColElems))
+	} else {
+		b.colStates = b.colStates[:colN]
+		clear(b.colStates)
+	}
+	b.colStride = colStride
+	b.colDirtyLen = 0
+	b.colDirtyStripes = 0
+	b.useColStates = true
+}
+
+// stateIndex 返回样本坐标在条带列优先紧凑状态表中的下标
+// 入参: x 横坐标, y 纵坐标
+// 返回: int 状态字下标
+func (b *codeBlock) stateIndex(x, y int) int {
+	return (y>>2)*b.stripeStride + (x+1)*4 + (y & 3)
+}
+
+// isROI 查询指定样本紧凑索引是否属于ROI区域
+// 入参: index 样本紧凑索引
+// 返回: bool 是否为ROI样本
+func (b *codeBlock) isROI(index int) bool {
+	return b.roiBits[index>>6]&(uint64(1)<<(uint(index)&63)) != 0
+}
+
+// setROI 标记指定样本紧凑索引属于ROI区域
+// 入参: index 样本紧凑索引
+func (b *codeBlock) setROI(index int) {
+	b.roiBits[index>>6] |= uint64(1) << (uint(index) & 63)
+	b.roiDirty = true
 }
 
 // decode 逐遍解码码块，按编码段分离标准MQ路径与旁路路径并判定统一最低有效位平面快路

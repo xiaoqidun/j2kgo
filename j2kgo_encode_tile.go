@@ -301,6 +301,375 @@ func loadTilePlaneRows(ctx context.Context, raster *Raster, first, count int, pl
 	return ctx.Err()
 }
 
+// loadEncodeBlock 将子带样本量化并写入复用码块缓冲，同时计算有效位平面数和初始失真
+// 入参: b 复用码块缓冲, samples 瓦片样本, mask ROI掩码, stride 样本行跨度, bandBounds 子带边界, blockBounds 码块边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, reversible 是否可逆变换, scale 量化步长, limit 动态范围上限, shift ROI移位量, needRates 是否累计初始失真
+// 返回: int 有效位平面数, float64 背景初始失真, float64 ROI未缩放初始失真, error 错误信息
+func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int, bandBounds, blockBounds image.Rectangle, xOffset, yOffset int, reversible bool, scale float64, limit int64, shift uint8, needRates bool) (int, float64, float64, error) {
+	b.roi = shift
+	bw := blockBounds.Dx()
+	stripeStride := b.stripeStride
+	planes := 0
+	var initBase, initROI float64
+	if b.use32 && mask == nil && shift == 0 {
+		mag32 := b.mag32
+		states := b.states
+		stripes := (blockBounds.Dy() + 3) >> 2
+		clear(b.stripeOr32[:stripes])
+		var orMag uint32
+		if reversible {
+			if samples.int32s != nil {
+				int32s := samples.int32s
+				limit32 := int32(min(limit, math.MaxInt32))
+				for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+					by := y - blockBounds.Min.Y
+					srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
+					dstOff := by * bw
+					sOff := (by>>2)*stripeStride + 4 + (by & 3)
+					srcRow := int32s[srcOff : srcOff+bw]
+					mRow := mag32[dstOff : dstOff+bw]
+					sRow := states[sOff : sOff+bw*4]
+					_ = mRow[bw-1]
+					_ = sRow[bw*4-1]
+					var rowOr uint32
+					if needRates {
+						for x, value := range srcRow {
+							if value <= -limit32 || value >= limit32 {
+								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+							}
+							if value < 0 {
+								sRow[x*4] = t1Neg
+								value = -value
+							}
+							mag := uint32(value)
+							mRow[x] = mag
+							rowOr |= mag
+							if mag != 0 {
+								d := float64(mag)
+								initBase += d * d
+							}
+						}
+					} else {
+						for x, value := range srcRow {
+							if value <= -limit32 || value >= limit32 {
+								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+							}
+							if value < 0 {
+								sRow[x*4] = t1Neg
+								value = -value
+							}
+							mag := uint32(value)
+							mRow[x] = mag
+							rowOr |= mag
+						}
+					}
+					b.stripeOr32[(by>>2)&255] |= rowOr
+					orMag |= rowOr
+				}
+				b.stripeOr32Valid = true
+				return bits.Len32(orMag), initBase, 0, nil
+			}
+			integers := samples.integers
+			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+				by := y - blockBounds.Min.Y
+				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
+				dstOff := by * bw
+				sOff := (by>>2)*stripeStride + 4 + (by & 3)
+				srcRow := integers[srcOff : srcOff+bw]
+				mRow := mag32[dstOff : dstOff+bw]
+				sRow := states[sOff : sOff+bw*4]
+				_ = mRow[bw-1]
+				_ = sRow[bw*4-1]
+				var rowOr uint32
+				for x, value := range srcRow {
+					if value <= -limit || value >= limit {
+						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+					}
+					if value < 0 {
+						sRow[x*4] = t1Neg
+						value = -value
+					}
+					mag := uint32(value)
+					mRow[x] = mag
+					rowOr |= mag
+					if needRates && mag != 0 {
+						d := float64(mag)
+						initBase += d * d
+					}
+				}
+				b.stripeOr32[(by>>2)&255] |= rowOr
+				orMag |= rowOr
+			}
+			b.stripeOr32Valid = true
+			return bits.Len32(orMag), initBase, 0, nil
+		}
+		floats := samples.floats
+		invScale := 1.0 / scale
+		fastInv := scale > 0 && invScale > 0 && !math.IsInf(invScale, 0) && invScale*scale >= 0.999999 && invScale*scale <= 1.000001
+		limitF := float64(limit)
+		deadZone := scale * (1.0 - 1e-5)
+		if fastInv {
+			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+				by := y - blockBounds.Min.Y
+				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
+				dstOff := by * bw
+				sOff := (by>>2)*stripeStride + 4 + (by & 3)
+				srcRow := floats[srcOff : srcOff+bw]
+				mRow := mag32[dstOff : dstOff+bw]
+				sRow := states[sOff : sOff+bw*4]
+				_ = mRow[bw-1]
+				_ = sRow[bw*4-1]
+				var rowOr uint32
+				for x, sv := range srcRow {
+					absSV := math.Abs(sv)
+					if absSV < deadZone {
+						mRow[x] = 0
+						continue
+					}
+					av := absSV * invScale
+					if !(av < limitF) {
+						vExact := sv / scale
+						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
+							return 0, 0, 0, FormatError("quantized coefficient range")
+						}
+						value := int64(vExact)
+						if value <= -limit || value >= limit {
+							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+						}
+						if value < 0 {
+							sRow[x*4] = t1Neg
+							value = -value
+						}
+						mag := uint32(value)
+						mRow[x] = mag
+						rowOr |= mag
+						if needRates && mag != 0 {
+							d := float64(mag)
+							initBase += d * d
+						}
+						continue
+					}
+					mag := uint32(av)
+					if mag == 0 || math.Abs((av-float64(mag))-0.5) >= 0.5-1e-5 {
+						vExact := sv / scale
+						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
+							return 0, 0, 0, FormatError("quantized coefficient range")
+						}
+						value := int64(vExact)
+						if value <= -limit || value >= limit {
+							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+						}
+						if value < 0 {
+							value = -value
+						}
+						mag = uint32(value)
+						if mag == 0 {
+							mRow[x] = 0
+							continue
+						}
+					}
+					if sv < 0 {
+						sRow[x*4] = t1Neg
+					}
+					mRow[x] = mag
+					rowOr |= mag
+					if needRates {
+						d := float64(mag)
+						initBase += d * d
+					}
+				}
+				b.stripeOr32[(by>>2)&255] |= rowOr
+				orMag |= rowOr
+			}
+			b.stripeOr32Valid = true
+			return bits.Len32(orMag), initBase, 0, nil
+		}
+		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+			by := y - blockBounds.Min.Y
+			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
+			dstOff := by * bw
+			sOff := (by>>2)*stripeStride + 4 + (by & 3)
+			srcRow := floats[srcOff : srcOff+bw]
+			mRow := mag32[dstOff : dstOff+bw]
+			sRow := states[sOff : sOff+bw*4]
+			_ = mRow[bw-1]
+			_ = sRow[bw*4-1]
+			var rowOr uint32
+			for x, sv := range srcRow {
+				v := sv / scale
+				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+					return 0, 0, 0, FormatError("quantized coefficient range")
+				}
+				value := int64(v)
+				if value <= -limit || value >= limit {
+					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+				}
+				if value < 0 {
+					sRow[x*4] = t1Neg
+					value = -value
+				}
+				mag := uint32(value)
+				mRow[x] = mag
+				rowOr |= mag
+				if needRates && mag != 0 {
+					d := float64(mag)
+					initBase += d * d
+				}
+			}
+			b.stripeOr32[(by>>2)&255] |= rowOr
+			orMag |= rowOr
+		}
+		b.stripeOr32Valid = true
+		return bits.Len32(orMag), initBase, 0, nil
+	}
+	for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
+		by := y - blockBounds.Min.Y
+		srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
+		dstRow := by * bw
+		sRowOff := (by>>2)*stripeStride + 4 + (by & 3)
+		for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
+			bx := x - blockBounds.Min.X
+			source := srcRow + x
+			target := dstRow + bx
+			si := sRowOff + bx*4
+			var value int64
+			if reversible {
+				if samples.int32s != nil {
+					value = int64(samples.int32s[source])
+				} else {
+					value = samples.integers[source]
+				}
+			} else {
+				v := samples.floats[source] / scale
+				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+					return 0, 0, 0, FormatError("quantized coefficient range")
+				}
+				value = int64(v)
+			}
+			if value <= -limit || value >= limit {
+				return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+			}
+			if value == math.MinInt64 {
+				return 0, 0, 0, UnsupportedError("code-block coefficient precision")
+			}
+			if value < 0 {
+				b.states[si] = t1Neg
+				value = -value
+			}
+			mag := uint64(value)
+			if b.use32 {
+				b.mag32[target] = uint32(mag)
+			} else {
+				b.magnitude[target] = mag
+			}
+			depth := bits.Len64(mag)
+			if depth > 62 {
+				return 0, 0, 0, UnsupportedError("code-block coefficient precision")
+			}
+			isROI := mask != nil && mask[source] && shift != 0
+			if isROI {
+				b.setROI(target)
+				if depth != 0 {
+					depth += int(shift)
+				}
+			} else if shift != 0 && depth > int(shift) {
+				return 0, 0, 0, FormatError("ROI shift below background precision")
+			}
+			if needRates && mag != 0 {
+				d := float64(mag) * float64(mag)
+				if isROI {
+					initROI += d
+				} else {
+					initBase += d
+				}
+			}
+			planes = max(planes, depth)
+		}
+	}
+	if planes > 292 {
+		return 0, 0, 0, FormatError("ROI code-block precision")
+	}
+	return planes, initBase, initROI, nil
+}
+
+// initializeTagTree 设置标签树的叶节点值，并逐层计算父节点最小值
+// 入参: tree 标签树, value 叶节点取值
+func initializeTagTree(tree *tagTree, value func(int) uint32) {
+	for i := range tree.nodes {
+		node := &tree.nodes[i]
+		node.value, node.low, node.known = math.MaxUint32, 0, false
+		if i < tree.leaves {
+			node.value = value(i)
+		}
+	}
+	for i := range tree.nodes {
+		node := &tree.nodes[i]
+		if node.parent >= 0 {
+			tree.nodes[node.parent].value = min(tree.nodes[node.parent].value, node.value)
+		}
+	}
+}
+
+// resetTagTreeState 仅重置标签树渐进查询状态，保留已建好的叶与父节点最小值
+// 入参: tree 标签树
+func resetTagTreeState(tree *tagTree) {
+	for i := range tree.nodes {
+		node := &tree.nodes[i]
+		node.low, node.known = 0, false
+	}
+}
+
+// encodeProgressions 写入POC参数，单字节分量索引的终点256以零表示
+// 入参: volumes 渐进范围, count 分量总数
+// 返回: []byte 标记参数
+func encodeProgressions(volumes []progressionVolume, count int) []byte {
+	width := 7
+	if count >= 257 {
+		width = 9
+	}
+	data := make([]byte, 0, len(volumes)*width)
+	for _, volume := range volumes {
+		data = append(data, byte(volume.resolutionStart))
+		data = appendComponentIndex(data, volume.componentStart, count)
+		data = binary.BigEndian.AppendUint16(data, uint16(volume.layerEnd))
+		data = append(data, byte(volume.resolutionEnd))
+		data = appendComponentIndex(data, volume.componentEnd, count)
+		data = append(data, byte(volume.order))
+	}
+	return data
+}
+
+// emptyPacketLengthSize 计算空数据包对应的PLT总长度，每个包长占一个编码字节
+// 入参: count 数据包数量
+// 返回: uint64 PLT总字节数, error 错误信息
+func emptyPacketLengthSize(count uint64) (uint64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	markers := (count-1)/packetLengthPayload + 1
+	if markers > 256 {
+		return 0, &LimitError{Resource: "encoded PLT markers", Limit: 256, Required: markers}
+	}
+	return count + markers*5, nil
+}
+
+// emptyPackedHeaderSize 计算空数据包对应的PPT总长度
+// 入参: count 数据包数量, eph 是否包含EPH
+// 返回: uint64 PPT总字节数, error 错误信息
+func emptyPackedHeaderSize(count uint64, eph bool) (uint64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	size := uint64(1)
+	if eph {
+		size += 2
+	}
+	markers := (count-1)/(packedHeaderPayload/size) + 1
+	if markers > 256 {
+		return 0, &LimitError{Resource: "encoded PPT markers", Limit: 256, Required: markers}
+	}
+	return count*size + markers*5, nil
+}
+
 // tile 编码一个瓦片并直接写出各段码字
 // 入参: raster 原始图像, plan 编码参数, index 瓦片序号, pool 可复用小波工作池
 // 返回: error 错误信息
@@ -618,296 +987,6 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 	return nil
 }
 
-// loadEncodeBlock 将子带样本量化并写入复用码块缓冲，同时计算有效位平面数和初始失真
-// 入参: b 复用码块缓冲, samples 瓦片样本, mask ROI掩码, stride 样本行跨度, bandBounds 子带边界, blockBounds 码块边界, xOffset 子带水平偏移, yOffset 子带垂直偏移, reversible 是否可逆变换, scale 量化步长, limit 动态范围上限, shift ROI移位量, needRates 是否累计初始失真
-// 返回: int 有效位平面数, float64 背景初始失真, float64 ROI未缩放初始失真, error 错误信息
-func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int, bandBounds, blockBounds image.Rectangle, xOffset, yOffset int, reversible bool, scale float64, limit int64, shift uint8, needRates bool) (int, float64, float64, error) {
-	b.roi = shift
-	bw := blockBounds.Dx()
-	stripeStride := b.stripeStride
-	planes := 0
-	var initBase, initROI float64
-	if b.use32 && mask == nil && shift == 0 {
-		mag32 := b.mag32
-		states := b.states
-		stripes := (blockBounds.Dy() + 3) >> 2
-		clear(b.stripeOr32[:stripes])
-		var orMag uint32
-		if reversible {
-			if samples.int32s != nil {
-				int32s := samples.int32s
-				limit32 := int32(min(limit, math.MaxInt32))
-				for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-					by := y - blockBounds.Min.Y
-					srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-					dstOff := by * bw
-					sOff := (by>>2)*stripeStride + 4 + (by & 3)
-					srcRow := int32s[srcOff : srcOff+bw]
-					mRow := mag32[dstOff : dstOff+bw]
-					sRow := states[sOff : sOff+bw*4]
-					_ = mRow[bw-1]
-					_ = sRow[bw*4-1]
-					var rowOr uint32
-					if needRates {
-						for x, value := range srcRow {
-							if value <= -limit32 || value >= limit32 {
-								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-							}
-							if value < 0 {
-								sRow[x*4] = t1Neg
-								value = -value
-							}
-							mag := uint32(value)
-							mRow[x] = mag
-							rowOr |= mag
-							if mag != 0 {
-								d := float64(mag)
-								initBase += d * d
-							}
-						}
-					} else {
-						for x, value := range srcRow {
-							if value <= -limit32 || value >= limit32 {
-								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-							}
-							if value < 0 {
-								sRow[x*4] = t1Neg
-								value = -value
-							}
-							mag := uint32(value)
-							mRow[x] = mag
-							rowOr |= mag
-						}
-					}
-					b.stripeOr32[(by>>2)&255] |= rowOr
-					orMag |= rowOr
-				}
-				b.stripeOr32Valid = true
-				return bits.Len32(orMag), initBase, 0, nil
-			}
-			integers := samples.integers
-			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-				by := y - blockBounds.Min.Y
-				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-				dstOff := by * bw
-				sOff := (by>>2)*stripeStride + 4 + (by & 3)
-				srcRow := integers[srcOff : srcOff+bw]
-				mRow := mag32[dstOff : dstOff+bw]
-				sRow := states[sOff : sOff+bw*4]
-				_ = mRow[bw-1]
-				_ = sRow[bw*4-1]
-				var rowOr uint32
-				for x, value := range srcRow {
-					if value <= -limit || value >= limit {
-						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-					}
-					if value < 0 {
-						sRow[x*4] = t1Neg
-						value = -value
-					}
-					mag := uint32(value)
-					mRow[x] = mag
-					rowOr |= mag
-					if needRates && mag != 0 {
-						d := float64(mag)
-						initBase += d * d
-					}
-				}
-				b.stripeOr32[(by>>2)&255] |= rowOr
-				orMag |= rowOr
-			}
-			b.stripeOr32Valid = true
-			return bits.Len32(orMag), initBase, 0, nil
-		}
-		floats := samples.floats
-		invScale := 1.0 / scale
-		fastInv := scale > 0 && invScale > 0 && !math.IsInf(invScale, 0) && invScale*scale >= 0.999999 && invScale*scale <= 1.000001
-		limitF := float64(limit)
-		deadZone := scale * (1.0 - 1e-5)
-		if fastInv {
-			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-				by := y - blockBounds.Min.Y
-				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-				dstOff := by * bw
-				sOff := (by>>2)*stripeStride + 4 + (by & 3)
-				srcRow := floats[srcOff : srcOff+bw]
-				mRow := mag32[dstOff : dstOff+bw]
-				sRow := states[sOff : sOff+bw*4]
-				_ = mRow[bw-1]
-				_ = sRow[bw*4-1]
-				var rowOr uint32
-				for x, sv := range srcRow {
-					absSV := math.Abs(sv)
-					if absSV < deadZone {
-						mRow[x] = 0
-						continue
-					}
-					av := absSV * invScale
-					if !(av < limitF) {
-						vExact := sv / scale
-						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
-							return 0, 0, 0, FormatError("quantized coefficient range")
-						}
-						value := int64(vExact)
-						if value <= -limit || value >= limit {
-							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-						}
-						if value < 0 {
-							sRow[x*4] = t1Neg
-							value = -value
-						}
-						mag := uint32(value)
-						mRow[x] = mag
-						rowOr |= mag
-						if needRates && mag != 0 {
-							d := float64(mag)
-							initBase += d * d
-						}
-						continue
-					}
-					mag := uint32(av)
-					if mag == 0 || math.Abs((av-float64(mag))-0.5) >= 0.5-1e-5 {
-						vExact := sv / scale
-						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
-							return 0, 0, 0, FormatError("quantized coefficient range")
-						}
-						value := int64(vExact)
-						if value <= -limit || value >= limit {
-							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-						}
-						if value < 0 {
-							value = -value
-						}
-						mag = uint32(value)
-						if mag == 0 {
-							mRow[x] = 0
-							continue
-						}
-					}
-					if sv < 0 {
-						sRow[x*4] = t1Neg
-					}
-					mRow[x] = mag
-					rowOr |= mag
-					if needRates {
-						d := float64(mag)
-						initBase += d * d
-					}
-				}
-				b.stripeOr32[(by>>2)&255] |= rowOr
-				orMag |= rowOr
-			}
-			b.stripeOr32Valid = true
-			return bits.Len32(orMag), initBase, 0, nil
-		}
-		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-			by := y - blockBounds.Min.Y
-			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-			dstOff := by * bw
-			sOff := (by>>2)*stripeStride + 4 + (by & 3)
-			srcRow := floats[srcOff : srcOff+bw]
-			mRow := mag32[dstOff : dstOff+bw]
-			sRow := states[sOff : sOff+bw*4]
-			_ = mRow[bw-1]
-			_ = sRow[bw*4-1]
-			var rowOr uint32
-			for x, sv := range srcRow {
-				v := sv / scale
-				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
-					return 0, 0, 0, FormatError("quantized coefficient range")
-				}
-				value := int64(v)
-				if value <= -limit || value >= limit {
-					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-				}
-				if value < 0 {
-					sRow[x*4] = t1Neg
-					value = -value
-				}
-				mag := uint32(value)
-				mRow[x] = mag
-				rowOr |= mag
-				if needRates && mag != 0 {
-					d := float64(mag)
-					initBase += d * d
-				}
-			}
-			b.stripeOr32[(by>>2)&255] |= rowOr
-			orMag |= rowOr
-		}
-		b.stripeOr32Valid = true
-		return bits.Len32(orMag), initBase, 0, nil
-	}
-	for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-		by := y - blockBounds.Min.Y
-		srcRow := (y-bandBounds.Min.Y+yOffset)*stride - bandBounds.Min.X + xOffset
-		dstRow := by * bw
-		sRowOff := (by>>2)*stripeStride + 4 + (by & 3)
-		for x := blockBounds.Min.X; x < blockBounds.Max.X; x++ {
-			bx := x - blockBounds.Min.X
-			source := srcRow + x
-			target := dstRow + bx
-			si := sRowOff + bx*4
-			var value int64
-			if reversible {
-				if samples.int32s != nil {
-					value = int64(samples.int32s[source])
-				} else {
-					value = samples.integers[source]
-				}
-			} else {
-				v := samples.floats[source] / scale
-				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
-					return 0, 0, 0, FormatError("quantized coefficient range")
-				}
-				value = int64(v)
-			}
-			if value <= -limit || value >= limit {
-				return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-			}
-			if value == math.MinInt64 {
-				return 0, 0, 0, UnsupportedError("code-block coefficient precision")
-			}
-			if value < 0 {
-				b.states[si] = t1Neg
-				value = -value
-			}
-			mag := uint64(value)
-			if b.use32 {
-				b.mag32[target] = uint32(mag)
-			} else {
-				b.magnitude[target] = mag
-			}
-			depth := bits.Len64(mag)
-			if depth > 62 {
-				return 0, 0, 0, UnsupportedError("code-block coefficient precision")
-			}
-			isROI := mask != nil && mask[source] && shift != 0
-			if isROI {
-				b.setROI(target)
-				if depth != 0 {
-					depth += int(shift)
-				}
-			} else if shift != 0 && depth > int(shift) {
-				return 0, 0, 0, FormatError("ROI shift below background precision")
-			}
-			if needRates && mag != 0 {
-				d := float64(mag) * float64(mag)
-				if isROI {
-					initROI += d
-				} else {
-					initBase += d
-				}
-			}
-			planes = max(planes, depth)
-		}
-	}
-	if planes > 292 {
-		return 0, 0, 0, FormatError("ROI code-block precision")
-	}
-	return planes, initBase, initROI, nil
-}
-
 // setTiles 校验并复制瓦片选项，统计瓦片首段的参数长度和内存用量
 // 入参: ctx 上下文, options 全局编码选项
 // 返回: error 错误信息
@@ -1196,33 +1275,6 @@ func (t *tileEncoding) measurePackets(ctx context.Context, plan encodingPlan, vi
 	return length, maximum, err
 }
 
-// initializeTagTree 设置标签树的叶节点值，并逐层计算父节点最小值
-// 入参: tree 标签树, value 叶节点取值
-func initializeTagTree(tree *tagTree, value func(int) uint32) {
-	for i := range tree.nodes {
-		node := &tree.nodes[i]
-		node.value, node.low, node.known = math.MaxUint32, 0, false
-		if i < tree.leaves {
-			node.value = value(i)
-		}
-	}
-	for i := range tree.nodes {
-		node := &tree.nodes[i]
-		if node.parent >= 0 {
-			tree.nodes[node.parent].value = min(tree.nodes[node.parent].value, node.value)
-		}
-	}
-}
-
-// resetTagTreeState 仅重置标签树渐进查询状态，保留已建好的叶与父节点最小值
-// 入参: tree 标签树
-func resetTagTreeState(tree *tagTree) {
-	for i := range tree.nodes {
-		node := &tree.nodes[i]
-		node.low, node.known = 0, false
-	}
-}
-
 // packetHeader 写入当前质量层的数据包头，并更新码块及标签树状态
 // 入参: writer 包头写入器, area 数据包区域, layer 质量层索引
 // 返回: error 错误信息
@@ -1418,26 +1470,6 @@ func (p *encodingPlan) setProgressions(changes []ProgressionChange) error {
 	return nil
 }
 
-// encodeProgressions 写入POC参数，单字节分量索引的终点256以零表示
-// 入参: volumes 渐进范围, count 分量总数
-// 返回: []byte 标记参数
-func encodeProgressions(volumes []progressionVolume, count int) []byte {
-	width := 7
-	if count >= 257 {
-		width = 9
-	}
-	data := make([]byte, 0, len(volumes)*width)
-	for _, volume := range volumes {
-		data = append(data, byte(volume.resolutionStart))
-		data = appendComponentIndex(data, volume.componentStart, count)
-		data = binary.BigEndian.AppendUint16(data, uint16(volume.layerEnd))
-		data = append(data, byte(volume.resolutionEnd))
-		data = appendComponentIndex(data, volume.componentEnd, count)
-		data = append(data, byte(volume.order))
-	}
-	return data
-}
-
 // add 按七位分组编码数据包长度，每个长度值完整写入同一标记段
 // 入参: length 数据包字节数, budget 内存预算，nil时仅统计长度
 // 返回: error 错误信息
@@ -1478,20 +1510,6 @@ func (p *packetLengthEncoding) add(length uint64, budget *layoutBudget) error {
 		binary.BigEndian.PutUint16(p.data[len(p.data)-p.payload-3:], uint16(p.payload+3))
 	}
 	return nil
-}
-
-// emptyPacketLengthSize 计算空数据包对应的PLT总长度，每个包长占一个编码字节
-// 入参: count 数据包数量
-// 返回: uint64 PLT总字节数, error 错误信息
-func emptyPacketLengthSize(count uint64) (uint64, error) {
-	if count == 0 {
-		return 0, nil
-	}
-	markers := (count-1)/packetLengthPayload + 1
-	if markers > 256 {
-		return 0, &LimitError{Resource: "encoded PLT markers", Limit: 256, Required: markers}
-	}
-	return count + markers*5, nil
 }
 
 // add 统计PPT所需字节数，包头及其EPH不得跨越标记段
@@ -1539,22 +1557,4 @@ func (p *packedHeaderEncoding) append(header []byte) error {
 	next.data = data
 	*p = next
 	return nil
-}
-
-// emptyPackedHeaderSize 计算空数据包对应的PPT总长度
-// 入参: count 数据包数量, eph 是否包含EPH
-// 返回: uint64 PPT总字节数, error 错误信息
-func emptyPackedHeaderSize(count uint64, eph bool) (uint64, error) {
-	if count == 0 {
-		return 0, nil
-	}
-	size := uint64(1)
-	if eph {
-		size += 2
-	}
-	markers := (count-1)/(packedHeaderPayload/size) + 1
-	if markers > 256 {
-		return 0, &LimitError{Resource: "encoded PPT markers", Limit: 256, Required: markers}
-	}
-	return count*size + markers*5, nil
 }

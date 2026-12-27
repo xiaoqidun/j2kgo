@@ -53,7 +53,7 @@ const (
 	decodeWorkerMemory = 256
 )
 
-// 分桶切片池、工作缓冲池与字节读取器零拷贝提取互斥锁
+// 分桶切片池与工作缓冲池
 var (
 	int32SlicePool   = tieredSlicePool[int32]{buckets: make([]sync.Pool, pool32Buckets), maxElems: poolMax32Elems}
 	float32SlicePool = tieredSlicePool[float32]{buckets: make([]sync.Pool, pool32Buckets), maxElems: poolMax32Elems}
@@ -64,7 +64,6 @@ var (
 	blockTaskPool    sync.Pool
 	blockTaskBoxPool sync.Pool
 	packetBufPool    sync.Pool
-	bytesReaderMu    sync.Mutex
 	emptyBytes       = []byte{}
 )
 
@@ -78,11 +77,6 @@ type tieredSlicePool[T any] struct {
 	buckets  []sync.Pool
 	boxes    sync.Pool
 	maxElems int
-}
-
-// sliceCapture 捕获bytes.Reader.WriteTo零拷贝传入的底层只读切片
-type sliceCapture struct {
-	data []byte
 }
 
 // inputSource 提供随机读取，支持内存切片零拷贝与顺序分块缓存
@@ -172,63 +166,8 @@ type decodeWork struct {
 	blockSize int
 }
 
-// Write 记录bytes.Reader.WriteTo传入的只读底层切片，不复制字节
-// 入参: p 输入切片
-// 返回: int 字节数, error 错误信息
-func (c *sliceCapture) Write(p []byte) (int, error) {
-	if c.data == nil {
-		c.data = p
-	}
-	return len(p), nil
-}
-
-// ReadAt 使用绑定的上下文读取指定位置的数据
-// 入参: data 目标缓冲, offset 相对输入起点的字节偏移
-// 返回: int 已读字节数, error 错误信息
-func (r contextReaderAt) ReadAt(data []byte, offset int64) (int, error) {
-	return r.source.readAt(r.ctx, data, offset)
-}
-
-// DecodeBlocks 按瓦片顺序解码图块，各瓦片内按行遍历
-// 回调依次执行，返回的图块互相独立；后续解码失败不影响已返回的图块，其内存不计入后续解码预算
-// 入参: ctx 上下文, size 降低分辨率后的最大块尺寸，以参考网格点计，零值使用256×256, visit 图块回调，返回错误时停止解码
-// 返回: error 错误信息
-func (d *Decoder) DecodeBlocks(ctx context.Context, size image.Point, visit func(*Raster) error) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed || d.index == nil || d.source == nil {
-		return fmt.Errorf("decoder is closed")
-	}
-	if size == (image.Point{}) {
-		size = image.Pt(256, 256)
-	}
-	if size.X <= 0 || size.Y <= 0 || visit == nil {
-		return fmt.Errorf("invalid block size or callback")
-	}
-	d.clearTileCache()
-	for index := range d.index.tiles {
-		if err := d.decodeTileBlocks(ctx, index, size, visit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// memory 计算输入缓存及切片描述信息占用的内存
-// 返回: uint64 内存字节数
-func (s *inputSource) memory() uint64 {
-	used := uint64(cap(s.chunks)) * 24
-	for _, chunk := range s.chunks {
-		used += uint64(cap(chunk))
-	}
-	return used
-}
-
 // newBytesInputSource 基于只读字节切片创建零拷贝输入源
-// 入参: ctx Context, data 输入字节切片, limits 资源限制
+// 入参: ctx 上下文, data 输入字节切片, limits 资源限制
 // 返回: *inputSource 输入源, error 错误信息
 func newBytesInputSource(ctx context.Context, data []byte, limits Limits) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
@@ -245,8 +184,8 @@ func newBytesInputSource(ctx context.Context, data []byte, limits Limits) (*inpu
 	return &inputSource{data: view, size: int64(len(data))}, nil
 }
 
-// newReaderAtInputSource 基于随机读取接口创建输入源，自动识别*bytes.Reader与Bytes接口走零拷贝快路
-// 入参: ctx Context, r 随机读取输入流, size 输入字节长度, limits 资源限制
+// newReaderAtInputSource 基于随机读取接口创建输入源，实现Bytes接口走零拷贝快路，其余仅通过ReadAt只读并发读取
+// 入参: ctx 上下文, r 随机读取输入流, size 输入字节长度, limits 资源限制
 // 返回: *inputSource 输入源, error 错误信息
 func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limits Limits) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
@@ -272,47 +211,12 @@ func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limi
 			return &inputSource{data: view, size: size}, nil
 		}
 	}
-	if br, ok := r.(*bytes.Reader); ok {
-		if sub, ok := bytesReaderSlice(br, 0, size); ok {
-			return &inputSource{data: sub, size: size}, nil
-		}
-	}
 	return &inputSource{r: r, size: size}, nil
-}
-
-// bytesReaderSlice 零拷贝提取*bytes.Reader底层只读子切片并恢复原读取偏移
-// 入参: br 字节读取器, offset 起始偏移, length 字节长度
-// 返回: []byte 只读子切片, bool 是否提取成功
-func bytesReaderSlice(br *bytes.Reader, offset, length int64) ([]byte, bool) {
-	if offset < 0 || length < 0 || offset > br.Size() || length > br.Size()-offset {
-		return nil, false
-	}
-	if length == 0 {
-		return emptyBytes, true
-	}
-	bytesReaderMu.Lock()
-	defer bytesReaderMu.Unlock()
-	pos, err := br.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return nil, false
-	}
-	if pos != offset {
-		if _, err := br.Seek(offset, io.SeekStart); err != nil {
-			return nil, false
-		}
-	}
-	var capture sliceCapture
-	_, writeErr := br.WriteTo(&capture)
-	_, _ = br.Seek(pos, io.SeekStart)
-	if writeErr != nil || int64(len(capture.data)) < length {
-		return nil, false
-	}
-	return capture.data[:length:length], true
 }
 
 // newInputSource 创建输入源，不关闭调用方的输入流
 // 输入支持随机读取且能确定长度时直接使用，查询后恢复读取位置；否则缓存顺序输入
-// 入参: ctx Context, r 输入流, limits 资源限制
+// 入参: ctx 上下文, r 输入流, limits 资源限制
 // 返回: *inputSource 输入源, error 错误信息
 func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
@@ -323,20 +227,13 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 	}
 	limits = limits.normalized()
 	if br, ok := r.(*bytes.Reader); ok {
-		base, err := br.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return nil, err
-		}
-		end := br.Size()
-		if base < 0 || end < base {
+		size := int64(br.Len())
+		base := br.Size() - size
+		if base < 0 || size < 0 {
 			return nil, FormatError("input extent")
 		}
-		size := end - base
 		if uint64(size) > limits.MaxInputBytes {
 			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
-		}
-		if sub, ok := bytesReaderSlice(br, base, size); ok {
-			return &inputSource{data: sub, size: size}, nil
 		}
 		return &inputSource{r: br, base: base, size: size}, nil
 	}
@@ -420,6 +317,464 @@ func bufferInput(ctx context.Context, r io.Reader, limits Limits) (*inputSource,
 	}
 }
 
+// readFullContext 读满指定缓冲区，返回取消或读取错误
+// 入参: ctx 上下文, r 输入流, data 目标缓冲
+// 返回: error 错误信息
+func readFullContext(ctx context.Context, r io.Reader, data []byte) error {
+	_, err := readIntoContext(ctx, r, data)
+	return err
+}
+
+// readIntoContext 读满目标缓冲区，连续空读达到上限时返回错误
+// 入参: ctx 上下文, r 输入流, data 目标缓冲
+// 返回: int 已读字节数, error 错误信息
+func readIntoContext(ctx context.Context, r io.Reader, data []byte) (int, error) {
+	read, empty := 0, 0
+	for read < len(data) {
+		if err := ctx.Err(); err != nil {
+			return read, err
+		}
+		n, err := r.Read(data[read:])
+		if n < 0 || n > len(data)-read {
+			return read, fmt.Errorf("invalid reader count")
+		}
+		read += n
+		if read == len(data) {
+			return read, ctx.Err()
+		}
+		if err != nil {
+			if err == io.EOF && read > 0 {
+				err = io.ErrUnexpectedEOF
+			}
+			return read, err
+		}
+		if n == 0 {
+			empty++
+			if empty == 100 {
+				return read, io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
+	}
+	return read, ctx.Err()
+}
+
+// appendBox 追加使用32位长度字段的JP2框
+// 入参: target 目标缓冲, kind 类型标识, data 内容数据
+// 返回: []byte 追加后的缓冲
+func appendBox(target []byte, kind string, data []byte) []byte {
+	target = binary.BigEndian.AppendUint32(target, uint32(len(data)+8))
+	target = append(target, kind...)
+	return append(target, data...)
+}
+
+// appendCodingStyle 写入COD和COC共用的分量编码参数
+// 入参: data 目标缓冲, coding 编码参数
+// 返回: []byte 编码数据
+func appendCodingStyle(data []byte, coding codingStyle) []byte {
+	wavelet := byte(0)
+	if coding.reversible {
+		wavelet = 1
+	}
+	data = append(data, byte(coding.levels), byte(bits.Len(uint(coding.blockSize.X))-3), byte(bits.Len(uint(coding.blockSize.Y))-3), byte(coding.style), wavelet)
+	for _, size := range coding.precincts {
+		data = append(data, byte(bits.Len(uint(size.X))-1)|byte(bits.Len(uint(size.Y))-1)<<4)
+	}
+	return data
+}
+
+// appendQuantization 写入QCD和QCC共用的量化参数
+// 入参: data 目标缓冲, quant 量化参数
+// 返回: []byte 编码数据
+func appendQuantization(data []byte, quant quantization) []byte {
+	data = append(data, byte(quant.guard<<5)|quant.kind)
+	for _, step := range quant.steps {
+		if quant.kind == 0 {
+			data = append(data, byte(step.exponent<<3))
+		} else {
+			data = binary.BigEndian.AppendUint16(data, uint16(step.exponent<<11)|step.mantissa)
+		}
+	}
+	return data
+}
+
+// encodedPrecision 将分量精度和符号标志编码为一个字节
+// 入参: c 分量信息
+// 返回: byte 精度与符号字段
+func encodedPrecision(c ComponentInfo) byte {
+	value := c.Precision - 1
+	if c.Signed {
+		value |= 128
+	}
+	return value
+}
+
+// appendComponentIndex 根据分量总数选择字段宽度并写入分量索引
+// 入参: data 目标缓冲, index 分量索引, count 分量总数
+// 返回: []byte 编码数据
+func appendComponentIndex(data []byte, index, count int) []byte {
+	if count >= 257 {
+		return binary.BigEndian.AppendUint16(data, uint16(index))
+	}
+	return append(data, byte(index))
+}
+
+// sampleElemBytes 返回样本类型的单元素字节数
+// 返回: uint64 字节数
+func sampleElemBytes[T waveletSample]() uint64 {
+	var zero T
+	return uint64(unsafe.Sizeof(zero))
+}
+
+// poolBucketIndex 计算切片长度对应的12.5%细粒度阶梯分桶索引与对齐容量
+// 入参: n 所需元素数, maxElems 最大可池化元素数上限
+// 返回: int 分桶索引，不支持池化时返回-1, int 桶容量
+func poolBucketIndex(n, maxElems int) (int, int) {
+	if n <= 0 || n > maxElems {
+		return -1, 0
+	}
+	if n <= 1<<poolMinShift {
+		return 0, 1 << poolMinShift
+	}
+	k := bits.Len(uint(n-1)) - 1
+	shift := k - poolSubBits
+	sub := (n - 1 - (1 << k)) >> shift
+	return 1 + (k-poolMinShift)*poolSubCount + sub, (1 << k) + (sub+1)<<shift
+}
+
+// poolBucketExact 校验切片容量是否为合法分桶容量并返回分桶索引
+// 入参: c 切片容量, maxElems 最大可池化元素数上限
+// 返回: int 分桶索引，不合法或超上限时返回-1
+func poolBucketExact(c, maxElems int) int {
+	if c == 1<<poolMinShift {
+		return 0
+	}
+	if c < 1<<poolMinShift || c > maxElems {
+		return -1
+	}
+	k := bits.Len(uint(c-1)) - 1
+	shift := k - poolSubBits
+	if c&((1<<shift)-1) != 0 {
+		return -1
+	}
+	sub := (c-(1<<k))>>shift - 1
+	return 1 + (k-poolMinShift)*poolSubCount + sub
+}
+
+// acquireInt32Slice 从有界分桶池借用指定长度的int32切片
+// 入参: n 长度, zero 是否清零
+// 返回: []int32 切片
+func acquireInt32Slice(n int, zero bool) []int32 {
+	return int32SlicePool.acquire(n, zero)
+}
+
+// releaseInt32Slice 将符合容量范围的int32切片归还分桶池
+// 入参: s 切片
+func releaseInt32Slice(s []int32) {
+	int32SlicePool.release(s)
+}
+
+// acquireFloat32Slice 从有界分桶池借用指定长度的float32切片
+// 入参: n 长度, zero 是否清零
+// 返回: []float32 切片
+func acquireFloat32Slice(n int, zero bool) []float32 {
+	return float32SlicePool.acquire(n, zero)
+}
+
+// releaseFloat32Slice 将符合容量范围的float32切片归还分桶池
+// 入参: s 切片
+func releaseFloat32Slice(s []float32) {
+	float32SlicePool.release(s)
+}
+
+// acquireInt64Slice 从有界分桶池借用指定长度的int64切片
+// 入参: n 长度, zero 是否清零
+// 返回: []int64 切片
+func acquireInt64Slice(n int, zero bool) []int64 {
+	return int64SlicePool.acquire(n, zero)
+}
+
+// releaseInt64Slice 将符合容量范围的int64切片归还分桶池
+// 入参: s 切片
+func releaseInt64Slice(s []int64) {
+	int64SlicePool.release(s)
+}
+
+// acquireFloat64Slice 从有界分桶池借用指定长度的float64切片
+// 入参: n 长度, zero 是否清零
+// 返回: []float64 切片
+func acquireFloat64Slice(n int, zero bool) []float64 {
+	return float64SlicePool.acquire(n, zero)
+}
+
+// releaseFloat64Slice 将符合容量范围的float64切片归还分桶池
+// 入参: s 切片
+func releaseFloat64Slice(s []float64) {
+	float64SlicePool.release(s)
+}
+
+// acquireBytePlane 从有界字节平面池借用指定长度的字节切片，超单块上限直接分配
+// 入参: n 字节数, zero 是否清零
+// 返回: []byte 字节切片
+func acquireBytePlane(n int, zero bool) []byte {
+	return bytePlanePool.acquire(n, zero)
+}
+
+// releaseBytePlane 将符合有界容量范围的字节平面切片归还池中，防止大内存常驻
+// 入参: s 字节切片
+func releaseBytePlane(s []byte) {
+	bytePlanePool.release(s)
+}
+
+// acquireBlockTasks 从有界任务切片池借用指定容量的码块任务切片
+// 入参: n 所需容量
+// 返回: []blockTask 长度为零的任务切片
+func acquireBlockTasks(n int) []blockTask {
+	if raw := blockTaskPool.Get(); raw != nil {
+		box := raw.(*slicePoolBox[blockTask])
+		s := box.data
+		box.data = nil
+		blockTaskBoxPool.Put(box)
+		if cap(s) >= n {
+			return s[:0]
+		}
+	}
+	return make([]blockTask, 0, n)
+}
+
+// releaseBlockTasks 清除指针引用后将符合容量上限的码块任务切片归还池中
+// 入参: s 任务切片
+func releaseBlockTasks(s []blockTask) {
+	c := cap(s)
+	if c == 0 || c > blockTaskPoolMaxCap {
+		return
+	}
+	full := s[:c]
+	clear(full)
+	var box *slicePoolBox[blockTask]
+	if raw := blockTaskBoxPool.Get(); raw != nil {
+		box = raw.(*slicePoolBox[blockTask])
+	} else {
+		box = &slicePoolBox[blockTask]{}
+	}
+	box.data = full[:0]
+	blockTaskPool.Put(box)
+}
+
+// acquireWaveletWork 从有界分桶池借用小波临时工作缓冲
+// 入参: n 长度
+// 返回: []T 工作缓冲
+func acquireWaveletWork[T waveletSample](n int) []T {
+	var zero T
+	switch any(zero).(type) {
+	case int32:
+		return any(acquireInt32Slice(n, false)).([]T)
+	case float32:
+		return any(acquireFloat32Slice(n, false)).([]T)
+	case int64:
+		return any(acquireInt64Slice(n, false)).([]T)
+	default:
+		return any(acquireFloat64Slice(n, false)).([]T)
+	}
+}
+
+// releaseWaveletWork 归还小波临时工作缓冲至分桶池
+// 入参: s 工作缓冲
+func releaseWaveletWork[T waveletSample](s []T) {
+	switch v := any(s).(type) {
+	case []int32:
+		releaseInt32Slice(v)
+	case []float32:
+		releaseFloat32Slice(v)
+	case []int64:
+		releaseInt64Slice(v)
+	case []float64:
+		releaseFloat64Slice(v)
+	}
+}
+
+// acquirePacketBuf 从池借用瓦片分段流式读取缓冲
+// 返回: *[packetStreamBuf]byte 缓冲指针
+func acquirePacketBuf() *[packetStreamBuf]byte {
+	if raw := packetBufPool.Get(); raw != nil {
+		return raw.(*[packetStreamBuf]byte)
+	}
+	return new([packetStreamBuf]byte)
+}
+
+// releasePacketBuf 归还瓦片分段流式读取缓冲
+// 入参: b 缓冲指针
+func releasePacketBuf(b *[packetStreamBuf]byte) {
+	if b != nil {
+		packetBufPool.Put(b)
+	}
+}
+
+// acquireBlockScratch 从池借用或分配单工作Goroutine专属的码块与码字复用缓冲
+// 入参: blockSize 所需码块样本数，零值表示不预分配码块缓冲
+// 返回: *blockScratch 工作复用缓冲
+func acquireBlockScratch(blockSize int) *blockScratch {
+	var s *blockScratch
+	if raw := blockScratchPool.Get(); raw != nil {
+		s = raw.(*blockScratch)
+	} else {
+		s = &blockScratch{}
+	}
+	if blockSize > 0 && blockSize <= 4096 {
+		if s.block == nil || cap(s.block.mag32) < 4096 {
+			s.block = newScratchBlockBuffer(4096)
+		}
+	}
+	return s
+}
+
+// releaseBlockScratch 清理引用后将工作复用缓冲归还池中，限制保留容量防止大内存滞留
+// 入参: s 工作复用缓冲
+func releaseBlockScratch(s *blockScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.segmentsBuf) > 64 {
+		s.segmentsBuf = nil
+	} else if cap(s.segmentsBuf) > 0 {
+		clear(s.segmentsBuf[:cap(s.segmentsBuf)])
+		s.segmentsBuf = s.segmentsBuf[:0]
+	}
+	if cap(s.codewordBuf) > 65536 {
+		s.codewordBuf = nil
+	} else {
+		s.codewordBuf = s.codewordBuf[:0]
+	}
+	if cap(s.mqBuf) > 65536 {
+		s.mqBuf = nil
+	} else {
+		s.mqBuf = s.mqBuf[:0]
+	}
+	if s.block != nil {
+		if cap(s.block.mag32) != 4096 {
+			s.block = nil
+		} else if cap(s.block.magnitude) > 4096 {
+			s.block.magnitude = nil
+		}
+	}
+	blockScratchPool.Put(s)
+}
+
+// resolveWorkers 解析并发上限，零值自动使用GOMAXPROCS，其余不超过GOMAXPROCS
+// 入参: requested 请求并发上限，零值自动选择
+// 返回: int 实际并发上限
+func resolveWorkers(requested int) int {
+	maximum := max(1, runtime.GOMAXPROCS(0))
+	if requested <= 0 {
+		return maximum
+	}
+	return min(maximum, requested)
+}
+
+// packetBlockMemory 估算码块解码所需内存，包含码字和工作缓冲
+// 入参: source 输入源, block 码块, limit 内存上限
+// 返回: uint64 所需内存, error 错误信息
+func packetBlockMemory(source *inputSource, block *packetBlock, limit uint64) (uint64, error) {
+	memory, err := checkedProduct("code-block memory", uint64(block.bounds.Dx()*block.bounds.Dy()), 11, limit)
+	if err != nil {
+		return 0, err
+	}
+	memory, err = checkTotal("code-block memory", memory, 512, limit)
+	if err != nil {
+		return 0, err
+	}
+	for _, segment := range block.segments {
+		if segment.retained == 0 {
+			break
+		}
+		memory, err = checkTotal("codeword memory", memory, 32, limit)
+		if err != nil {
+			return 0, err
+		}
+		for _, part := range segment.parts {
+			if part.offset < 0 || part.length < 0 || part.offset > source.size || part.length > source.size-part.offset {
+				return 0, FormatError("codeword input extent")
+			}
+			memory, err = checkTotal("codeword memory", memory, uint64(part.length), limit)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	return memory, nil
+}
+
+// decodePacketBlockWithScratch 在独立任务预算内复用工作缓冲读取并解码码块
+// 入参: ctx 上下文, source 输入源, block 码块, band 子带方向, coding 编码方式, roi ROI移位量, precision 量化幅度位数, memory 任务内存预算, scratch 工作复用缓冲, reuseBlock 是否复用码块缓冲
+// 返回: *codeBlock 解码系数, error 错误信息
+func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, block *packetBlock, band bandOrientation, coding CodeBlockStyle, roi uint8, precision int, memory uint64, scratch *blockScratch, reuseBlock bool) (*codeBlock, error) {
+	work := uint64(block.bounds.Dx()*block.bounds.Dy())*11 + 512
+	if work >= memory {
+		return nil, &LimitError{Resource: "code-block memory", Limit: memory, Required: work + 1}
+	}
+	encoded, cwBuf, segBuf, err := loadPacketBlockInto(ctx, source, block, Limits{MaxMemoryBytes: memory - work}, scratch.codewordBuf, scratch.segmentsBuf)
+	scratch.codewordBuf = cwBuf
+	scratch.segmentsBuf = segBuf
+	if err != nil {
+		return nil, err
+	}
+	var buffer *codeBlock
+	if reuseBlock {
+		buffer = scratch.block
+	}
+	decoded, err := decodeCodeBlockBuffer(ctx, encoded, roi, precision, block.bounds.Dx(), block.bounds.Dy(), band, coding, Limits{MaxMemoryBytes: work}, buffer)
+	if err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
+
+// ReadAt 使用绑定的上下文读取指定位置的数据
+// 入参: data 目标缓冲, offset 相对输入起点的字节偏移
+// 返回: int 已读字节数, error 错误信息
+func (r contextReaderAt) ReadAt(data []byte, offset int64) (int, error) {
+	return r.source.readAt(r.ctx, data, offset)
+}
+
+// DecodeBlocks 按瓦片顺序解码图块，各瓦片内按行遍历
+// 回调依次执行，返回的图块互相独立；后续解码失败不影响已返回的图块，其内存不计入后续解码预算
+// 入参: ctx 上下文, size 降低分辨率后的最大块尺寸，以参考网格点计，零值使用256×256, visit 图块回调，返回错误时停止解码
+// 返回: error 错误信息
+func (d *Decoder) DecodeBlocks(ctx context.Context, size image.Point, visit func(*Raster) error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.closed || d.index == nil || d.source == nil {
+		return fmt.Errorf("decoder is closed")
+	}
+	if size == (image.Point{}) {
+		size = image.Pt(256, 256)
+	}
+	if size.X <= 0 || size.Y <= 0 || visit == nil {
+		return fmt.Errorf("invalid block size or callback")
+	}
+	d.clearTileCache()
+	for index := range d.index.tiles {
+		if err := d.decodeTileBlocks(ctx, index, size, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// memory 计算输入缓存及切片描述信息占用的内存
+// 返回: uint64 内存字节数
+func (s *inputSource) memory() uint64 {
+	used := uint64(cap(s.chunks)) * 24
+	for _, chunk := range s.chunks {
+		used += uint64(cap(chunk))
+	}
+	return used
+}
+
 // reader 返回绑定单次操作上下文的顺序读取器
 // 入参: ctx 上下文
 // 返回: io.Reader 读取器
@@ -500,49 +855,6 @@ func (s *inputSource) readAt(ctx context.Context, data []byte, offset int64) (in
 		return n, io.EOF
 	}
 	return n, nil
-}
-
-// readFullContext 读满指定缓冲区，返回取消或读取错误
-// 入参: ctx 上下文, r 输入流, data 目标缓冲
-// 返回: error 错误信息
-func readFullContext(ctx context.Context, r io.Reader, data []byte) error {
-	_, err := readIntoContext(ctx, r, data)
-	return err
-}
-
-// readIntoContext 读满目标缓冲区，连续空读达到上限时返回错误
-// 入参: ctx 上下文, r 输入流, data 目标缓冲
-// 返回: int 已读字节数, error 错误信息
-func readIntoContext(ctx context.Context, r io.Reader, data []byte) (int, error) {
-	read, empty := 0, 0
-	for read < len(data) {
-		if err := ctx.Err(); err != nil {
-			return read, err
-		}
-		n, err := r.Read(data[read:])
-		if n < 0 || n > len(data)-read {
-			return read, fmt.Errorf("invalid reader count")
-		}
-		read += n
-		if read == len(data) {
-			return read, ctx.Err()
-		}
-		if err != nil {
-			if err == io.EOF && read > 0 {
-				err = io.ErrUnexpectedEOF
-			}
-			return read, err
-		}
-		if n == 0 {
-			empty++
-			if empty == 100 {
-				return read, io.ErrNoProgress
-			}
-		} else {
-			empty = 0
-		}
-	}
-	return read, ctx.Err()
 }
 
 // totalMemory 返回瓦片包索引与低频码块缓存的总内存占用
@@ -903,15 +1215,6 @@ func (w *codestreamWriter) shortMarker(code uint16, data []byte) error {
 	return w.write(w.markerBuffer[:length])
 }
 
-// appendBox 追加使用32位长度字段的JP2框
-// 入参: target 目标缓冲, kind 类型标识, data 内容数据
-// 返回: []byte 追加后的缓冲
-func appendBox(target []byte, kind string, data []byte) []byte {
-	target = binary.BigEndian.AppendUint32(target, uint32(len(data)+8))
-	target = append(target, kind...)
-	return append(target, data...)
-}
-
 // header 写入容器头及码流主头
 // 入参: plan 编码参数
 // 返回: error 错误信息
@@ -997,57 +1300,6 @@ func (w *codestreamWriter) codingHeader(plan encodingPlan) error {
 	return nil
 }
 
-// appendCodingStyle 写入COD和COC共用的分量编码参数
-// 入参: data 目标缓冲, coding 编码参数
-// 返回: []byte 编码数据
-func appendCodingStyle(data []byte, coding codingStyle) []byte {
-	wavelet := byte(0)
-	if coding.reversible {
-		wavelet = 1
-	}
-	data = append(data, byte(coding.levels), byte(bits.Len(uint(coding.blockSize.X))-3), byte(bits.Len(uint(coding.blockSize.Y))-3), byte(coding.style), wavelet)
-	for _, size := range coding.precincts {
-		data = append(data, byte(bits.Len(uint(size.X))-1)|byte(bits.Len(uint(size.Y))-1)<<4)
-	}
-	return data
-}
-
-// appendQuantization 写入QCD和QCC共用的量化参数
-// 入参: data 目标缓冲, quant 量化参数
-// 返回: []byte 编码数据
-func appendQuantization(data []byte, quant quantization) []byte {
-	data = append(data, byte(quant.guard<<5)|quant.kind)
-	for _, step := range quant.steps {
-		if quant.kind == 0 {
-			data = append(data, byte(step.exponent<<3))
-		} else {
-			data = binary.BigEndian.AppendUint16(data, uint16(step.exponent<<11)|step.mantissa)
-		}
-	}
-	return data
-}
-
-// encodedPrecision 将分量精度和符号标志编码为一个字节
-// 入参: c 分量信息
-// 返回: byte 精度与符号字段
-func encodedPrecision(c ComponentInfo) byte {
-	value := c.Precision - 1
-	if c.Signed {
-		value |= 128
-	}
-	return value
-}
-
-// appendComponentIndex 根据分量总数选择字段宽度并写入分量索引
-// 入参: data 目标缓冲, index 分量索引, count 分量总数
-// 返回: []byte 编码数据
-func appendComponentIndex(data []byte, index, count int) []byte {
-	if count >= 257 {
-		return binary.BigEndian.AppendUint16(data, uint16(index))
-	}
-	return append(data, byte(index))
-}
-
 // jp2Header 写入JP2文件头，将码流框长度设为零，表示延伸至文件末尾
 // 入参: info 图像信息, limits 资源限制, metadata 显式指定的元数据
 // 返回: error 错误信息
@@ -1122,48 +1374,6 @@ func (w *codestreamWriter) jp2Header(info Info, limits Limits, metadata []Metada
 	return w.write([]byte("\x00\x00\x00\x00jp2c"))
 }
 
-// sampleElemBytes 返回样本类型的单元素字节数
-// 返回: uint64 字节数
-func sampleElemBytes[T waveletSample]() uint64 {
-	var zero T
-	return uint64(unsafe.Sizeof(zero))
-}
-
-// poolBucketIndex 计算切片长度对应的12.5%细粒度阶梯分桶索引与对齐容量
-// 入参: n 所需元素数, maxElems 最大可池化元素数上限
-// 返回: int 分桶索引，不支持池化时返回-1, int 桶容量
-func poolBucketIndex(n, maxElems int) (int, int) {
-	if n <= 0 || n > maxElems {
-		return -1, 0
-	}
-	if n <= 1<<poolMinShift {
-		return 0, 1 << poolMinShift
-	}
-	k := bits.Len(uint(n-1)) - 1
-	shift := k - poolSubBits
-	sub := (n - 1 - (1 << k)) >> shift
-	return 1 + (k-poolMinShift)*poolSubCount + sub, (1 << k) + (sub+1)<<shift
-}
-
-// poolBucketExact 校验切片容量是否为合法分桶容量并返回分桶索引
-// 入参: c 切片容量, maxElems 最大可池化元素数上限
-// 返回: int 分桶索引，不合法或超上限时返回-1
-func poolBucketExact(c, maxElems int) int {
-	if c == 1<<poolMinShift {
-		return 0
-	}
-	if c < 1<<poolMinShift || c > maxElems {
-		return -1
-	}
-	k := bits.Len(uint(c-1)) - 1
-	shift := k - poolSubBits
-	if c&((1<<shift)-1) != 0 {
-		return -1
-	}
-	sub := (c-(1<<k))>>shift - 1
-	return 1 + (k-poolMinShift)*poolSubCount + sub
-}
-
 // acquire 从细粒度阶梯池借用指定长度切片，超上限直接分配
 // 入参: n 长度, zero 是否清零
 // 返回: []T 切片
@@ -1204,216 +1414,6 @@ func (p *tieredSlicePool[T]) release(s []T) {
 	}
 	box.data = s[:c]
 	p.buckets[idx].Put(box)
-}
-
-// acquireInt32Slice 从有界分桶池借用指定长度的int32切片
-// 入参: n 长度, zero 是否清零
-// 返回: []int32 切片
-func acquireInt32Slice(n int, zero bool) []int32 {
-	return int32SlicePool.acquire(n, zero)
-}
-
-// releaseInt32Slice 将符合容量范围的int32切片归还分桶池
-// 入参: s 切片
-func releaseInt32Slice(s []int32) {
-	int32SlicePool.release(s)
-}
-
-// acquireFloat32Slice 从有界分桶池借用指定长度的float32切片
-// 入参: n 长度, zero 是否清零
-// 返回: []float32 切片
-func acquireFloat32Slice(n int, zero bool) []float32 {
-	return float32SlicePool.acquire(n, zero)
-}
-
-// releaseFloat32Slice 将符合容量范围的float32切片归还分桶池
-// 入参: s 切片
-func releaseFloat32Slice(s []float32) {
-	float32SlicePool.release(s)
-}
-
-// acquireInt64Slice 从有界分桶池借用指定长度的int64切片
-// 入参: n 长度, zero 是否清零
-// 返回: []int64 切片
-func acquireInt64Slice(n int, zero bool) []int64 {
-	return int64SlicePool.acquire(n, zero)
-}
-
-// releaseInt64Slice 将符合容量范围的int64切片归还分桶池
-// 入参: s 切片
-func releaseInt64Slice(s []int64) {
-	int64SlicePool.release(s)
-}
-
-// acquireFloat64Slice 从有界分桶池借用指定长度的float64切片
-// 入参: n 长度, zero 是否清零
-// 返回: []float64 切片
-func acquireFloat64Slice(n int, zero bool) []float64 {
-	return float64SlicePool.acquire(n, zero)
-}
-
-// releaseFloat64Slice 将符合容量范围的float64切片归还分桶池
-// 入参: s 切片
-func releaseFloat64Slice(s []float64) {
-	float64SlicePool.release(s)
-}
-
-// acquireBytePlane 从有界字节平面池借用指定长度的字节切片，超单块上限直接分配
-// 入参: n 字节数, zero 是否清零
-// 返回: []byte 字节切片
-func acquireBytePlane(n int, zero bool) []byte {
-	return bytePlanePool.acquire(n, zero)
-}
-
-// releaseBytePlane 将符合有界容量范围的字节平面切片归还池中，防止大内存常驻
-// 入参: s 字节切片
-func releaseBytePlane(s []byte) {
-	bytePlanePool.release(s)
-}
-
-// acquireBlockTasks 从有界任务切片池借用指定容量的码块任务切片
-// 入参: n 所需容量
-// 返回: []blockTask 长度为零的任务切片
-func acquireBlockTasks(n int) []blockTask {
-	if raw := blockTaskPool.Get(); raw != nil {
-		box := raw.(*slicePoolBox[blockTask])
-		s := box.data
-		box.data = nil
-		blockTaskBoxPool.Put(box)
-		if cap(s) >= n {
-			return s[:0]
-		}
-	}
-	return make([]blockTask, 0, n)
-}
-
-// releaseBlockTasks 清除指针引用后将符合容量上限的码块任务切片归还池中
-// 入参: s 任务切片
-func releaseBlockTasks(s []blockTask) {
-	c := cap(s)
-	if c == 0 || c > blockTaskPoolMaxCap {
-		return
-	}
-	full := s[:c]
-	clear(full)
-	var box *slicePoolBox[blockTask]
-	if raw := blockTaskBoxPool.Get(); raw != nil {
-		box = raw.(*slicePoolBox[blockTask])
-	} else {
-		box = &slicePoolBox[blockTask]{}
-	}
-	box.data = full[:0]
-	blockTaskPool.Put(box)
-}
-
-// acquireWaveletWork 从有界分桶池借用小波临时工作缓冲
-// 入参: n 长度
-// 返回: []T 工作缓冲
-func acquireWaveletWork[T waveletSample](n int) []T {
-	var zero T
-	switch any(zero).(type) {
-	case int32:
-		return any(acquireInt32Slice(n, false)).([]T)
-	case float32:
-		return any(acquireFloat32Slice(n, false)).([]T)
-	case int64:
-		return any(acquireInt64Slice(n, false)).([]T)
-	default:
-		return any(acquireFloat64Slice(n, false)).([]T)
-	}
-}
-
-// releaseWaveletWork 归还小波临时工作缓冲至分桶池
-// 入参: s 工作缓冲
-func releaseWaveletWork[T waveletSample](s []T) {
-	switch v := any(s).(type) {
-	case []int32:
-		releaseInt32Slice(v)
-	case []float32:
-		releaseFloat32Slice(v)
-	case []int64:
-		releaseInt64Slice(v)
-	case []float64:
-		releaseFloat64Slice(v)
-	}
-}
-
-// acquirePacketBuf 从池借用瓦片分段流式读取缓冲
-// 返回: *[packetStreamBuf]byte 缓冲指针
-func acquirePacketBuf() *[packetStreamBuf]byte {
-	if raw := packetBufPool.Get(); raw != nil {
-		return raw.(*[packetStreamBuf]byte)
-	}
-	return new([packetStreamBuf]byte)
-}
-
-// releasePacketBuf 归还瓦片分段流式读取缓冲
-// 入参: b 缓冲指针
-func releasePacketBuf(b *[packetStreamBuf]byte) {
-	if b != nil {
-		packetBufPool.Put(b)
-	}
-}
-
-// acquireBlockScratch 从池借用或分配单工作Goroutine专属的码块与码字复用缓冲
-// 入参: blockSize 所需码块样本数，零值表示不预分配码块缓冲
-// 返回: *blockScratch 工作复用缓冲
-func acquireBlockScratch(blockSize int) *blockScratch {
-	var s *blockScratch
-	if raw := blockScratchPool.Get(); raw != nil {
-		s = raw.(*blockScratch)
-	} else {
-		s = &blockScratch{}
-	}
-	if blockSize > 0 && blockSize <= 4096 {
-		if s.block == nil || cap(s.block.mag32) < 4096 {
-			s.block = newScratchBlockBuffer(4096)
-		}
-	}
-	return s
-}
-
-// releaseBlockScratch 清理引用后将工作复用缓冲归还池中，限制保留容量防止大内存滞留
-// 入参: s 工作复用缓冲
-func releaseBlockScratch(s *blockScratch) {
-	if s == nil {
-		return
-	}
-	if cap(s.segmentsBuf) > 64 {
-		s.segmentsBuf = nil
-	} else if cap(s.segmentsBuf) > 0 {
-		clear(s.segmentsBuf[:cap(s.segmentsBuf)])
-		s.segmentsBuf = s.segmentsBuf[:0]
-	}
-	if cap(s.codewordBuf) > 65536 {
-		s.codewordBuf = nil
-	} else {
-		s.codewordBuf = s.codewordBuf[:0]
-	}
-	if cap(s.mqBuf) > 65536 {
-		s.mqBuf = nil
-	} else {
-		s.mqBuf = s.mqBuf[:0]
-	}
-	if s.block != nil {
-		if cap(s.block.mag32) != 4096 {
-			s.block = nil
-		} else if cap(s.block.magnitude) > 4096 {
-			s.block.magnitude = nil
-		}
-	}
-	blockScratchPool.Put(s)
-}
-
-// resolveWorkers 解析并发上限，零值自动使用GOMAXPROCS，其余不超过GOMAXPROCS
-// 入参: requested 请求并发上限，零值自动选择
-// 返回: int 实际并发上限
-func resolveWorkers(requested int) int {
-	maximum := max(1, runtime.GOMAXPROCS(0))
-	if requested <= 0 {
-		return maximum
-	}
-	return min(maximum, requested)
 }
 
 // add 汇总待解码码块并提前检查输入范围及任务预算
@@ -1586,62 +1586,4 @@ func (w decodeWork) runTasksWithPool(ctx context.Context, pool *waveletPool, wor
 		return ctx.Err()
 	}
 	return firstErr
-}
-
-// packetBlockMemory 估算码块解码所需内存，包含码字和工作缓冲
-// 入参: source 输入源, block 码块, limit 内存上限
-// 返回: uint64 所需内存, error 错误信息
-func packetBlockMemory(source *inputSource, block *packetBlock, limit uint64) (uint64, error) {
-	memory, err := checkedProduct("code-block memory", uint64(block.bounds.Dx()*block.bounds.Dy()), 11, limit)
-	if err != nil {
-		return 0, err
-	}
-	memory, err = checkTotal("code-block memory", memory, 512, limit)
-	if err != nil {
-		return 0, err
-	}
-	for _, segment := range block.segments {
-		if segment.retained == 0 {
-			break
-		}
-		memory, err = checkTotal("codeword memory", memory, 32, limit)
-		if err != nil {
-			return 0, err
-		}
-		for _, part := range segment.parts {
-			if part.offset < 0 || part.length < 0 || part.offset > source.size || part.length > source.size-part.offset {
-				return 0, FormatError("codeword input extent")
-			}
-			memory, err = checkTotal("codeword memory", memory, uint64(part.length), limit)
-			if err != nil {
-				return 0, err
-			}
-		}
-	}
-	return memory, nil
-}
-
-// decodePacketBlockWithScratch 在独立任务预算内复用工作缓冲读取并解码码块
-// 入参: ctx 上下文, source 输入源, block 码块, band 子带方向, coding 编码方式, roi ROI移位量, precision 量化幅度位数, memory 任务内存预算, scratch 工作复用缓冲, reuseBlock 是否复用码块缓冲
-// 返回: *codeBlock 解码系数, error 错误信息
-func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, block *packetBlock, band bandOrientation, coding CodeBlockStyle, roi uint8, precision int, memory uint64, scratch *blockScratch, reuseBlock bool) (*codeBlock, error) {
-	work := uint64(block.bounds.Dx()*block.bounds.Dy())*11 + 512
-	if work >= memory {
-		return nil, &LimitError{Resource: "code-block memory", Limit: memory, Required: work + 1}
-	}
-	encoded, cwBuf, segBuf, err := loadPacketBlockInto(ctx, source, block, Limits{MaxMemoryBytes: memory - work}, scratch.codewordBuf, scratch.segmentsBuf)
-	scratch.codewordBuf = cwBuf
-	scratch.segmentsBuf = segBuf
-	if err != nil {
-		return nil, err
-	}
-	var buffer *codeBlock
-	if reuseBlock {
-		buffer = scratch.block
-	}
-	decoded, err := decodeCodeBlockBuffer(ctx, encoded, roi, precision, block.bounds.Dx(), block.bounds.Dy(), band, coding, Limits{MaxMemoryBytes: work}, buffer)
-	if err != nil {
-		return nil, err
-	}
-	return decoded, nil
 }

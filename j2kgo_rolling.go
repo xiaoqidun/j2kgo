@@ -1805,7 +1805,7 @@ func reconstructRollingToDirect(ctx context.Context, source *inputSource, layout
 }
 
 // reconstructRollingToDirectTyped 泛型执行行式滚动窗口逆DWT并将L1列条带单趟融合直写8位标准图像缓冲
-// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, target 直写目标, mct 是否启用分量变换, reversible 是否可逆变换, limits 可用资源限制, workers 并发上限, pool 持久化工作池
+// 入参: ctx 上下文, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, target 直写目标, mct 是否启用分量变换, reversible 是否可逆变换, limits 可用资源限制, workers 并发上限, pool 持久化工作池
 // 返回: error 错误信息
 func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, target *directDisplayTarget, mct, reversible bool, limits Limits, workers int, pool *waveletPool) error {
 	count := len(layouts)
@@ -1817,6 +1817,7 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 	}
 	space := target.plan.space
 	hasAlpha := target.plan.alpha >= 0 && count == 2
+	premul := target.plan.premultiplied
 	emit := func(y, x0, cols int, rows [4][]T) error {
 		absY := tileBounds.Min.Y + y
 		if absY < bounds.Min.Y || absY >= bounds.Max.Y {
@@ -1847,6 +1848,20 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 			out := target.pix[dstOff : dstOff+n*4]
 			_ = out[n*4-1]
 			i := 0
+			if premul {
+				for ; i+2 <= n; i += 2 {
+					a0, a1 := aBuf[i], aBuf[i+1]
+					g0, g1 := min(gBuf[i], a0), min(gBuf[i+1], a1)
+					p0 := uint64(g0)*0x00010101 | uint64(a0)<<24
+					p1 := uint64(g1)*0x00010101 | uint64(a1)<<24
+					binary.LittleEndian.PutUint64(out[i*4:], p0|p1<<32)
+				}
+				if i < n {
+					a0 := aBuf[i]
+					binary.LittleEndian.PutUint32(out[i*4:], uint32(min(gBuf[i], a0))*0x00010101|uint32(a0)<<24)
+				}
+				return nil
+			}
 			for ; i+2 <= n; i += 2 {
 				p0 := uint64(gBuf[i])*0x00010101 | uint64(aBuf[i])<<24
 				p1 := uint64(gBuf[i+1])*0x00010101 | uint64(aBuf[i+1])<<24
@@ -1860,9 +1875,9 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 			dstOff := dstY*target.stride + dstX*4
 			dstRow := target.pix[dstOff : dstOff+n*4]
 			if mct {
-				return rollingEmitSRGBMCT(dstRow, rows, loOff, n, count == 4, reversible)
+				return rollingEmitSRGBMCT(dstRow, rows, loOff, n, count == 4, premul, reversible)
 			}
-			rollingEmitSRGBDirect(dstRow, rows, loOff, n, count == 4)
+			rollingEmitSRGBDirect(dstRow, rows, loOff, n, count == 4, premul)
 			return nil
 		case ColorSYCC:
 			dstOff := dstY*target.stride + dstX*4
@@ -1916,9 +1931,10 @@ func rollingSpanToU8[T waveletSample](dst []byte, src []T) {
 }
 
 // rollingEmitSRGBMCT 在L1行片段上单趟融合RCT/ICT逆变换并打包写入8位RGBA/NRGBA目标行
-// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, reversible 是否可逆RCT
+// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式, reversible 是否可逆RCT
 // 返回: error 错误信息
-func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, reversible bool) error {
+func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied, reversible bool) error {
+	premul := hasAlpha && premultiplied
 	if reversible {
 		if y32, ok := any(rows[0]).([]int32); ok {
 			y := y32[loOff : loOff+n]
@@ -1926,6 +1942,9 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 			cr := any(rows[2]).([]int32)[loOff : loOff+n]
 			if hasAlpha {
 				simdRCTPackI32ToRGBA(dstRow, y, cb, cr, any(rows[3]).([]int32)[loOff:loOff+n])
+				if premul {
+					clampPremultipliedRGBA8(dstRow)
+				}
 				return nil
 			}
 			simdRCTPackI32ToRGBAOpaque(dstRow, y, cb, cr)
@@ -1946,7 +1965,11 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 					return FormatError("component transform arithmetic range")
 				}
 				g := a - ((b + c) >> 2)
-				p := uint32(clampSample8I64(c+g)) | uint32(clampSample8I64(g))<<8 | uint32(clampSample8I64(b+g))<<16 | uint32(clampSample8I64(aRow[i]))<<24
+				rv, gv, bv, av := clampSample8I64(c+g), clampSample8I64(g), clampSample8I64(b+g), clampSample8I64(aRow[i])
+				if premul {
+					rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
+				}
+				p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
 				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 			}
 			return nil
@@ -1968,6 +1991,9 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 		cr := any(rows[2]).([]float32)[loOff : loOff+n]
 		if hasAlpha {
 			simdICTPackF32ToRGBA(dstRow, y, cb, cr, any(rows[3]).([]float32)[loOff:loOff+n])
+			if premul {
+				clampPremultipliedRGBA8(dstRow)
+			}
 			return nil
 		}
 		simdICTPackF32ToRGBAOpaque(dstRow, y, cb, cr)
@@ -1987,7 +2013,11 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 			r := a + float64(ictCrR64*c)
 			g := (a - float64(ictCbG64*b)) - float64(ictCrG64*c)
 			bl := a + float64(ictCbB64*b)
-			p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | uint32(clampSample8F64(aRow[i]))<<24
+			rv, gv, bv, av := clampSample8F64(r), clampSample8F64(g), clampSample8F64(bl), clampSample8F64(aRow[i])
+			if premul {
+				rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
+			}
+			p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
 		return nil
@@ -2004,14 +2034,18 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 }
 
 // rollingEmitSRGBDirect 在L1行片段上将无MCT的3或4分量打包写入8位RGBA/NRGBA目标行
-// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量
-func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha bool) {
+// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式
+func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied bool) {
+	premul := hasAlpha && premultiplied
 	if r32, ok := any(rows[0]).([]int32); ok {
 		r := r32[loOff : loOff+n]
 		g := any(rows[1]).([]int32)[loOff : loOff+n]
 		b := any(rows[2]).([]int32)[loOff : loOff+n]
 		if hasAlpha {
 			simdPackRGBAI32ToRGBA(dstRow, r, g, b, any(rows[3]).([]int32)[loOff:loOff+n])
+			if premul {
+				clampPremultipliedRGBA8(dstRow)
+			}
 			return
 		}
 		simdPackRGBI32ToRGBAOpaque(dstRow, r, g, b)
@@ -2023,6 +2057,9 @@ func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n
 		b := any(rows[2]).([]float32)[loOff : loOff+n]
 		if hasAlpha {
 			simdPackRGBAF32ToRGBA(dstRow, r, g, b, any(rows[3]).([]float32)[loOff:loOff+n])
+			if premul {
+				clampPremultipliedRGBA8(dstRow)
+			}
 			return
 		}
 		simdPackRGBF32ToRGBAOpaque(dstRow, r, g, b)
@@ -2039,7 +2076,11 @@ func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n
 			aRow := any(rows[3]).([]int64)[loOff : loOff+n]
 			_ = aRow[n-1]
 			for i, rv := range rRow {
-				p := uint32(clampSample8I64(rv)) | uint32(clampSample8I64(gRow[i]))<<8 | uint32(clampSample8I64(bRow[i]))<<16 | uint32(clampSample8I64(aRow[i]))<<24
+				r8, g8, b8, a8 := clampSample8I64(rv), clampSample8I64(gRow[i]), clampSample8I64(bRow[i]), clampSample8I64(aRow[i])
+				if premul {
+					r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+				}
+				p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
 				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 			}
 			return
@@ -2059,7 +2100,11 @@ func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n
 		aRow := any(rows[3]).([]float64)[loOff : loOff+n]
 		_ = aRow[n-1]
 		for i, rv := range rRow {
-			p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | uint32(clampSample8F64(aRow[i]))<<24
+			r8, g8, b8, a8 := clampSample8F64(rv), clampSample8F64(gRow[i]), clampSample8F64(bRow[i]), clampSample8F64(aRow[i])
+			if premul {
+				r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+			}
+			p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
 		return

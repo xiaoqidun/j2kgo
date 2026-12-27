@@ -96,220 +96,6 @@ func newWaveletPool(workers int) *waveletPool {
 	return p
 }
 
-// runWorkerTask 在后台工作Goroutine中执行单个阶段任务并安全捕获panic
-// 入参: id 工作槽编号, task 阶段任务
-func (p *waveletPool) runWorkerTask(id int, task waveletPhaseTask) {
-	finished := false
-	defer func() {
-		if !finished {
-			value := recover()
-			p.mu.Lock()
-			if !p.panicked {
-				p.panicked, p.panicValue = true, value
-				if p.cancel != nil {
-					p.cancel()
-				}
-			}
-			p.mu.Unlock()
-		}
-		p.wg.Done()
-	}()
-	if err := task.fn(task.ctx, id, task.start, task.end); err != nil {
-		p.mu.Lock()
-		if p.firstErr == nil {
-			p.firstErr = err
-			if p.cancel != nil {
-				p.cancel()
-			}
-		}
-		p.mu.Unlock()
-	}
-	finished = true
-}
-
-// scratchFor 返回指定工作槽专属的持久化码块工作缓冲，按需扩展内部码块容量
-// 入参: id 工作槽编号, blockSize 所需码块样本数
-// 返回: *blockScratch 工作复用缓冲
-func (p *waveletPool) scratchFor(id, blockSize int) *blockScratch {
-	s := p.scratches[id]
-	if s == nil {
-		s = acquireBlockScratch(blockSize)
-		p.scratches[id] = s
-		return s
-	}
-	if blockSize > 0 && blockSize <= 4096 && (s.block == nil || cap(s.block.mag32) < 4096) {
-		s.block = newScratchBlockBuffer(4096)
-	}
-	return s
-}
-
-// capacity 返回工作池支持的总并发数（含调用Goroutine）
-// 返回: int 总并发数
-func (p *waveletPool) capacity() int {
-	if p == nil {
-		return 1
-	}
-	return len(p.ch) + 1
-}
-
-// dispatch 在当前阶段分发区间给持久化工作Goroutine，出错或panic时取消其余分支并等待全部完成
-// 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
-// 返回: error 错误信息
-func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
-	if active <= 1 || count <= 1 || p == nil {
-		return fn(ctx, 0, 0, count)
-	}
-	n := min(active, count, len(p.ch)+1)
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	p.firstErr = nil
-	p.panicked = false
-	p.panicValue = nil
-	p.cancel = cancel
-	base, rem := count/n, count%n
-	first := base
-	if rem > 0 {
-		first++
-	}
-	pos := first
-	p.wg.Add(n - 1)
-	for id := 1; id < n; id++ {
-		size := base
-		if id < rem {
-			size++
-		}
-		start, end := pos, pos+size
-		pos = end
-		p.ch[id-1] <- waveletPhaseTask{ctx: child, fn: fn, start: start, end: end}
-	}
-	func() {
-		finished := false
-		defer func() {
-			if !finished {
-				value := recover()
-				p.mu.Lock()
-				if !p.panicked {
-					p.panicked, p.panicValue = true, value
-					cancel()
-				}
-				p.mu.Unlock()
-			}
-		}()
-		if err := fn(child, 0, 0, first); err != nil {
-			p.mu.Lock()
-			if p.firstErr == nil {
-				p.firstErr = err
-				cancel()
-			}
-			p.mu.Unlock()
-		}
-		finished = true
-	}()
-	p.wg.Wait()
-	p.cancel = nil
-	if p.panicked {
-		val := p.panicValue
-		p.panicked = false
-		p.panicValue = nil
-		panic(val)
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return p.firstErr
-}
-
-// dispatchWorkers 唤醒指定数量的持久化工作Goroutine执行动态负载均衡任务，零Goroutine创建开销
-// 入参: ctx Context, active 参与并发数, fn 按工作槽编号执行的任务函数
-// 返回: error 错误信息
-func (p *waveletPool) dispatchWorkers(ctx context.Context, active int, fn func(context.Context, int) error) error {
-	if active <= 1 || p == nil {
-		return fn(ctx, 0)
-	}
-	return p.dispatch(ctx, active, active, func(wctx context.Context, id, _, _ int) error {
-		return fn(wctx, id)
-	})
-}
-
-// dispatchPure 在无内部业务错误的纯计算阶段分发区间，避免每阶段分配派生Context
-// 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
-// 返回: error 错误信息
-func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
-	if active <= 1 || count <= 1 || p == nil {
-		return fn(ctx, 0, 0, count)
-	}
-	n := min(active, count, len(p.ch)+1)
-	p.firstErr = nil
-	p.panicked = false
-	p.panicValue = nil
-	p.cancel = nil
-	base, rem := count/n, count%n
-	first := base
-	if rem > 0 {
-		first++
-	}
-	pos := first
-	p.wg.Add(n - 1)
-	for id := 1; id < n; id++ {
-		size := base
-		if id < rem {
-			size++
-		}
-		start, end := pos, pos+size
-		pos = end
-		p.ch[id-1] <- waveletPhaseTask{ctx: ctx, fn: fn, start: start, end: end}
-	}
-	func() {
-		finished := false
-		defer func() {
-			if !finished {
-				value := recover()
-				p.mu.Lock()
-				if !p.panicked {
-					p.panicked, p.panicValue = true, value
-				}
-				p.mu.Unlock()
-			}
-		}()
-		if err := fn(ctx, 0, 0, first); err != nil {
-			p.mu.Lock()
-			if p.firstErr == nil {
-				p.firstErr = err
-			}
-			p.mu.Unlock()
-		}
-		finished = true
-	}()
-	p.wg.Wait()
-	if p.panicked {
-		val := p.panicValue
-		p.panicked = false
-		p.panicValue = nil
-		panic(val)
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return p.firstErr
-}
-
-// close 关闭全部持久化工作Goroutine并归还所有工作槽缓冲
-func (p *waveletPool) close() {
-	if p == nil {
-		return
-	}
-	for _, ch := range p.ch {
-		close(ch)
-	}
-	p.done.Wait()
-	for i, s := range p.scratches {
-		if s != nil {
-			releaseBlockScratch(s)
-			p.scratches[i] = nil
-		}
-	}
-}
-
 // wavelet53Inverse 执行单轴5/3融合提升逆变换，保留交错顺序
 // 入参: values 样本, origin 轴起点
 func wavelet53Inverse[T int32 | int64](values []T, origin int) {
@@ -3891,13 +3677,6 @@ func runStripeWorkersWithPool(ctx context.Context, pool *waveletPool, workers, c
 	return runStripeWorkers(ctx, workers, count, minPerWorker, fn)
 }
 
-// applyColorTransform 按样本类型和并发上限执行前三分量的RCT或ICT色彩变换
-// 入参: ctx Context, samples 三分量瓦片样本, reversible 是否可逆变换, inverse 是否逆变换, workers 并发上限
-// 返回: error 错误信息
-func applyColorTransform(ctx context.Context, samples [3]tileSamples, reversible, inverse bool, workers int) error {
-	return applyColorTransformWithPool(ctx, nil, samples, reversible, inverse, workers)
-}
-
 // applyColorTransformWithPool 复用持久化工作池执行前三分量的RCT或ICT色彩变换
 // 入参: ctx Context, pool 持久化工作池，可为nil, samples 三分量瓦片样本, reversible 是否可逆变换, inverse 是否逆变换, workers 并发上限
 // 返回: error 错误信息
@@ -4055,4 +3834,218 @@ func transformICT(ctx context.Context, pool *waveletPool, planes [3][]float64, i
 func quantizationScale(precision uint8, orientation bandOrientation, step quantStep) float64 {
 	gain := int(orientation&1) + int((orientation>>1)&1)
 	return math.Ldexp(1+float64(step.mantissa)/2048, int(precision)+gain-step.exponent)
+}
+
+// runWorkerTask 在后台工作Goroutine中执行单个阶段任务并安全捕获panic
+// 入参: id 工作槽编号, task 阶段任务
+func (p *waveletPool) runWorkerTask(id int, task waveletPhaseTask) {
+	finished := false
+	defer func() {
+		if !finished {
+			value := recover()
+			p.mu.Lock()
+			if !p.panicked {
+				p.panicked, p.panicValue = true, value
+				if p.cancel != nil {
+					p.cancel()
+				}
+			}
+			p.mu.Unlock()
+		}
+		p.wg.Done()
+	}()
+	if err := task.fn(task.ctx, id, task.start, task.end); err != nil {
+		p.mu.Lock()
+		if p.firstErr == nil {
+			p.firstErr = err
+			if p.cancel != nil {
+				p.cancel()
+			}
+		}
+		p.mu.Unlock()
+	}
+	finished = true
+}
+
+// scratchFor 返回指定工作槽专属的持久化码块工作缓冲，按需扩展内部码块容量
+// 入参: id 工作槽编号, blockSize 所需码块样本数
+// 返回: *blockScratch 工作复用缓冲
+func (p *waveletPool) scratchFor(id, blockSize int) *blockScratch {
+	s := p.scratches[id]
+	if s == nil {
+		s = acquireBlockScratch(blockSize)
+		p.scratches[id] = s
+		return s
+	}
+	if blockSize > 0 && blockSize <= 4096 && (s.block == nil || cap(s.block.mag32) < 4096) {
+		s.block = newScratchBlockBuffer(4096)
+	}
+	return s
+}
+
+// capacity 返回工作池支持的总并发数（含调用Goroutine）
+// 返回: int 总并发数
+func (p *waveletPool) capacity() int {
+	if p == nil {
+		return 1
+	}
+	return len(p.ch) + 1
+}
+
+// dispatch 在当前阶段分发区间给持久化工作Goroutine，出错或panic时取消其余分支并等待全部完成
+// 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
+// 返回: error 错误信息
+func (p *waveletPool) dispatch(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
+	if active <= 1 || count <= 1 || p == nil {
+		return fn(ctx, 0, 0, count)
+	}
+	n := min(active, count, len(p.ch)+1)
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p.firstErr = nil
+	p.panicked = false
+	p.panicValue = nil
+	p.cancel = cancel
+	base, rem := count/n, count%n
+	first := base
+	if rem > 0 {
+		first++
+	}
+	pos := first
+	p.wg.Add(n - 1)
+	for id := 1; id < n; id++ {
+		size := base
+		if id < rem {
+			size++
+		}
+		start, end := pos, pos+size
+		pos = end
+		p.ch[id-1] <- waveletPhaseTask{ctx: child, fn: fn, start: start, end: end}
+	}
+	func() {
+		finished := false
+		defer func() {
+			if !finished {
+				value := recover()
+				p.mu.Lock()
+				if !p.panicked {
+					p.panicked, p.panicValue = true, value
+					cancel()
+				}
+				p.mu.Unlock()
+			}
+		}()
+		if err := fn(child, 0, 0, first); err != nil {
+			p.mu.Lock()
+			if p.firstErr == nil {
+				p.firstErr = err
+				cancel()
+			}
+			p.mu.Unlock()
+		}
+		finished = true
+	}()
+	p.wg.Wait()
+	p.cancel = nil
+	if p.panicked {
+		val := p.panicValue
+		p.panicked = false
+		p.panicValue = nil
+		panic(val)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return p.firstErr
+}
+
+// dispatchWorkers 唤醒指定数量的持久化工作Goroutine执行动态负载均衡任务，零Goroutine创建开销
+// 入参: ctx Context, active 参与并发数, fn 按工作槽编号执行的任务函数
+// 返回: error 错误信息
+func (p *waveletPool) dispatchWorkers(ctx context.Context, active int, fn func(context.Context, int) error) error {
+	if active <= 1 || p == nil {
+		return fn(ctx, 0)
+	}
+	return p.dispatch(ctx, active, active, func(wctx context.Context, id, _, _ int) error {
+		return fn(wctx, id)
+	})
+}
+
+// dispatchPure 在无内部业务错误的纯计算阶段分发区间，避免每阶段分配派生Context
+// 入参: ctx Context, active 本阶段参与并发数, count 总任务数, fn 区间处理函数
+// 返回: error 错误信息
+func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn func(context.Context, int, int, int) error) error {
+	if active <= 1 || count <= 1 || p == nil {
+		return fn(ctx, 0, 0, count)
+	}
+	n := min(active, count, len(p.ch)+1)
+	p.firstErr = nil
+	p.panicked = false
+	p.panicValue = nil
+	p.cancel = nil
+	base, rem := count/n, count%n
+	first := base
+	if rem > 0 {
+		first++
+	}
+	pos := first
+	p.wg.Add(n - 1)
+	for id := 1; id < n; id++ {
+		size := base
+		if id < rem {
+			size++
+		}
+		start, end := pos, pos+size
+		pos = end
+		p.ch[id-1] <- waveletPhaseTask{ctx: ctx, fn: fn, start: start, end: end}
+	}
+	func() {
+		finished := false
+		defer func() {
+			if !finished {
+				value := recover()
+				p.mu.Lock()
+				if !p.panicked {
+					p.panicked, p.panicValue = true, value
+				}
+				p.mu.Unlock()
+			}
+		}()
+		if err := fn(ctx, 0, 0, first); err != nil {
+			p.mu.Lock()
+			if p.firstErr == nil {
+				p.firstErr = err
+			}
+			p.mu.Unlock()
+		}
+		finished = true
+	}()
+	p.wg.Wait()
+	if p.panicked {
+		val := p.panicValue
+		p.panicked = false
+		p.panicValue = nil
+		panic(val)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return p.firstErr
+}
+
+// close 关闭全部持久化工作Goroutine并归还所有工作槽缓冲
+func (p *waveletPool) close() {
+	if p == nil {
+		return
+	}
+	for _, ch := range p.ch {
+		close(ch)
+	}
+	p.done.Wait()
+	for i, s := range p.scratches {
+		if s != nil {
+			releaseBlockScratch(s)
+			p.scratches[i] = nil
+		}
+	}
 }

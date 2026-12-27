@@ -326,119 +326,6 @@ func NewRaster(info Info, limits Limits) (*Raster, error) {
 	return newRaster(info, limits)
 }
 
-// Error 返回错误描述
-// 返回: string 错误描述
-func (e FormatError) Error() string { return "invalid format: " + string(e) }
-
-// Error 返回错误描述
-// 返回: string 错误描述
-func (e UnsupportedError) Error() string { return "unsupported: " + string(e) }
-
-// Error 返回错误描述
-// 返回: string 错误描述
-func (e *LimitError) Error() string {
-	return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
-}
-
-// Info 返回独立的图像信息副本
-// 返回: Info 图像信息
-func (r *Raster) Info() Info { return cloneInfo(r.info) }
-
-// Bounds 返回参考网格边界
-// 返回: image.Rectangle 图像边界
-func (r *Raster) Bounds() image.Rectangle { return r.info.Bounds }
-
-// Component 返回指定分量，索引越界时返回nil
-// 返回值与原图共享样本，修改时须由调用方协调并发访问
-// 入参: index 分量索引
-// 返回: *Component 分量
-func (r *Raster) Component(index int) *Component {
-	if index < 0 || index >= len(r.components) {
-		return nil
-	}
-	return &r.components[index]
-}
-
-// Clone 复制图像元数据及全部样本，原图内存不计入本次复制的资源限制
-// 入参: ctx 上下文, limits 资源限制
-// 返回: *Raster 独立图像副本, error 错误信息
-func (r *Raster) Clone(ctx context.Context, limits Limits) (*Raster, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, fmt.Errorf("nil raster")
-	}
-	result, err := newRasterExtent(ctx, r.info, r.extent, 0, limits)
-	if err != nil {
-		return nil, err
-	}
-	for i, c := range r.components {
-		if err := copyContext(ctx, result.components[i].data, c.data); err != nil {
-			return nil, err
-		}
-	}
-	return result, nil
-}
-
-// Info 返回分量信息
-// 返回: ComponentInfo 分量信息
-func (c *Component) Info() ComponentInfo { return c.info }
-
-// Bounds 返回分量网格边界
-// 返回: image.Rectangle 分量边界
-func (c *Component) Bounds() image.Rectangle { return c.bounds }
-
-// Sample 返回原始样本，坐标越界时返回零
-// 入参: x 分量横坐标, y 分量纵坐标
-// 返回: int64 样本值
-func (c *Component) Sample(x, y int) int64 {
-	if uint(x) < c.fastW && uint(y) < c.fastH {
-		return int64(c.data[y*c.stride+x])
-	}
-	return c.sampleBoundsSlow(x, y)
-}
-
-// sampleBoundsSlow 校验边界并读取宽位深或有符号分量的样本值
-// 入参: x 分量横坐标, y 分量纵坐标
-// 返回: int64 样本值
-func (c *Component) sampleBoundsSlow(x, y int) int64 {
-	if x < c.bounds.Min.X || x >= c.bounds.Max.X || y < c.bounds.Min.Y || y >= c.bounds.Max.Y {
-		return 0
-	}
-	return c.sampleSlow(x, y)
-}
-
-// SetSample 设置原始样本，拒绝越界坐标及超出精度范围的值
-// 入参: x 分量横坐标, y 分量纵坐标, value 样本值
-// 返回: error 错误信息
-func (c *Component) SetSample(x, y int, value int64) error {
-	if !image.Pt(x, y).In(c.bounds) {
-		return fmt.Errorf("sample coordinate out of bounds")
-	}
-	lo, hi := sampleRange(c.info)
-	if value < lo || value > hi {
-		return fmt.Errorf("sample %d outside [%d, %d]", value, lo, hi)
-	}
-	c.setSample(x, y, value)
-	return nil
-}
-
-// normalized 补充未设置的资源限制
-// 返回: Limits 资源限制
-func (l Limits) normalized() Limits {
-	if l.MaxInputBytes == 0 {
-		l.MaxInputBytes = 1 << 30
-	}
-	if l.MaxSamples == 0 {
-		l.MaxSamples = 1 << 30
-	}
-	if l.MaxMemoryBytes == 0 {
-		l.MaxMemoryBytes = 512 << 20
-	}
-	return l
-}
-
 // checkedProduct 检查尺寸乘积及资源上限
 // 入参: resource 资源名称, a 乘数, b 乘数, limit 上限
 // 返回: uint64 乘积, error 错误信息
@@ -520,68 +407,6 @@ func growBudgeted[T any](values []T, added int, budget *layoutBudget, size uint6
 	return result, nil
 }
 
-// parse 读取CAP和PRF，允许忽略未被声明为解码必需的扩展能力
-// 入参: segment 标记段
-// 返回: bool 是否为能力或Profile标记, error 错误信息
-func (h *capabilityHeader) parse(segment markerSegment) (bool, error) {
-	switch segment.code {
-	case markerCAP:
-		if h.closed || h.cap || h.profile {
-			return true, FormatError("CAP order or duplicate")
-		}
-		data := segment.data
-		if len(data) < 6 || len(data) != 4+2*bits.OnesCount32(binary.BigEndian.Uint32(data)) {
-			return true, FormatError("CAP length")
-		}
-		h.cap = true
-		if h.rsiz&0x4000 != 0 {
-			return true, UnsupportedError("required extended JPEG2000 capabilities")
-		}
-		return true, nil
-	case markerPRF:
-		if h.closed || h.profile || h.rsiz < 0x0fff {
-			return true, FormatError("PRF order, duplicate or conflicting Rsiz")
-		}
-		data := segment.data
-		if len(data) < 2 || len(data)%2 != 0 || binary.BigEndian.Uint16(data[len(data)-2:]) == 0 {
-			return true, FormatError("PRF length or profile number")
-		}
-		h.profile = true
-		return true, nil
-	case markerCOD, markerCOC, markerTLM, markerPLM, markerQCD, markerQCC, markerRGN, markerPOC, markerPPM, markerCRG, markerCOM, markerSOT:
-		h.closed = true
-	}
-	return false, nil
-}
-
-// complete 检查SIZ声明所要求的能力与Profile标记是否存在
-// 返回: error 错误信息
-func (h capabilityHeader) complete() error {
-	if h.rsiz&0x4000 != 0 && !h.cap {
-		return FormatError("Rsiz requires CAP")
-	}
-	if h.rsiz&0x0fff == 0x0fff && !h.profile {
-		return FormatError("Rsiz requires PRF")
-	}
-	return nil
-}
-
-// readRegistration 读取分量配准偏移并检查重复标记，不改变编码网格
-// 入参: data 标记内容
-// 返回: error 错误信息
-func (s *streamIndex) readRegistration(data []byte) error {
-	if s.registration || len(data) != 4*len(s.info.Components) {
-		return FormatError("component registration length or duplicate")
-	}
-	s.registration = true
-	for i := range s.info.Components {
-		c := &s.info.Components[i]
-		c.XOffset = float64(binary.BigEndian.Uint16(data[4*i:])) / 65536
-		c.YOffset = float64(binary.BigEndian.Uint16(data[4*i+2:])) / 65536
-	}
-	return nil
-}
-
 // hasRegistration 检查是否需要写入分量配准标记
 // 入参: info 图像信息
 // 返回: bool 是否存在非零偏移
@@ -592,42 +417,6 @@ func hasRegistration(info Info) bool {
 		}
 	}
 	return false
-}
-
-// registration 写入可选配准标记，偏移舍入至采样间隔的1/65536
-// 入参: info 图像信息, limits 资源限制
-// 返回: error 错误信息
-func (w *codestreamWriter) registration(info Info, limits Limits) error {
-	if !hasRegistration(info) {
-		return nil
-	}
-	size := uint64(len(info.Components)) * 4
-	if size > 65532 {
-		return FormatError("component registration exceeds marker length")
-	}
-	if size > limits.MaxMemoryBytes {
-		return &LimitError{Resource: "registration memory", Limit: limits.MaxMemoryBytes, Required: size}
-	}
-	data := make([]byte, int(size))
-	for i, c := range info.Components {
-		binary.BigEndian.PutUint16(data[4*i:], uint16(min(65535, math.Round(c.XOffset*65536))))
-		binary.BigEndian.PutUint16(data[4*i+2:], uint16(min(65535, math.Round(c.YOffset*65536))))
-	}
-	return w.marker(markerCRG, data)
-}
-
-// reduceRegistration 调整降低分辨率后的分量配准偏移
-// 入参: reduce 分辨率缩减级数
-func (r *Raster) reduceRegistration(reduce int) {
-	if reduce == 0 {
-		return
-	}
-	for i := range r.info.Components {
-		c := &r.info.Components[i]
-		c.XOffset = math.Ldexp(c.XOffset, -reduce)
-		c.YOffset = math.Ldexp(c.YOffset, -reduce)
-		r.components[i].info = *c
-	}
 }
 
 // registeredCoordinate 根据采样间隔和配准偏移计算分量坐标，采用零阶保持采样
@@ -745,20 +534,6 @@ func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangl
 		return nil, err
 	}
 	return r, nil
-}
-
-// release 将池化借用的内部临时平面缓冲归还至有界字节平面池
-func (r *Raster) release() {
-	if r == nil || !r.pooled {
-		return
-	}
-	r.pooled = false
-	for i := range r.components {
-		if r.components[i].data != nil {
-			releaseBytePlane(r.components[i].data)
-			r.components[i].data = nil
-		}
-	}
 }
 
 // rasterMetadataSize 估算图像及分量元数据所需的内存上限
@@ -889,6 +664,264 @@ func componentBounds(bounds image.Rectangle, spec ComponentInfo) image.Rectangle
 // 返回: int 向上取整后的商
 func ceilDiv(n, d int) int { return n/d + min(n%d, 1) }
 
+// copyContext 分段复制切片，复制长度不超过任一切片长度，支持取消操作
+// 入参: ctx 上下文, dst 目标缓冲, src 原始数据
+// 返回: error 错误信息
+func copyContext[T any](ctx context.Context, dst, src []T) error {
+	count := min(len(dst), len(src))
+	for start := 0; start < count; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + min(8192, count-start)
+		copy(dst[start:end], src[start:end])
+		start = end
+	}
+	return ctx.Err()
+}
+
+// cloneSliceContext 分配独立切片并分段复制，空切片返回nil
+// 入参: ctx 上下文, src 原始数据
+// 返回: []T 独立副本, error 错误信息
+func cloneSliceContext[T any](ctx context.Context, src []T) ([]T, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(src) == 0 {
+		return nil, nil
+	}
+	dst := make([]T, len(src))
+	if err := copyContext(ctx, dst, src); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// Error 返回错误描述
+// 返回: string 错误描述
+func (e FormatError) Error() string { return "invalid format: " + string(e) }
+
+// Error 返回错误描述
+// 返回: string 错误描述
+func (e UnsupportedError) Error() string { return "unsupported: " + string(e) }
+
+// Error 返回错误描述
+// 返回: string 错误描述
+func (e *LimitError) Error() string {
+	return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
+}
+
+// Info 返回独立的图像信息副本
+// 返回: Info 图像信息
+func (r *Raster) Info() Info { return cloneInfo(r.info) }
+
+// Bounds 返回参考网格边界
+// 返回: image.Rectangle 图像边界
+func (r *Raster) Bounds() image.Rectangle { return r.info.Bounds }
+
+// Component 返回指定分量，索引越界时返回nil
+// 返回值与原图共享样本，修改时须由调用方协调并发访问
+// 入参: index 分量索引
+// 返回: *Component 分量
+func (r *Raster) Component(index int) *Component {
+	if index < 0 || index >= len(r.components) {
+		return nil
+	}
+	return &r.components[index]
+}
+
+// Clone 复制图像元数据及全部样本，原图内存不计入本次复制的资源限制
+// 入参: ctx 上下文, limits 资源限制
+// 返回: *Raster 独立图像副本, error 错误信息
+func (r *Raster) Clone(ctx context.Context, limits Limits) (*Raster, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil raster")
+	}
+	result, err := newRasterExtent(ctx, r.info, r.extent, 0, limits)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range r.components {
+		if err := copyContext(ctx, result.components[i].data, c.data); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// Info 返回分量信息
+// 返回: ComponentInfo 分量信息
+func (c *Component) Info() ComponentInfo { return c.info }
+
+// Bounds 返回分量网格边界
+// 返回: image.Rectangle 分量边界
+func (c *Component) Bounds() image.Rectangle { return c.bounds }
+
+// Sample 返回原始样本，坐标越界时返回零
+// 入参: x 分量横坐标, y 分量纵坐标
+// 返回: int64 样本值
+func (c *Component) Sample(x, y int) int64 {
+	if uint(x) < c.fastW && uint(y) < c.fastH {
+		return int64(c.data[y*c.stride+x])
+	}
+	return c.sampleBoundsSlow(x, y)
+}
+
+// sampleBoundsSlow 校验边界并读取宽位深或有符号分量的样本值
+// 入参: x 分量横坐标, y 分量纵坐标
+// 返回: int64 样本值
+func (c *Component) sampleBoundsSlow(x, y int) int64 {
+	if x < c.bounds.Min.X || x >= c.bounds.Max.X || y < c.bounds.Min.Y || y >= c.bounds.Max.Y {
+		return 0
+	}
+	return c.sampleSlow(x, y)
+}
+
+// SetSample 设置原始样本，拒绝越界坐标及超出精度范围的值
+// 入参: x 分量横坐标, y 分量纵坐标, value 样本值
+// 返回: error 错误信息
+func (c *Component) SetSample(x, y int, value int64) error {
+	if !image.Pt(x, y).In(c.bounds) {
+		return fmt.Errorf("sample coordinate out of bounds")
+	}
+	lo, hi := sampleRange(c.info)
+	if value < lo || value > hi {
+		return fmt.Errorf("sample %d outside [%d, %d]", value, lo, hi)
+	}
+	c.setSample(x, y, value)
+	return nil
+}
+
+// normalized 补充未设置的资源限制
+// 返回: Limits 资源限制
+func (l Limits) normalized() Limits {
+	if l.MaxInputBytes == 0 {
+		l.MaxInputBytes = 1 << 30
+	}
+	if l.MaxSamples == 0 {
+		l.MaxSamples = 1 << 30
+	}
+	if l.MaxMemoryBytes == 0 {
+		l.MaxMemoryBytes = 512 << 20
+	}
+	return l
+}
+
+// parse 读取CAP和PRF，允许忽略未被声明为解码必需的扩展能力
+// 入参: segment 标记段
+// 返回: bool 是否为能力或Profile标记, error 错误信息
+func (h *capabilityHeader) parse(segment markerSegment) (bool, error) {
+	switch segment.code {
+	case markerCAP:
+		if h.closed || h.cap || h.profile {
+			return true, FormatError("CAP order or duplicate")
+		}
+		data := segment.data
+		if len(data) < 6 || len(data) != 4+2*bits.OnesCount32(binary.BigEndian.Uint32(data)) {
+			return true, FormatError("CAP length")
+		}
+		h.cap = true
+		if h.rsiz&0x4000 != 0 {
+			return true, UnsupportedError("required extended JPEG2000 capabilities")
+		}
+		return true, nil
+	case markerPRF:
+		if h.closed || h.profile || h.rsiz < 0x0fff {
+			return true, FormatError("PRF order, duplicate or conflicting Rsiz")
+		}
+		data := segment.data
+		if len(data) < 2 || len(data)%2 != 0 || binary.BigEndian.Uint16(data[len(data)-2:]) == 0 {
+			return true, FormatError("PRF length or profile number")
+		}
+		h.profile = true
+		return true, nil
+	case markerCOD, markerCOC, markerTLM, markerPLM, markerQCD, markerQCC, markerRGN, markerPOC, markerPPM, markerCRG, markerCOM, markerSOT:
+		h.closed = true
+	}
+	return false, nil
+}
+
+// complete 检查SIZ声明所要求的能力与Profile标记是否存在
+// 返回: error 错误信息
+func (h capabilityHeader) complete() error {
+	if h.rsiz&0x4000 != 0 && !h.cap {
+		return FormatError("Rsiz requires CAP")
+	}
+	if h.rsiz&0x0fff == 0x0fff && !h.profile {
+		return FormatError("Rsiz requires PRF")
+	}
+	return nil
+}
+
+// readRegistration 读取分量配准偏移并检查重复标记，不改变编码网格
+// 入参: data 标记内容
+// 返回: error 错误信息
+func (s *streamIndex) readRegistration(data []byte) error {
+	if s.registration || len(data) != 4*len(s.info.Components) {
+		return FormatError("component registration length or duplicate")
+	}
+	s.registration = true
+	for i := range s.info.Components {
+		c := &s.info.Components[i]
+		c.XOffset = float64(binary.BigEndian.Uint16(data[4*i:])) / 65536
+		c.YOffset = float64(binary.BigEndian.Uint16(data[4*i+2:])) / 65536
+	}
+	return nil
+}
+
+// registration 写入可选配准标记，偏移舍入至采样间隔的1/65536
+// 入参: info 图像信息, limits 资源限制
+// 返回: error 错误信息
+func (w *codestreamWriter) registration(info Info, limits Limits) error {
+	if !hasRegistration(info) {
+		return nil
+	}
+	size := uint64(len(info.Components)) * 4
+	if size > 65532 {
+		return FormatError("component registration exceeds marker length")
+	}
+	if size > limits.MaxMemoryBytes {
+		return &LimitError{Resource: "registration memory", Limit: limits.MaxMemoryBytes, Required: size}
+	}
+	data := make([]byte, int(size))
+	for i, c := range info.Components {
+		binary.BigEndian.PutUint16(data[4*i:], uint16(min(65535, math.Round(c.XOffset*65536))))
+		binary.BigEndian.PutUint16(data[4*i+2:], uint16(min(65535, math.Round(c.YOffset*65536))))
+	}
+	return w.marker(markerCRG, data)
+}
+
+// reduceRegistration 调整降低分辨率后的分量配准偏移
+// 入参: reduce 分辨率缩减级数
+func (r *Raster) reduceRegistration(reduce int) {
+	if reduce == 0 {
+		return
+	}
+	for i := range r.info.Components {
+		c := &r.info.Components[i]
+		c.XOffset = math.Ldexp(c.XOffset, -reduce)
+		c.YOffset = math.Ldexp(c.YOffset, -reduce)
+		r.components[i].info = *c
+	}
+}
+
+// release 将池化借用的内部临时平面缓冲归还至有界字节平面池
+func (r *Raster) release() {
+	if r == nil || !r.pooled {
+		return
+	}
+	r.pooled = false
+	for i := range r.components {
+		if r.components[i].data != nil {
+			releaseBytePlane(r.components[i].data)
+			r.components[i].data = nil
+		}
+	}
+}
+
 // sample 读取已确认位于存储范围内的样本
 // 入参: x 分量横坐标, y 分量纵坐标
 // 返回: int64 样本值
@@ -946,37 +979,4 @@ func (c *Component) setSampleSlow(x, y int, value int64) {
 	case 8:
 		binary.LittleEndian.PutUint64(c.data[offset:], uint64(value))
 	}
-}
-
-// copyContext 分段复制切片，复制长度不超过任一切片长度，支持取消操作
-// 入参: ctx 上下文, dst 目标缓冲, src 原始数据
-// 返回: error 错误信息
-func copyContext[T any](ctx context.Context, dst, src []T) error {
-	count := min(len(dst), len(src))
-	for start := 0; start < count; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		end := start + min(8192, count-start)
-		copy(dst[start:end], src[start:end])
-		start = end
-	}
-	return ctx.Err()
-}
-
-// cloneSliceContext 分配独立切片并分段复制，空切片返回nil
-// 入参: ctx 上下文, src 原始数据
-// 返回: []T 独立副本, error 错误信息
-func cloneSliceContext[T any](ctx context.Context, src []T) ([]T, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(src) == 0 {
-		return nil, nil
-	}
-	dst := make([]T, len(src))
-	if err := copyContext(ctx, dst, src); err != nil {
-		return nil, err
-	}
-	return dst, nil
 }

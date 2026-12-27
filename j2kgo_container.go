@@ -90,76 +90,6 @@ type layoutBudget struct {
 	limit uint64
 }
 
-// Metadata 按文件顺序读取JP2顶层的XML、UUID、UUID信息和版权元数据
-// 返回数据由调用方独立持有，不影响图像解码，也不会在重新编码时自动写入
-// 裸码流返回空列表；未知框不返回，外部URL不会被访问
-// 入参: ctx 上下文
-// 返回: []MetadataBox 元数据框, error 错误信息
-func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if d.closed || d.index == nil || d.source == nil {
-		return nil, fmt.Errorf("decoder is closed")
-	}
-	limits, err := d.decodeLimits()
-	if err != nil {
-		return nil, err
-	}
-	cache := d.tileCacheMemory()
-	if cache >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "metadata memory", Limit: limits.MaxMemoryBytes, Required: cache + 1}
-	}
-	limits.MaxMemoryBytes -= cache
-	var signature [2]byte
-	if _, err := d.source.readAt(ctx, signature[:], 0); err != nil {
-		return nil, err
-	}
-	if signature == [2]byte{0xff, 0x4f} {
-		return nil, nil
-	}
-	reader := io.NewSectionReader(contextReaderAt{ctx: ctx, source: d.source}, 0, d.source.size)
-	h := headerReader{ctx: ctx, r: reader, limits: limits, read: 12}
-	if _, err := reader.Seek(12, io.SeekStart); err != nil {
-		return nil, err
-	}
-	budget := layoutBudget{limit: limits.MaxMemoryBytes}
-	var result []MetadataBox
-	for h.read < uint64(d.source.size) {
-		kind, end, err := h.box(uint64(d.source.size))
-		if err != nil {
-			return nil, err
-		}
-		if metadataType(kind) {
-			length := end - h.read
-			if _, err := checkedProduct("metadata size", length, 1, uint64(^uint(0)>>1)); err != nil {
-				return nil, err
-			}
-			if err := budget.add(1, length); err != nil {
-				return nil, err
-			}
-			box := MetadataBox{Type: kind, Data: make([]byte, int(length))}
-			if err := h.full(box.Data); err != nil {
-				return nil, err
-			}
-			if err := validateMetadataBox(ctx, box); err != nil {
-				return nil, err
-			}
-			result, err = appendBudgeted(result, box, &budget, 48)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if _, err := reader.Seek(int64(end), io.SeekStart); err != nil {
-			return nil, err
-		}
-		h.read = end
-	}
-	return result, ctx.Err()
-}
-
 // metadataType 判断框类型是否属于支持的顶层元数据
 // 入参: kind 四字节类型标识
 // 返回: bool 是否支持
@@ -225,71 +155,6 @@ func validateUUIDInfo(ctx context.Context, data []byte) error {
 		return FormatError("missing UUID list or URL")
 	}
 	return nil
-}
-
-// setMetadata 校验并复制显式指定的元数据，将副本计入编码内存预算
-// 入参: ctx 上下文, boxes 元数据框
-// 返回: error 错误信息
-func (p *encodingPlan) setMetadata(ctx context.Context, boxes []MetadataBox) error {
-	if len(boxes) == 0 {
-		return nil
-	}
-	if p.format != FormatJP2 {
-		return fmt.Errorf("metadata requires JP2 output")
-	}
-	budget := layoutBudget{limit: p.limits.MaxMemoryBytes}
-	if err := budget.add(uint64(len(boxes)), 48); err != nil {
-		return err
-	}
-	for _, box := range boxes {
-		if err := validateMetadataBox(ctx, box); err != nil {
-			return err
-		}
-		if err := budget.add(uint64(len(box.Data)), 1); err != nil {
-			return err
-		}
-	}
-	if budget.used >= p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "metadata memory", Limit: p.limits.MaxMemoryBytes, Required: budget.used + 1}
-	}
-	p.metadata = make([]MetadataBox, len(boxes))
-	for i, box := range boxes {
-		data, err := cloneSliceContext(ctx, box.Data)
-		if err != nil {
-			return err
-		}
-		p.metadata[i] = MetadataBox{Type: box.Type, Data: data}
-	}
-	p.limits.MaxMemoryBytes -= budget.used
-	return nil
-}
-
-// metadataBox 写入元数据框，必要时使用64位扩展长度
-// 入参: box 元数据框
-// 返回: error 错误信息
-func (w *codestreamWriter) metadataBox(box MetadataBox) error {
-	var header [16]byte
-	copy(header[4:8], box.Type)
-	length := uint64(len(box.Data)) + 8
-	size := 8
-	if length > uint64(^uint32(0)) {
-		binary.BigEndian.PutUint32(header[:4], 1)
-		binary.BigEndian.PutUint64(header[8:], length+8)
-		size = 16
-	} else {
-		binary.BigEndian.PutUint32(header[:4], uint32(length))
-	}
-	if err := w.write(header[:size]); err != nil {
-		return err
-	}
-	for data := box.Data; len(data) > 0; {
-		n := min(len(data), 32768)
-		if err := w.write(data[:n]); err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return w.ctx.Err()
 }
 
 // validateChannels 校验通道定义，检查颜色和透明度的关联关系
@@ -383,34 +248,6 @@ func validateColorChannels(info Info) error {
 	return nil
 }
 
-// channelBox 读取JP2通道定义
-// 入参: header JP2头部信息, length 内容字节数
-// 返回: error 错误信息
-func (h *headerReader) channelBox(header *jp2Header, length uint64) error {
-	if header.channels != nil || length < 2 {
-		return FormatError("channel definition box")
-	}
-	var data [6]byte
-	if err := h.full(data[:2]); err != nil {
-		return err
-	}
-	count := int(binary.BigEndian.Uint16(data[:2]))
-	if count == 0 || uint64(count)*6+2 != length {
-		return FormatError("channel definition length")
-	}
-	if err := h.reserve(uint64(count), 8); err != nil {
-		return err
-	}
-	header.channels = make([]ChannelInfo, count)
-	for i := range header.channels {
-		if err := h.full(data[:]); err != nil {
-			return err
-		}
-		header.channels[i] = ChannelInfo{Index: binary.BigEndian.Uint16(data[:2]), Type: ChannelType(binary.BigEndian.Uint16(data[2:4])), Association: binary.BigEndian.Uint16(data[4:6])}
-	}
-	return nil
-}
-
 // validateMapping 校验调色板列及通道映射
 // 入参: info 图像信息
 // 返回: error 错误信息
@@ -463,89 +300,6 @@ func channelCount(info Info) int {
 	return len(info.Components)
 }
 
-// paletteBox 读取调色板并检查各列精度与填充位
-// 入参: header JP2头部信息, length 内容字节数
-// 返回: error 错误信息
-func (h *headerReader) paletteBox(header *jp2Header, length uint64) error {
-	if header.palette != nil || length < 3 {
-		return FormatError("palette box")
-	}
-	var fixed [3]byte
-	if err := h.full(fixed[:]); err != nil {
-		return err
-	}
-	entries, columns := int(binary.BigEndian.Uint16(fixed[:2])), int(fixed[2])
-	if entries < 1 || entries > 1024 || columns < 1 || length < uint64(3+columns) {
-		return FormatError("palette dimensions")
-	}
-	if err := h.reserve(uint64(columns), uint64(33+8*entries)); err != nil {
-		return err
-	}
-	depths := make([]byte, columns)
-	if err := h.full(depths); err != nil {
-		return err
-	}
-	stride := 0
-	for _, depth := range depths {
-		precision := (depth & 127) + 1
-		if precision > 38 {
-			return FormatError("palette precision")
-		}
-		stride += int(precision+7) / 8
-	}
-	if length != uint64(3+columns+stride*entries) {
-		return FormatError("palette length")
-	}
-	header.palette = make([]PaletteColumn, columns)
-	for i, depth := range depths {
-		header.palette[i] = PaletteColumn{Precision: (depth & 127) + 1, Signed: depth&128 != 0, Values: make([]int64, entries)}
-	}
-	var data [5]byte
-	for row := range entries {
-		for _, column := range header.palette {
-			n := int(column.Precision+7) / 8
-			if err := h.full(data[:n]); err != nil {
-				return err
-			}
-			var value uint64
-			for _, b := range data[:n] {
-				value = value<<8 | uint64(b)
-			}
-			if value>>column.Precision != 0 {
-				return FormatError("palette padding bits")
-			}
-			v := int64(value)
-			if column.Signed {
-				shift := 64 - column.Precision
-				v = v << shift >> shift
-			}
-			column.Values[row] = v
-		}
-	}
-	return nil
-}
-
-// mappingBox 读取通道映射，待JP2头部读取完成后校验分量和调色板引用
-// 入参: header JP2头部信息, length 内容字节数
-// 返回: error 错误信息
-func (h *headerReader) mappingBox(header *jp2Header, length uint64) error {
-	if header.mapping != nil || length == 0 || length%4 != 0 || length/4 > 65536 {
-		return FormatError("component mapping box")
-	}
-	if err := h.reserve(length/4, 8); err != nil {
-		return err
-	}
-	header.mapping = make([]ChannelMapping, int(length/4))
-	var data [4]byte
-	for i := range header.mapping {
-		if err := h.full(data[:]); err != nil {
-			return err
-		}
-		header.mapping[i] = ChannelMapping{Component: binary.BigEndian.Uint16(data[:2]), Type: MappingType(data[2]), Column: data[3]}
-	}
-	return nil
-}
-
 // appendPaletteBoxes 写入调色板及对应通道映射
 // 入参: header 容器头缓冲, info 图像信息
 // 返回: []byte 容器头缓冲
@@ -574,21 +328,6 @@ func appendPaletteBoxes(header []byte, info Info) []byte {
 		data = append(data, byte(mapping.Type), mapping.Column)
 	}
 	return appendBox(header, "cmap", data)
-}
-
-// add 检查新增分配并更新内存用量
-// 入参: count 数量, size 单项字节数
-// 返回: error 错误信息
-func (b *layoutBudget) add(count, size uint64) error {
-	n, err := checkedProduct("layout memory", count, size, b.limit)
-	if err != nil {
-		return err
-	}
-	used, err := checkTotal("layout memory", b.used, n, b.limit)
-	if err == nil {
-		b.used = used
-	}
-	return err
 }
 
 // makeComponentLayout 按T.800附录B划分分辨率、区域、子带与码块，采用按分辨率连续分配消除碎片
@@ -826,50 +565,6 @@ func reduceResolution(info Info, reduce int) Info {
 	return info
 }
 
-// resolutionBox 读取并校验采集分辨率和显示分辨率
-// 入参: header JP2头部信息, end 分辨率框末尾的字节偏移
-// 返回: error 错误信息
-func (h *headerReader) resolutionBox(header *jp2Header, end uint64) error {
-	if header.hasResolution {
-		return FormatError("duplicate resolution box")
-	}
-	header.hasResolution = true
-	for h.read < end {
-		kind, childEnd, err := h.box(end)
-		if err != nil {
-			return err
-		}
-		if kind != "resc" && kind != "resd" {
-			if err := h.skip(childEnd - h.read); err != nil {
-				return err
-			}
-			continue
-		}
-		target := &header.capture
-		if kind == "resd" {
-			target = &header.display
-		}
-		if *target != (Resolution{}) || childEnd-h.read != 10 {
-			return FormatError("resolution field length or duplicate")
-		}
-		var data [10]byte
-		if err := h.full(data[:]); err != nil {
-			return err
-		}
-		vn, vd := binary.BigEndian.Uint16(data[:2]), binary.BigEndian.Uint16(data[2:4])
-		hn, hd := binary.BigEndian.Uint16(data[4:6]), binary.BigEndian.Uint16(data[6:8])
-		if vn == 0 || vd == 0 || hn == 0 || hd == 0 {
-			return FormatError("zero resolution numerator or denominator")
-		}
-		target.X = float64(hn) / float64(hd) * math.Pow10(int(int8(data[9])))
-		target.Y = float64(vn) / float64(vd) * math.Pow10(int(int8(data[8])))
-	}
-	if header.capture == (Resolution{}) && header.display == (Resolution{}) {
-		return FormatError("missing capture or display resolution")
-	}
-	return nil
-}
-
 // appendResolutionBox 写入已指定的物理分辨率
 // 入参: target 容器头缓冲, info 图像信息
 // 返回: []byte 容器头缓冲, error 错误信息
@@ -965,4 +660,309 @@ func resolutionFraction(value float64) (uint16, uint16) {
 		}
 		x = 1 / (x - a)
 	}
+}
+
+// Metadata 按文件顺序读取JP2顶层的XML、UUID、UUID信息和版权元数据
+// 返回数据由调用方独立持有，不影响图像解码，也不会在重新编码时自动写入
+// 裸码流返回空列表；未知框不返回，外部URL不会被访问
+// 入参: ctx 上下文
+// 返回: []MetadataBox 元数据框, error 错误信息
+func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d.closed || d.index == nil || d.source == nil {
+		return nil, fmt.Errorf("decoder is closed")
+	}
+	limits, err := d.decodeLimits()
+	if err != nil {
+		return nil, err
+	}
+	cache := d.tileCacheMemory()
+	if cache >= limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "metadata memory", Limit: limits.MaxMemoryBytes, Required: cache + 1}
+	}
+	limits.MaxMemoryBytes -= cache
+	var signature [2]byte
+	if _, err := d.source.readAt(ctx, signature[:], 0); err != nil {
+		return nil, err
+	}
+	if signature == [2]byte{0xff, 0x4f} {
+		return nil, nil
+	}
+	reader := io.NewSectionReader(contextReaderAt{ctx: ctx, source: d.source}, 0, d.source.size)
+	h := headerReader{ctx: ctx, r: reader, limits: limits, read: 12}
+	if _, err := reader.Seek(12, io.SeekStart); err != nil {
+		return nil, err
+	}
+	budget := layoutBudget{limit: limits.MaxMemoryBytes}
+	var result []MetadataBox
+	for h.read < uint64(d.source.size) {
+		kind, end, err := h.box(uint64(d.source.size))
+		if err != nil {
+			return nil, err
+		}
+		if metadataType(kind) {
+			length := end - h.read
+			if _, err := checkedProduct("metadata size", length, 1, uint64(^uint(0)>>1)); err != nil {
+				return nil, err
+			}
+			if err := budget.add(1, length); err != nil {
+				return nil, err
+			}
+			box := MetadataBox{Type: kind, Data: make([]byte, int(length))}
+			if err := h.full(box.Data); err != nil {
+				return nil, err
+			}
+			if err := validateMetadataBox(ctx, box); err != nil {
+				return nil, err
+			}
+			result, err = appendBudgeted(result, box, &budget, 48)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, err := reader.Seek(int64(end), io.SeekStart); err != nil {
+			return nil, err
+		}
+		h.read = end
+	}
+	return result, ctx.Err()
+}
+
+// setMetadata 校验并复制显式指定的元数据，将副本计入编码内存预算
+// 入参: ctx 上下文, boxes 元数据框
+// 返回: error 错误信息
+func (p *encodingPlan) setMetadata(ctx context.Context, boxes []MetadataBox) error {
+	if len(boxes) == 0 {
+		return nil
+	}
+	if p.format != FormatJP2 {
+		return fmt.Errorf("metadata requires JP2 output")
+	}
+	budget := layoutBudget{limit: p.limits.MaxMemoryBytes}
+	if err := budget.add(uint64(len(boxes)), 48); err != nil {
+		return err
+	}
+	for _, box := range boxes {
+		if err := validateMetadataBox(ctx, box); err != nil {
+			return err
+		}
+		if err := budget.add(uint64(len(box.Data)), 1); err != nil {
+			return err
+		}
+	}
+	if budget.used >= p.limits.MaxMemoryBytes {
+		return &LimitError{Resource: "metadata memory", Limit: p.limits.MaxMemoryBytes, Required: budget.used + 1}
+	}
+	p.metadata = make([]MetadataBox, len(boxes))
+	for i, box := range boxes {
+		data, err := cloneSliceContext(ctx, box.Data)
+		if err != nil {
+			return err
+		}
+		p.metadata[i] = MetadataBox{Type: box.Type, Data: data}
+	}
+	p.limits.MaxMemoryBytes -= budget.used
+	return nil
+}
+
+// metadataBox 写入元数据框，必要时使用64位扩展长度
+// 入参: box 元数据框
+// 返回: error 错误信息
+func (w *codestreamWriter) metadataBox(box MetadataBox) error {
+	var header [16]byte
+	copy(header[4:8], box.Type)
+	length := uint64(len(box.Data)) + 8
+	size := 8
+	if length > uint64(^uint32(0)) {
+		binary.BigEndian.PutUint32(header[:4], 1)
+		binary.BigEndian.PutUint64(header[8:], length+8)
+		size = 16
+	} else {
+		binary.BigEndian.PutUint32(header[:4], uint32(length))
+	}
+	if err := w.write(header[:size]); err != nil {
+		return err
+	}
+	for data := box.Data; len(data) > 0; {
+		n := min(len(data), 32768)
+		if err := w.write(data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return w.ctx.Err()
+}
+
+// channelBox 读取JP2通道定义
+// 入参: header JP2头部信息, length 内容字节数
+// 返回: error 错误信息
+func (h *headerReader) channelBox(header *jp2Header, length uint64) error {
+	if header.channels != nil || length < 2 {
+		return FormatError("channel definition box")
+	}
+	var data [6]byte
+	if err := h.full(data[:2]); err != nil {
+		return err
+	}
+	count := int(binary.BigEndian.Uint16(data[:2]))
+	if count == 0 || uint64(count)*6+2 != length {
+		return FormatError("channel definition length")
+	}
+	if err := h.reserve(uint64(count), 8); err != nil {
+		return err
+	}
+	header.channels = make([]ChannelInfo, count)
+	for i := range header.channels {
+		if err := h.full(data[:]); err != nil {
+			return err
+		}
+		header.channels[i] = ChannelInfo{Index: binary.BigEndian.Uint16(data[:2]), Type: ChannelType(binary.BigEndian.Uint16(data[2:4])), Association: binary.BigEndian.Uint16(data[4:6])}
+	}
+	return nil
+}
+
+// paletteBox 读取调色板并检查各列精度与填充位
+// 入参: header JP2头部信息, length 内容字节数
+// 返回: error 错误信息
+func (h *headerReader) paletteBox(header *jp2Header, length uint64) error {
+	if header.palette != nil || length < 3 {
+		return FormatError("palette box")
+	}
+	var fixed [3]byte
+	if err := h.full(fixed[:]); err != nil {
+		return err
+	}
+	entries, columns := int(binary.BigEndian.Uint16(fixed[:2])), int(fixed[2])
+	if entries < 1 || entries > 1024 || columns < 1 || length < uint64(3+columns) {
+		return FormatError("palette dimensions")
+	}
+	if err := h.reserve(uint64(columns), uint64(33+8*entries)); err != nil {
+		return err
+	}
+	depths := make([]byte, columns)
+	if err := h.full(depths); err != nil {
+		return err
+	}
+	stride := 0
+	for _, depth := range depths {
+		precision := (depth & 127) + 1
+		if precision > 38 {
+			return FormatError("palette precision")
+		}
+		stride += int(precision+7) / 8
+	}
+	if length != uint64(3+columns+stride*entries) {
+		return FormatError("palette length")
+	}
+	header.palette = make([]PaletteColumn, columns)
+	for i, depth := range depths {
+		header.palette[i] = PaletteColumn{Precision: (depth & 127) + 1, Signed: depth&128 != 0, Values: make([]int64, entries)}
+	}
+	var data [5]byte
+	for row := range entries {
+		for _, column := range header.palette {
+			n := int(column.Precision+7) / 8
+			if err := h.full(data[:n]); err != nil {
+				return err
+			}
+			var value uint64
+			for _, b := range data[:n] {
+				value = value<<8 | uint64(b)
+			}
+			if value>>column.Precision != 0 {
+				return FormatError("palette padding bits")
+			}
+			v := int64(value)
+			if column.Signed {
+				shift := 64 - column.Precision
+				v = v << shift >> shift
+			}
+			column.Values[row] = v
+		}
+	}
+	return nil
+}
+
+// mappingBox 读取通道映射，待JP2头部读取完成后校验分量和调色板引用
+// 入参: header JP2头部信息, length 内容字节数
+// 返回: error 错误信息
+func (h *headerReader) mappingBox(header *jp2Header, length uint64) error {
+	if header.mapping != nil || length == 0 || length%4 != 0 || length/4 > 65536 {
+		return FormatError("component mapping box")
+	}
+	if err := h.reserve(length/4, 8); err != nil {
+		return err
+	}
+	header.mapping = make([]ChannelMapping, int(length/4))
+	var data [4]byte
+	for i := range header.mapping {
+		if err := h.full(data[:]); err != nil {
+			return err
+		}
+		header.mapping[i] = ChannelMapping{Component: binary.BigEndian.Uint16(data[:2]), Type: MappingType(data[2]), Column: data[3]}
+	}
+	return nil
+}
+
+// add 检查新增分配并更新内存用量
+// 入参: count 数量, size 单项字节数
+// 返回: error 错误信息
+func (b *layoutBudget) add(count, size uint64) error {
+	n, err := checkedProduct("layout memory", count, size, b.limit)
+	if err != nil {
+		return err
+	}
+	used, err := checkTotal("layout memory", b.used, n, b.limit)
+	if err == nil {
+		b.used = used
+	}
+	return err
+}
+
+// resolutionBox 读取并校验采集分辨率和显示分辨率
+// 入参: header JP2头部信息, end 分辨率框末尾的字节偏移
+// 返回: error 错误信息
+func (h *headerReader) resolutionBox(header *jp2Header, end uint64) error {
+	if header.hasResolution {
+		return FormatError("duplicate resolution box")
+	}
+	header.hasResolution = true
+	for h.read < end {
+		kind, childEnd, err := h.box(end)
+		if err != nil {
+			return err
+		}
+		if kind != "resc" && kind != "resd" {
+			if err := h.skip(childEnd - h.read); err != nil {
+				return err
+			}
+			continue
+		}
+		target := &header.capture
+		if kind == "resd" {
+			target = &header.display
+		}
+		if *target != (Resolution{}) || childEnd-h.read != 10 {
+			return FormatError("resolution field length or duplicate")
+		}
+		var data [10]byte
+		if err := h.full(data[:]); err != nil {
+			return err
+		}
+		vn, vd := binary.BigEndian.Uint16(data[:2]), binary.BigEndian.Uint16(data[2:4])
+		hn, hd := binary.BigEndian.Uint16(data[4:6]), binary.BigEndian.Uint16(data[6:8])
+		if vn == 0 || vd == 0 || hn == 0 || hd == 0 {
+			return FormatError("zero resolution numerator or denominator")
+		}
+		target.X = float64(hn) / float64(hd) * math.Pow10(int(int8(data[9])))
+		target.Y = float64(vn) / float64(vd) * math.Pow10(int(int8(data[8])))
+	}
+	if header.capture == (Resolution{}) && header.display == (Resolution{}) {
+		return FormatError("missing capture or display resolution")
+	}
+	return nil
 }

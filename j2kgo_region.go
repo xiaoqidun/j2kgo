@@ -35,206 +35,6 @@ type windowBlockTask struct {
 	cacheable    bool
 }
 
-// ReadSamples 将同一行的连续样本复制到目标切片，校验失败时不修改目标
-// 入参: dst 目标切片, x 分量起始横坐标, y 分量行坐标
-// 返回: error 错误信息
-func (c *Component) ReadSamples(dst []int64, x, y int) error {
-	data, err := c.sampleSpan(x, y, len(dst))
-	if err != nil {
-		return err
-	}
-	if len(dst) == 0 {
-		return nil
-	}
-	_ = dst[len(dst)-1]
-	_ = data[len(dst)*c.width-1]
-	if !c.info.Signed {
-		switch c.width {
-		case 1:
-			for i, b := range data {
-				dst[i] = int64(b)
-			}
-		case 2:
-			for i := range dst {
-				dst[i] = int64(binary.LittleEndian.Uint16(data[2*i:]))
-			}
-		case 4:
-			for i := range dst {
-				dst[i] = int64(binary.LittleEndian.Uint32(data[4*i:]))
-			}
-		case 8:
-			for i := range dst {
-				dst[i] = int64(binary.LittleEndian.Uint64(data[8*i:]))
-			}
-		}
-		return nil
-	}
-	shift := 64 - c.info.Precision
-	switch c.width {
-	case 1:
-		for i, b := range data {
-			dst[i] = int64(uint64(b)<<shift) >> shift
-		}
-	case 2:
-		for i := range dst {
-			dst[i] = int64(uint64(binary.LittleEndian.Uint16(data[2*i:]))<<shift) >> shift
-		}
-	case 4:
-		for i := range dst {
-			dst[i] = int64(uint64(binary.LittleEndian.Uint32(data[4*i:]))<<shift) >> shift
-		}
-	case 8:
-		for i := range dst {
-			dst[i] = int64(binary.LittleEndian.Uint64(data[8*i:])<<shift) >> shift
-		}
-	}
-	return nil
-}
-
-// ReadRowUint8 读取分量指定行的无符号8位样本，底层为无符号连续字节平面时直接整行复制
-// y为分量网格行坐标，最多读取min(len(dst), Bounds().Dx())个样本并返回实际读取数
-// 有符号分量自动加1<<(Precision-1)偏移转为无符号范围，精度超过8位或行越界时返回错误且不修改dst
-// 入参: dst 目标字节切片, y 分量行坐标
-// 返回: int 实际读取样本数, error 错误信息
-func (c *Component) ReadRowUint8(dst []byte, y int) (int, error) {
-	if c == nil {
-		return 0, fmt.Errorf("nil component")
-	}
-	b := c.bounds
-	if y < b.Min.Y || y >= b.Max.Y {
-		return 0, fmt.Errorf("sample row %d out of bounds [%d, %d)", y, b.Min.Y, b.Max.Y)
-	}
-	if c.info.Precision == 0 || c.info.Precision > 8 {
-		return 0, fmt.Errorf("component precision %d exceeds uint8", c.info.Precision)
-	}
-	n := min(len(dst), b.Dx())
-	if n == 0 {
-		return 0, nil
-	}
-	s := c.storage
-	offset := (y-s.Min.Y)*c.stride + b.Min.X - s.Min.X
-	src := c.data[offset : offset+n]
-	if !c.info.Signed {
-		copy(dst[:n], src)
-		return n, nil
-	}
-	signBit := byte(1) << (c.info.Precision - 1)
-	mask := byte((uint16(1) << c.info.Precision) - 1)
-	out := dst[:n]
-	_ = out[n-1]
-	if c.info.Precision == 8 {
-		for i, v := range src {
-			out[i] = v ^ 0x80
-		}
-		return n, nil
-	}
-	for i, v := range src {
-		out[i] = (v ^ signBit) & mask
-	}
-	return n, nil
-}
-
-// ReadRowUint16 读取分量指定行的无符号16位样本
-// y为分量网格行坐标，最多读取min(len(dst), Bounds().Dx())个样本并返回实际读取数
-// 有符号分量自动加1<<(Precision-1)偏移转为无符号范围，精度超过16位或行越界时返回错误且不修改dst
-// 入参: dst 目标16位无符号切片, y 分量行坐标
-// 返回: int 实际读取样本数, error 错误信息
-func (c *Component) ReadRowUint16(dst []uint16, y int) (int, error) {
-	if c == nil {
-		return 0, fmt.Errorf("nil component")
-	}
-	b := c.bounds
-	if y < b.Min.Y || y >= b.Max.Y {
-		return 0, fmt.Errorf("sample row %d out of bounds [%d, %d)", y, b.Min.Y, b.Max.Y)
-	}
-	if c.info.Precision == 0 || c.info.Precision > 16 {
-		return 0, fmt.Errorf("component precision %d exceeds uint16", c.info.Precision)
-	}
-	n := min(len(dst), b.Dx())
-	if n == 0 {
-		return 0, nil
-	}
-	s := c.storage
-	offset := ((y-s.Min.Y)*c.stride + b.Min.X - s.Min.X) * c.width
-	src := c.data[offset : offset+n*c.width]
-	out := dst[:n]
-	_ = out[n-1]
-	if !c.info.Signed {
-		if c.width == 1 {
-			for i, v := range src {
-				out[i] = uint16(v)
-			}
-			return n, nil
-		}
-		_ = src[n*2-1]
-		i := 0
-		for ; i+4 <= n; i += 4 {
-			out[i] = binary.LittleEndian.Uint16(src[i*2:])
-			out[i+1] = binary.LittleEndian.Uint16(src[i*2+2:])
-			out[i+2] = binary.LittleEndian.Uint16(src[i*2+4:])
-			out[i+3] = binary.LittleEndian.Uint16(src[i*2+6:])
-		}
-		for ; i < n; i++ {
-			out[i] = binary.LittleEndian.Uint16(src[i*2:])
-		}
-		return n, nil
-	}
-	signBit := uint16(1) << (c.info.Precision - 1)
-	mask := uint16((uint32(1) << c.info.Precision) - 1)
-	if c.width == 1 {
-		for i, v := range src {
-			out[i] = (uint16(v) ^ signBit) & mask
-		}
-		return n, nil
-	}
-	_ = src[n*2-1]
-	if c.info.Precision == 16 {
-		for i := range out {
-			out[i] = binary.LittleEndian.Uint16(src[i*2:]) ^ 0x8000
-		}
-		return n, nil
-	}
-	for i := range out {
-		out[i] = (binary.LittleEndian.Uint16(src[i*2:]) ^ signBit) & mask
-	}
-	return n, nil
-}
-
-// WriteSamples 写入同一行的连续样本，校验失败时不修改分量
-// 入参: src 样本切片, x 分量起始横坐标, y 分量行坐标
-// 返回: error 错误信息
-func (c *Component) WriteSamples(src []int64, x, y int) error {
-	data, err := c.sampleSpan(x, y, len(src))
-	if err != nil {
-		return err
-	}
-	lo, hi := sampleRange(c.info)
-	for _, value := range src {
-		if value < lo || value > hi {
-			return fmt.Errorf("sample %d outside [%d, %d]", value, lo, hi)
-		}
-	}
-	switch c.width {
-	case 1:
-		for i, value := range src {
-			data[i] = byte(value)
-		}
-	case 2:
-		for i, value := range src {
-			binary.LittleEndian.PutUint16(data[2*i:], uint16(value))
-		}
-	case 4:
-		for i, value := range src {
-			binary.LittleEndian.PutUint32(data[4*i:], uint32(value))
-		}
-	case 8:
-		for i, value := range src {
-			binary.LittleEndian.PutUint64(data[8*i:], uint64(value))
-		}
-	}
-	return nil
-}
-
 // selectRegionBlocks 标记区域重建不需要的码块，仍解析其包头但不保存码字位置
 // 入参: layout 分量分区, region 缩小后的目标区域, reduce 丢弃的分辨率级数
 func selectRegionBlocks(layout *componentLayout, region image.Rectangle, reduce int) {
@@ -2759,6 +2559,206 @@ func inverseWindow97Multi(ctx context.Context, pool *waveletPool, planes [][]flo
 		}
 		return wctx.Err()
 	})
+}
+
+// ReadSamples 将同一行的连续样本复制到目标切片，校验失败时不修改目标
+// 入参: dst 目标切片, x 分量起始横坐标, y 分量行坐标
+// 返回: error 错误信息
+func (c *Component) ReadSamples(dst []int64, x, y int) error {
+	data, err := c.sampleSpan(x, y, len(dst))
+	if err != nil {
+		return err
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	_ = dst[len(dst)-1]
+	_ = data[len(dst)*c.width-1]
+	if !c.info.Signed {
+		switch c.width {
+		case 1:
+			for i, b := range data {
+				dst[i] = int64(b)
+			}
+		case 2:
+			for i := range dst {
+				dst[i] = int64(binary.LittleEndian.Uint16(data[2*i:]))
+			}
+		case 4:
+			for i := range dst {
+				dst[i] = int64(binary.LittleEndian.Uint32(data[4*i:]))
+			}
+		case 8:
+			for i := range dst {
+				dst[i] = int64(binary.LittleEndian.Uint64(data[8*i:]))
+			}
+		}
+		return nil
+	}
+	shift := 64 - c.info.Precision
+	switch c.width {
+	case 1:
+		for i, b := range data {
+			dst[i] = int64(uint64(b)<<shift) >> shift
+		}
+	case 2:
+		for i := range dst {
+			dst[i] = int64(uint64(binary.LittleEndian.Uint16(data[2*i:]))<<shift) >> shift
+		}
+	case 4:
+		for i := range dst {
+			dst[i] = int64(uint64(binary.LittleEndian.Uint32(data[4*i:]))<<shift) >> shift
+		}
+	case 8:
+		for i := range dst {
+			dst[i] = int64(binary.LittleEndian.Uint64(data[8*i:])<<shift) >> shift
+		}
+	}
+	return nil
+}
+
+// ReadRowUint8 读取分量指定行的无符号8位样本，底层为无符号连续字节平面时直接整行复制
+// y为分量网格行坐标，最多读取min(len(dst), Bounds().Dx())个样本并返回实际读取数
+// 有符号分量自动加1<<(Precision-1)偏移转为无符号范围，精度超过8位或行越界时返回错误且不修改dst
+// 入参: dst 目标字节切片, y 分量行坐标
+// 返回: int 实际读取样本数, error 错误信息
+func (c *Component) ReadRowUint8(dst []byte, y int) (int, error) {
+	if c == nil {
+		return 0, fmt.Errorf("nil component")
+	}
+	b := c.bounds
+	if y < b.Min.Y || y >= b.Max.Y {
+		return 0, fmt.Errorf("sample row %d out of bounds [%d, %d)", y, b.Min.Y, b.Max.Y)
+	}
+	if c.info.Precision == 0 || c.info.Precision > 8 {
+		return 0, fmt.Errorf("component precision %d exceeds uint8", c.info.Precision)
+	}
+	n := min(len(dst), b.Dx())
+	if n == 0 {
+		return 0, nil
+	}
+	s := c.storage
+	offset := (y-s.Min.Y)*c.stride + b.Min.X - s.Min.X
+	src := c.data[offset : offset+n]
+	if !c.info.Signed {
+		copy(dst[:n], src)
+		return n, nil
+	}
+	signBit := byte(1) << (c.info.Precision - 1)
+	mask := byte((uint16(1) << c.info.Precision) - 1)
+	out := dst[:n]
+	_ = out[n-1]
+	if c.info.Precision == 8 {
+		for i, v := range src {
+			out[i] = v ^ 0x80
+		}
+		return n, nil
+	}
+	for i, v := range src {
+		out[i] = (v ^ signBit) & mask
+	}
+	return n, nil
+}
+
+// ReadRowUint16 读取分量指定行的无符号16位样本
+// y为分量网格行坐标，最多读取min(len(dst), Bounds().Dx())个样本并返回实际读取数
+// 有符号分量自动加1<<(Precision-1)偏移转为无符号范围，精度超过16位或行越界时返回错误且不修改dst
+// 入参: dst 目标16位无符号切片, y 分量行坐标
+// 返回: int 实际读取样本数, error 错误信息
+func (c *Component) ReadRowUint16(dst []uint16, y int) (int, error) {
+	if c == nil {
+		return 0, fmt.Errorf("nil component")
+	}
+	b := c.bounds
+	if y < b.Min.Y || y >= b.Max.Y {
+		return 0, fmt.Errorf("sample row %d out of bounds [%d, %d)", y, b.Min.Y, b.Max.Y)
+	}
+	if c.info.Precision == 0 || c.info.Precision > 16 {
+		return 0, fmt.Errorf("component precision %d exceeds uint16", c.info.Precision)
+	}
+	n := min(len(dst), b.Dx())
+	if n == 0 {
+		return 0, nil
+	}
+	s := c.storage
+	offset := ((y-s.Min.Y)*c.stride + b.Min.X - s.Min.X) * c.width
+	src := c.data[offset : offset+n*c.width]
+	out := dst[:n]
+	_ = out[n-1]
+	if !c.info.Signed {
+		if c.width == 1 {
+			for i, v := range src {
+				out[i] = uint16(v)
+			}
+			return n, nil
+		}
+		_ = src[n*2-1]
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			out[i] = binary.LittleEndian.Uint16(src[i*2:])
+			out[i+1] = binary.LittleEndian.Uint16(src[i*2+2:])
+			out[i+2] = binary.LittleEndian.Uint16(src[i*2+4:])
+			out[i+3] = binary.LittleEndian.Uint16(src[i*2+6:])
+		}
+		for ; i < n; i++ {
+			out[i] = binary.LittleEndian.Uint16(src[i*2:])
+		}
+		return n, nil
+	}
+	signBit := uint16(1) << (c.info.Precision - 1)
+	mask := uint16((uint32(1) << c.info.Precision) - 1)
+	if c.width == 1 {
+		for i, v := range src {
+			out[i] = (uint16(v) ^ signBit) & mask
+		}
+		return n, nil
+	}
+	_ = src[n*2-1]
+	if c.info.Precision == 16 {
+		for i := range out {
+			out[i] = binary.LittleEndian.Uint16(src[i*2:]) ^ 0x8000
+		}
+		return n, nil
+	}
+	for i := range out {
+		out[i] = (binary.LittleEndian.Uint16(src[i*2:]) ^ signBit) & mask
+	}
+	return n, nil
+}
+
+// WriteSamples 写入同一行的连续样本，校验失败时不修改分量
+// 入参: src 样本切片, x 分量起始横坐标, y 分量行坐标
+// 返回: error 错误信息
+func (c *Component) WriteSamples(src []int64, x, y int) error {
+	data, err := c.sampleSpan(x, y, len(src))
+	if err != nil {
+		return err
+	}
+	lo, hi := sampleRange(c.info)
+	for _, value := range src {
+		if value < lo || value > hi {
+			return fmt.Errorf("sample %d outside [%d, %d]", value, lo, hi)
+		}
+	}
+	switch c.width {
+	case 1:
+		for i, value := range src {
+			data[i] = byte(value)
+		}
+	case 2:
+		for i, value := range src {
+			binary.LittleEndian.PutUint16(data[2*i:], uint16(value))
+		}
+	case 4:
+		for i, value := range src {
+			binary.LittleEndian.PutUint32(data[4*i:], uint32(value))
+		}
+	case 8:
+		for i, value := range src {
+			binary.LittleEndian.PutUint64(data[8*i:], uint64(value))
+		}
+	}
+	return nil
 }
 
 // sampleSpan 校验行内范围并定位连续样本存储

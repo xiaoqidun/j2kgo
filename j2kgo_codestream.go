@@ -109,20 +109,27 @@ type headerReader struct {
 
 // jp2Header 保存JP2图像头及颜色信息
 type jp2Header struct {
-	width         uint32
-	height        uint32
-	components    uint16
-	precision     byte
-	bits          []byte
-	channels      []ChannelInfo
-	mapping       []ChannelMapping
-	palette       []PaletteColumn
-	color         ColorSpace
-	icc           []byte
-	hasColor      bool
-	capture       Resolution
-	display       Resolution
-	hasResolution bool
+	width            uint32
+	height           uint32
+	components       uint16
+	precision        byte
+	bits             []byte
+	channels         []ChannelInfo
+	mapping          []ChannelMapping
+	palette          []PaletteColumn
+	color            ColorSpace
+	icc              []byte
+	hasColor         bool
+	colorPrec        int8
+	colorApprox      byte
+	fallbackColor    ColorSpace
+	hasFallbackColor bool
+	fallbackPrec     int8
+	fallbackApprox   byte
+	colorErr         error
+	capture          Resolution
+	display          Resolution
+	hasResolution    bool
 }
 
 // markerReader 在给定码流范围内读取标记段
@@ -359,6 +366,158 @@ func readCodestream(ctx context.Context, source *inputSource, extent inputRange,
 	return result, nil
 }
 
+// colorBoxBetter 比较候选colr盒是否优于当前已选中的colr盒
+// 入参: prec 候选有符号优先级, approx 候选近似度, curPrec 当前优先级, curApprox 当前近似度
+// 返回: bool 是否优先选用候选盒
+func colorBoxBetter(prec int8, approx byte, curPrec int8, curApprox byte) bool {
+	if prec != curPrec {
+		return prec > curPrec
+	}
+	return approx != 0 && curApprox != 0 && approx < curApprox
+}
+
+// readHeader 识别J2K码流或JP2容器并检查图像尺寸
+// 入参: ctx 上下文, r 输入流, limits 资源限制
+// 返回: Info 图像信息, error 错误信息
+func readHeader(ctx context.Context, r io.Reader, limits Limits) (Info, error) {
+	if r == nil {
+		return Info{}, fmt.Errorf("nil reader")
+	}
+	h := &headerReader{ctx: ctx, r: r, limits: limits.normalized()}
+	var prefix [2]byte
+	if err := h.full(prefix[:]); err != nil {
+		return Info{}, err
+	}
+	if prefix == [2]byte{0xff, 0x4f} {
+		return h.siz()
+	}
+	var signature [12]byte
+	copy(signature[:], prefix[:])
+	if err := h.full(signature[2:]); err != nil {
+		return Info{}, err
+	}
+	if string(signature[:]) != "\x00\x00\x00\x0cjP  \r\n\x87\n" {
+		return Info{}, FormatError("signature")
+	}
+	return h.jp2()
+}
+
+// markerComponent 读取分量索引，字段宽度由分量总数决定
+// 入参: data 标记参数, count 分量总数
+// 返回: int 分量索引, []byte 剩余参数, error 错误信息
+func markerComponent(data []byte, count int) (int, []byte, error) {
+	width := 1
+	if count >= 257 {
+		width = 2
+	}
+	if count < 1 || count > 16384 || len(data) < width {
+		return 0, nil, FormatError("component marker length")
+	}
+	index := int(data[0])
+	if width == 2 {
+		index = int(binary.BigEndian.Uint16(data))
+	}
+	if index >= count {
+		return 0, nil, FormatError("component marker index")
+	}
+	return index, data[width:], nil
+}
+
+// readProgressions 解析POC中的渐进范围
+// 入参: data 标记参数, count 分量总数
+// 返回: []progressionVolume 渐进范围, error 错误信息
+func readProgressions(data []byte, count int) ([]progressionVolume, error) {
+	width := 1
+	if count >= 257 {
+		width = 2
+	}
+	size := 5 + 2*width
+	if len(data) == 0 || len(data)%size != 0 {
+		return nil, FormatError("POC length")
+	}
+	result := make([]progressionVolume, len(data)/size)
+	for i := range result {
+		p := data[i*size:]
+		componentStart, componentEnd := int(p[1]), int(p[width+4])
+		if width == 2 {
+			componentStart, componentEnd = int(binary.BigEndian.Uint16(p[1:])), int(binary.BigEndian.Uint16(p[width+4:]))
+		}
+		if width == 1 && componentEnd == 0 {
+			componentEnd = 256
+		}
+		v := progressionVolume{componentStart: componentStart, componentEnd: componentEnd, resolutionStart: int(p[0]), resolutionEnd: int(p[width+3]), layerEnd: int(binary.BigEndian.Uint16(p[width+1:])), order: Progression(p[size-1])}
+		if v.componentStart >= v.componentEnd || v.componentEnd > 16384 || v.resolutionStart >= v.resolutionEnd || v.resolutionEnd > 33 || v.layerEnd == 0 || v.order > CPRL {
+			return nil, FormatError("POC bounds")
+		}
+		result[i] = v
+	}
+	return result, nil
+}
+
+// readCodingStyle 读取COD或COC中的分量编码参数
+// 入参: data 参数数据, precincts 是否包含区域尺寸
+// 返回: codingStyle 分量编码参数, error 错误信息
+func readCodingStyle(data []byte, precincts bool) (codingStyle, error) {
+	if len(data) < 5 {
+		return codingStyle{}, FormatError("coding style length")
+	}
+	levels := int(data[0])
+	length := 5
+	if precincts {
+		length += levels + 1
+	}
+	if levels > 32 || len(data) != length || data[1] > 8 || data[2] > 8 || int(data[1])+int(data[2]) > 8 || data[3]&^63 != 0 || data[4] > 1 {
+		return codingStyle{}, FormatError("coding style fields")
+	}
+	result := codingStyle{levels: levels, blockSize: image.Pt(1<<(data[1]+2), 1<<(data[2]+2)),
+		style: CodeBlockStyle(data[3]), reversible: data[4] == 1, precincts: make([]image.Point, levels+1)}
+	for i := range result.precincts {
+		x, y := uint8(15), uint8(15)
+		if precincts {
+			x, y = data[5+i]&15, data[5+i]>>4
+		}
+		if i > 0 && (x == 0 || y == 0) {
+			return codingStyle{}, FormatError("precinct size at nonzero resolution")
+		}
+		result.precincts[i] = image.Pt(1<<x, 1<<y)
+	}
+	return result, nil
+}
+
+// readQuantization 读取QCD或QCC中的量化参数
+// 入参: data 参数数据
+// 返回: quantization 量化信息, error 错误信息
+func readQuantization(data []byte) (quantization, error) {
+	if len(data) < 2 {
+		return quantization{}, FormatError("quantization length")
+	}
+	result := quantization{kind: data[0] & 31, guard: int(data[0] >> 5)}
+	width := 1
+	if result.kind != 0 {
+		width = 2
+	}
+	if result.kind > 2 || (len(data)-1)%width != 0 || (result.kind == 1 && len(data) != 3) {
+		return quantization{}, FormatError("quantization style or length")
+	}
+	count := (len(data) - 1) / width
+	if count > 97 {
+		return quantization{}, FormatError("quantization subband count")
+	}
+	result.steps = make([]quantStep, count)
+	for i := range result.steps {
+		if width == 1 {
+			if data[1+i]&7 != 0 {
+				return quantization{}, FormatError("quantization reserved bits")
+			}
+			result.steps[i].exponent = int(data[1+i] >> 3)
+		} else {
+			v := binary.BigEndian.Uint16(data[1+2*i:])
+			result.steps[i] = quantStep{exponent: int(v >> 11), mantissa: v & 2047}
+		}
+	}
+	return result, nil
+}
+
 // readMainMarker 读取主头中的编码参数及辅助标记
 // 入参: segment 标记段, budget 元数据预算
 // 返回: error 错误信息
@@ -590,32 +749,6 @@ func (h *headerReader) reserve(count, size uint64) error {
 	}
 	h.memory, err = checkTotal("header memory", h.memory, n, h.limits.MaxMemoryBytes)
 	return err
-}
-
-// readHeader 识别J2K码流或JP2容器并检查图像尺寸
-// 入参: ctx 上下文, r 输入流, limits 资源限制
-// 返回: Info 图像信息, error 错误信息
-func readHeader(ctx context.Context, r io.Reader, limits Limits) (Info, error) {
-	if r == nil {
-		return Info{}, fmt.Errorf("nil reader")
-	}
-	h := &headerReader{ctx: ctx, r: r, limits: limits.normalized()}
-	var prefix [2]byte
-	if err := h.full(prefix[:]); err != nil {
-		return Info{}, err
-	}
-	if prefix == [2]byte{0xff, 0x4f} {
-		return h.siz()
-	}
-	var signature [12]byte
-	copy(signature[:], prefix[:])
-	if err := h.full(signature[2:]); err != nil {
-		return Info{}, err
-	}
-	if string(signature[:]) != "\x00\x00\x00\x0cjP  \r\n\x87\n" {
-		return Info{}, FormatError("signature")
-	}
-	return h.jp2()
 }
 
 // full 在输入限制内读满缓冲区，保留底层读取错误
@@ -863,10 +996,8 @@ func (h *headerReader) containerHeader(end uint64) (*jp2Header, error) {
 				return nil, err
 			}
 		case "colr":
-			if !result.hasColor {
-				if err := h.colorBox(result, length); err != nil {
-					return nil, err
-				}
+			if err := h.colorBox(result, length); err != nil {
+				return nil, err
 			}
 		case "cdef":
 			if err := h.channelBox(result, length); err != nil {
@@ -887,6 +1018,14 @@ func (h *headerReader) containerHeader(end uint64) (*jp2Header, error) {
 		}
 		if err := h.skip(childEnd - h.read); err != nil {
 			return nil, err
+		}
+	}
+	if !result.hasColor {
+		if result.hasFallbackColor {
+			result.color = result.fallbackColor
+			result.hasColor = true
+		} else if result.colorErr != nil {
+			return nil, result.colorErr
 		}
 	}
 	if result.components == 0 || !result.hasColor {
@@ -910,7 +1049,7 @@ func (h *headerReader) containerHeader(end uint64) (*jp2Header, error) {
 	return result, nil
 }
 
-// colorBox 读取颜色空间信息，使用ICC配置时检查其有效性
+// colorBox 读取颜色空间信息，按优先级在多colr盒中选择最佳受支持规格
 // 入参: header JP2头部信息, length 内容字节数
 // 返回: error 错误信息
 func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
@@ -921,20 +1060,42 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 	if err := h.full(prefix[:]); err != nil {
 		return err
 	}
-	header.hasColor = true
+	prec, approx := int8(prefix[1]), prefix[2]
 	switch prefix[0] {
 	case 1:
-		if length != 7 {
+		if length < 7 {
 			return FormatError("enumerated color box length")
 		}
 		var data [4]byte
 		if err := h.full(data[:]); err != nil {
 			return err
 		}
-		header.color = ColorSpace(binary.BigEndian.Uint32(data[:]))
-	case 2:
+		space := ColorSpace(binary.BigEndian.Uint32(data[:]))
+		supported := space == ColorSRGB || space == ColorGray || space == ColorSYCC
+		if supported && length != 7 {
+			return FormatError("enumerated color box length")
+		}
+		if supported {
+			if !header.hasColor || colorBoxBetter(prec, approx, header.colorPrec, header.colorApprox) {
+				h.memory -= uint64(len(header.icc))
+				header.color = space
+				header.icc = nil
+				header.hasColor = true
+				header.colorPrec = prec
+				header.colorApprox = approx
+			}
+		} else if !header.hasColor && (!header.hasFallbackColor || colorBoxBetter(prec, approx, header.fallbackPrec, header.fallbackApprox)) {
+			header.fallbackColor = space
+			header.hasFallbackColor = true
+			header.fallbackPrec = prec
+			header.fallbackApprox = approx
+		}
+	case 2, 3:
 		if length < 131 {
 			return FormatError("ICC profile length")
+		}
+		if header.hasColor && !colorBoxBetter(prec, approx, header.colorPrec, header.colorApprox) {
+			return nil
 		}
 		size, err := checkedProduct("memory", length-3, 1, min(h.limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
 		if err != nil {
@@ -946,14 +1107,31 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 		if err := h.reserve(size, 1); err != nil {
 			return err
 		}
-		header.icc = make([]byte, int(size))
-		if err := h.full(header.icc); err != nil {
+		icc := make([]byte, int(size))
+		if err := h.full(icc); err != nil {
+			h.memory -= size
 			return err
 		}
-		_, err = readRestrictedICC(h.ctx, header.icc)
-		return err
+		if _, err := readRestrictedICC(h.ctx, icc); err != nil {
+			h.memory -= size
+			if _, unsupported := err.(UnsupportedError); unsupported {
+				if header.colorErr == nil {
+					header.colorErr = err
+				}
+				return nil
+			}
+			return err
+		}
+		h.memory -= uint64(len(header.icc))
+		header.color = ColorUnknown
+		header.icc = icc
+		header.hasColor = true
+		header.colorPrec = prec
+		header.colorApprox = approx
 	default:
-		return UnsupportedError("JP2 color method")
+		if header.colorErr == nil {
+			header.colorErr = UnsupportedError("JP2 color method")
+		}
 	}
 	return nil
 }
@@ -1131,58 +1309,6 @@ func (h *codingHeader) parseCodingMarker(segment markerSegment, count int, budge
 	return true, nil
 }
 
-// markerComponent 读取分量索引，字段宽度由分量总数决定
-// 入参: data 标记参数, count 分量总数
-// 返回: int 分量索引, []byte 剩余参数, error 错误信息
-func markerComponent(data []byte, count int) (int, []byte, error) {
-	width := 1
-	if count >= 257 {
-		width = 2
-	}
-	if count < 1 || count > 16384 || len(data) < width {
-		return 0, nil, FormatError("component marker length")
-	}
-	index := int(data[0])
-	if width == 2 {
-		index = int(binary.BigEndian.Uint16(data))
-	}
-	if index >= count {
-		return 0, nil, FormatError("component marker index")
-	}
-	return index, data[width:], nil
-}
-
-// readProgressions 解析POC中的渐进范围
-// 入参: data 标记参数, count 分量总数
-// 返回: []progressionVolume 渐进范围, error 错误信息
-func readProgressions(data []byte, count int) ([]progressionVolume, error) {
-	width := 1
-	if count >= 257 {
-		width = 2
-	}
-	size := 5 + 2*width
-	if len(data) == 0 || len(data)%size != 0 {
-		return nil, FormatError("POC length")
-	}
-	result := make([]progressionVolume, len(data)/size)
-	for i := range result {
-		p := data[i*size:]
-		componentStart, componentEnd := int(p[1]), int(p[width+4])
-		if width == 2 {
-			componentStart, componentEnd = int(binary.BigEndian.Uint16(p[1:])), int(binary.BigEndian.Uint16(p[width+4:]))
-		}
-		if componentEnd == 0 {
-			componentEnd = 256
-		}
-		v := progressionVolume{componentStart: componentStart, componentEnd: componentEnd, resolutionStart: int(p[0]), resolutionEnd: int(p[width+3]), layerEnd: int(binary.BigEndian.Uint16(p[width+1:])), order: Progression(p[size-1])}
-		if v.componentStart >= v.componentEnd || v.componentEnd > 16384 || v.resolutionStart >= v.resolutionEnd || v.resolutionEnd > 33 || v.layerEnd == 0 || v.order > CPRL {
-			return nil, FormatError("POC bounds")
-		}
-		result[i] = v
-	}
-	return result, nil
-}
-
 // addPacked 记录PPT或PPM数据位置，不复制包头内容
 // 入参: segment 标记段, budget 元数据预算
 // 返回: error 错误信息
@@ -1202,70 +1328,6 @@ func (h *codingHeader) addPacked(segment markerSegment, budget *layoutBudget) er
 	}
 	h.packed[index] = inputRange{offset: segment.offset + 5, length: int64(len(segment.data) - 1)}
 	return nil
-}
-
-// readCodingStyle 读取COD或COC中的分量编码参数
-// 入参: data 参数数据, precincts 是否包含区域尺寸
-// 返回: codingStyle 分量编码参数, error 错误信息
-func readCodingStyle(data []byte, precincts bool) (codingStyle, error) {
-	if len(data) < 5 {
-		return codingStyle{}, FormatError("coding style length")
-	}
-	levels := int(data[0])
-	length := 5
-	if precincts {
-		length += levels + 1
-	}
-	if levels > 32 || len(data) != length || data[1] > 8 || data[2] > 8 || int(data[1])+int(data[2]) > 8 || data[3]&^63 != 0 || data[4] > 1 {
-		return codingStyle{}, FormatError("coding style fields")
-	}
-	result := codingStyle{levels: levels, blockSize: image.Pt(1<<(data[1]+2), 1<<(data[2]+2)),
-		style: CodeBlockStyle(data[3]), reversible: data[4] == 1, precincts: make([]image.Point, levels+1)}
-	for i := range result.precincts {
-		x, y := uint8(15), uint8(15)
-		if precincts {
-			x, y = data[5+i]&15, data[5+i]>>4
-		}
-		if i > 0 && (x == 0 || y == 0) {
-			return codingStyle{}, FormatError("precinct size at nonzero resolution")
-		}
-		result.precincts[i] = image.Pt(1<<x, 1<<y)
-	}
-	return result, nil
-}
-
-// readQuantization 读取QCD或QCC中的量化参数
-// 入参: data 参数数据
-// 返回: quantization 量化信息, error 错误信息
-func readQuantization(data []byte) (quantization, error) {
-	if len(data) < 2 {
-		return quantization{}, FormatError("quantization length")
-	}
-	result := quantization{kind: data[0] & 31, guard: int(data[0] >> 5)}
-	width := 1
-	if result.kind != 0 {
-		width = 2
-	}
-	if result.kind > 2 || (len(data)-1)%width != 0 || (result.kind == 1 && len(data) != 3) {
-		return quantization{}, FormatError("quantization style or length")
-	}
-	count := (len(data) - 1) / width
-	if count > 97 {
-		return quantization{}, FormatError("quantization subband count")
-	}
-	result.steps = make([]quantStep, count)
-	for i := range result.steps {
-		if width == 1 {
-			if data[1+i]&7 != 0 {
-				return quantization{}, FormatError("quantization reserved bits")
-			}
-			result.steps[i].exponent = int(data[1+i] >> 3)
-		} else {
-			v := binary.BigEndian.Uint16(data[1+2*i:])
-			result.steps[i] = quantStep{exponent: int(v >> 11), mantissa: v & 2047}
-		}
-	}
-	return result, nil
 }
 
 // step 返回指定子带的量化参数，派生量化时按子带调整指数

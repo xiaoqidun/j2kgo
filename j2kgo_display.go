@@ -131,39 +131,6 @@ type iccTag struct {
 	data []byte
 }
 
-// Image 将原始分量转换为标准图像，输出原点为零，不修改原图
-// 显示通道最高支持16位精度，更高精度须通过Component读取原始样本
-// 资源限制仅用于输出图像和转换缓存，不包含原图内存
-// 入参: ctx 上下文, limits 输出及转换缓存的资源限制
-// 返回: image.Image 图像副本, error 错误信息
-func (r *Raster) Image(ctx context.Context, limits Limits) (image.Image, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, fmt.Errorf("nil raster")
-	}
-	if err := validateInfo(r.info); err != nil {
-		return nil, err
-	}
-	limits = limits.normalized()
-	metadata := displayMetadataMemory
-	if len(r.info.ICCProfile) != 0 {
-		metadata += iccTransformMemory
-	}
-	if _, err := checkTotal("display memory", 0, metadata, limits.MaxMemoryBytes); err != nil {
-		return nil, err
-	}
-	info := r.info
-	info.Bounds = r.extent
-	plan, err := makeDisplayPlan(ctx, info)
-	if err != nil {
-		return nil, err
-	}
-	plan.grid = displayGrid(r.info.Bounds, plan.step)
-	return renderRasterImage(ctx, r, plan, limits)
-}
-
 // makeDisplayPlan 根据颜色空间和通道定义确定输出格式，不推断多分量裸码流的颜色空间
 // 入参: ctx 上下文, info 图像信息
 // 返回: displayPlan 显示参数, error 错误信息
@@ -276,25 +243,6 @@ func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
 	return plan, nil
 }
 
-// memory 检查输出尺寸并计算图像及转换参数的内存用量，不含可选查找表
-// 入参: limits 资源限制
-// 返回: uint64 内存字节数, error 错误信息
-func (p displayPlan) memory(limits Limits) (uint64, error) {
-	pixels, err := checkedProduct("display samples", uint64(p.grid.Dx()), uint64(p.grid.Dy()), limits.MaxSamples)
-	if err != nil {
-		return 0, err
-	}
-	memory, err := checkedProduct("display memory", pixels, uint64(p.bytesPerPixel), min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
-	if err != nil {
-		return 0, err
-	}
-	metadata := displayMetadataMemory
-	if p.icc != nil {
-		metadata += iccTransformMemory
-	}
-	return checkTotal("display memory", memory, metadata, limits.MaxMemoryBytes)
-}
-
 // renderRasterImage 按显示参数生成独立图像，并限制内存用量
 // 入参: ctx 上下文, raster 原始图像, plan 显示参数, limits 可用预算
 // 返回: image.Image 显示图像, error 错误信息
@@ -303,14 +251,14 @@ func renderRasterImage(ctx context.Context, raster *Raster, plan displayPlan, li
 }
 
 // renderRasterImageWorkers 按显示参数和并发上限生成独立图像，并限制内存用量
-// 入参: ctx Context, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限
+// 入参: ctx 上下文, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限
 // 返回: image.Image 显示图像, error 错误信息
 func renderRasterImageWorkers(ctx context.Context, raster *Raster, plan displayPlan, limits Limits, workers int) (image.Image, error) {
 	return renderRasterImageWithPool(ctx, raster, plan, limits, workers, nil)
 }
 
 // renderRasterImageWithPool 复用持久化工作池按显示参数生成独立图像，并限制内存用量
-// 入参: ctx Context, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx 上下文, raster 原始图像, plan 显示参数, limits 可用预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: image.Image 显示图像, error 错误信息
 func renderRasterImageWithPool(ctx context.Context, raster *Raster, plan displayPlan, limits Limits, workers int, pool *waveletPool) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -539,8 +487,25 @@ func makeSYCC8Tables() sycc8LookupTables {
 	return t
 }
 
+// clampPremultipliedRGBA8 钳位8位预乘像素行的RGB通道不超过Alpha，保障预乘不变式
+// 入参: pix 8位RGBA像素行字节切片
+func clampPremultipliedRGBA8(pix []byte) {
+	for i := 0; i+4 <= len(pix); i += 4 {
+		a := pix[i+3]
+		if pix[i] > a {
+			pix[i] = a
+		}
+		if pix[i+1] > a {
+			pix[i+1] = a
+		}
+		if pix[i+2] > a {
+			pix[i+2] = a
+		}
+	}
+}
+
 // renderFast8 对无调色板、无颜色变换的无符号8位及以下图像执行零接口装箱直写Pix并行渲染
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
 func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if plan.wide || plan.icc != nil || plan.space == ColorSYCC || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
@@ -607,6 +572,20 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 					_ = gRow[n-1]
 					_ = aRow[n-1]
 					x := 0
+					if plan.premultiplied {
+						for ; x+2 <= n; x += 2 {
+							a0, a1 := aRow[x], aRow[x+1]
+							g0, g1 := min(gRow[x], a0), min(gRow[x+1], a1)
+							p0 := uint64(g0)*0x00010101 | uint64(a0)<<24
+							p1 := uint64(g1)*0x00010101 | uint64(a1)<<24
+							binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
+						}
+						if x < n {
+							a0 := aRow[x]
+							binary.LittleEndian.PutUint32(out[x*4:], uint32(min(gRow[x], a0))*0x00010101|uint32(a0)<<24)
+						}
+						continue
+					}
 					for ; x+2 <= n; x += 2 {
 						p0 := uint64(gRow[x])*0x00010101 | uint64(aRow[x])<<24
 						p1 := uint64(gRow[x+1])*0x00010101 | uint64(aRow[x+1])<<24
@@ -658,6 +637,9 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 			aRow := ca.data[ba+y*sa : ba+y*sa+w]
 			out := dst[y*w*4 : (y+1)*w*4]
 			simdPackRGBAU8ToRGBA(out, rRow, gRow, bRow, aRow)
+			if plan.premultiplied {
+				clampPremultipliedRGBA8(out)
+			}
 		}
 		return nil
 	})
@@ -665,7 +647,7 @@ func renderFast8(ctx context.Context, dst []byte, raster *Raster, plan displayPl
 }
 
 // renderFast8General 对含子采样、配准偏移或低精度通道的8位RGB与RGBA图像执行紧凑直写Pix并行渲染
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池, minRows 单Goroutine最小行数
+// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池, minRows 单Goroutine最小行数
 // 返回: bool 是否命中快路径, error 错误信息
 func renderFast8General(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool, minRows int) (bool, error) {
 	if plan.count != 3 {
@@ -744,6 +726,16 @@ func renderFast8General(ctx context.Context, dst []byte, raster *Raster, plan di
 			_ = x1Map[w-1]
 			_ = x2Map[w-1]
 			_ = xaMap[w-1]
+			if plan.premultiplied {
+				for x := range w {
+					av := uint32(lutA[rowA[xaMap[x]]])
+					rv := min(uint32(lut0[row0[x0Map[x]]]), av)
+					gv := min(uint32(lut1[row1[x1Map[x]]]), av)
+					bv := min(uint32(lut2[row2[x2Map[x]]]), av)
+					binary.LittleEndian.PutUint32(out[x*4:], rv|gv<<8|bv<<16|av<<24)
+				}
+				continue
+			}
 			for x := range w {
 				rv := uint32(lut0[row0[x0Map[x]]])
 				gv := uint32(lut1[row1[x1Map[x]]])
@@ -758,7 +750,7 @@ func renderFast8General(ctx context.Context, dst []byte, raster *Raster, plan di
 }
 
 // renderFast16 对无调色板、无子采样、无颜色变换的高色深图像执行按行分片并行渲染
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
 func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if !plan.wide || plan.icc != nil || plan.space == ColorSYCC || plan.step != 1 || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
@@ -849,6 +841,9 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 				for x := range w {
 					g := scaleSample16(readRowUnsignedSample(gRow, w0, x), p0, lut0)
 					a := scaleSample16(readRowUnsignedSample(aRow, wa, x), pa, alphaLUT)
+					if plan.premultiplied && g > a {
+						g = a
+					}
 					off := x * 8
 					binary.BigEndian.PutUint16(out[off:], g)
 					binary.BigEndian.PutUint16(out[off+2:], g)
@@ -938,11 +933,20 @@ func renderFast16(ctx context.Context, dst []byte, raster *Raster, plan displayP
 			out := dst[y*w*8 : (y+1)*w*8]
 			_ = out[w*8-1]
 			for x := range w {
+				r := scaleSample16(readRowUnsignedSample(rRow, w0, x), p0, lut0)
+				g := scaleSample16(readRowUnsignedSample(gRow, w1, x), p1, lut1)
+				b := scaleSample16(readRowUnsignedSample(bRow, w2, x), p2, lut2)
+				a := scaleSample16(readRowUnsignedSample(aRow, wa, x), pa, alphaLUT)
+				if plan.premultiplied {
+					r = min(r, a)
+					g = min(g, a)
+					b = min(b, a)
+				}
 				off := x * 8
-				binary.BigEndian.PutUint16(out[off:], scaleSample16(readRowUnsignedSample(rRow, w0, x), p0, lut0))
-				binary.BigEndian.PutUint16(out[off+2:], scaleSample16(readRowUnsignedSample(gRow, w1, x), p1, lut1))
-				binary.BigEndian.PutUint16(out[off+4:], scaleSample16(readRowUnsignedSample(bRow, w2, x), p2, lut2))
-				binary.BigEndian.PutUint16(out[off+6:], scaleSample16(readRowUnsignedSample(aRow, wa, x), pa, alphaLUT))
+				binary.BigEndian.PutUint16(out[off:], r)
+				binary.BigEndian.PutUint16(out[off+2:], g)
+				binary.BigEndian.PutUint16(out[off+4:], b)
+				binary.BigEndian.PutUint16(out[off+6:], a)
 			}
 		}
 		return nil
@@ -964,7 +968,7 @@ func syccQ16Pixel(y, cb, cr byte) (uint32, uint32, uint32) {
 }
 
 // renderFastSYCC 对无调色板非预乘sYCC图像执行按行特化并行渲染，8位路径使用Q16精确整数定点与SIMD加速
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
 func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if plan.space != ColorSYCC || plan.icc != nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
@@ -1273,7 +1277,7 @@ func renderFastSYCC(ctx context.Context, dst []byte, raster *Raster, plan displa
 }
 
 // renderFastICC 对无调色板非预乘受限ICC图像执行按行特化并行渲染，使用输入整数查表与分段sRGB查表消除逐像素math.Pow
-// 入参: ctx Context, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx 上下文, dst 输出像素缓冲, raster 原始图像, plan 显示参数, budget 查找表内存预算, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: bool 是否命中快路径, error 错误信息
 func renderFastICC(ctx context.Context, dst []byte, raster *Raster, plan displayPlan, budget uint64, workers int, pool *waveletPool) (bool, error) {
 	if plan.icc == nil || plan.premultiplied || len(raster.info.Mapping) != 0 || len(raster.info.Palette) != 0 {
@@ -1688,12 +1692,12 @@ func displayPixel(dst []byte, raster *Raster, plan displayPlan, x, y int) error 
 		values[1], values[2] = values[0], values[0]
 	}
 	if plan.space == ColorSYCC || plan.icc != nil {
-		if plan.premultiplied && alpha > 0 {
-			for i := range normalized {
-				normalized[i] /= alpha
-			}
-		}
 		if plan.icc != nil {
+			if plan.premultiplied && alpha > 0 {
+				for i := range plan.count {
+					normalized[i] /= alpha
+				}
+			}
 			scale := float64(maximum)
 			if plan.premultiplied {
 				scale *= alpha
@@ -1705,6 +1709,15 @@ func displayPixel(dst []byte, raster *Raster, plan displayPlan, x, y int) error 
 			values[0], values[1], values[2] = int64(rv), int64(gv), int64(bv)
 		} else {
 			yv, cb, cr := normalized[0], normalized[1]-plan.cbOffset, normalized[2]-plan.crOffset
+			if plan.premultiplied {
+				if alpha > 0 {
+					yv /= alpha
+					cb /= alpha
+					cr /= alpha
+				} else {
+					yv, cb, cr = 0, 0, 0
+				}
+			}
 			rgb := [3]float64{yv + syccCrR*cr, yv - syccCbG*cb - syccCrG*cr, yv + syccCbB*cb}
 			for i, value := range rgb {
 				value = max(0, min(1, value)) * float64(maximum)
@@ -1714,6 +1727,11 @@ func displayPixel(dst []byte, raster *Raster, plan displayPlan, x, y int) error 
 				values[i] = int64(math.Floor(value + 0.5))
 			}
 		}
+	}
+	if plan.premultiplied {
+		values[0] = min(values[0], values[3])
+		values[1] = min(values[1], values[3])
+		values[2] = min(values[2], values[3])
 	}
 	count := 4
 	if plan.alpha < 0 && plan.count == 1 {
@@ -1744,6 +1762,1073 @@ func displaySampleBounds(region, extent image.Rectangle, spec ComponentInfo, ste
 	x1 := max(full.Min.X, min(full.Max.X-1, registeredCoordinate((grid.Max.X-1)*step, spec.XStep, spec.XOffset)))
 	y1 := max(full.Min.Y, min(full.Max.Y-1, registeredCoordinate((grid.Max.Y-1)*step, spec.YStep, spec.YOffset)))
 	return bounds.Union(image.Rect(x0, y0, x1+1, y1+1))
+}
+
+// canDirectDisplay 判断图像显示计划是否满足Direct-to-Image融合输出条件
+// 入参: info 降分辨率后的图像信息, plan 显示参数
+// 返回: bool 是否可直接按瓦片写入目标标准图像
+func canDirectDisplay(info Info, plan displayPlan) bool {
+	if plan.wide || plan.icc != nil || plan.step != 1 || len(info.Mapping) != 0 || len(info.Palette) != 0 {
+		return false
+	}
+	if plan.space != ColorGray && plan.space != ColorSRGB && (plan.space != ColorSYCC || plan.premultiplied) {
+		return false
+	}
+	expected := plan.count
+	if plan.alpha >= 0 {
+		expected++
+	}
+	if len(info.Components) != expected {
+		return false
+	}
+	for i := range plan.count {
+		if plan.colors[i] != i {
+			return false
+		}
+	}
+	if plan.alpha >= 0 && plan.alpha != plan.count {
+		return false
+	}
+	for _, c := range info.Components {
+		if c.Precision != 8 || c.Signed || c.XStep != 1 || c.YStep != 1 || c.XOffset != 0 || c.YOffset != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// sameSampleKind 判断多分量样本缓冲是否具有相同的边界与底层元素类型
+// 入参: samples 瓦片样本切片
+// 返回: bool 是否同构可单趟打包
+func sameSampleKind(samples []tileSamples) bool {
+	if len(samples) < 2 {
+		return true
+	}
+	b0 := samples[0].bounds
+	i32 := samples[0].int32s != nil
+	f32 := samples[0].float32s != nil
+	i64 := samples[0].integers != nil
+	f64 := samples[0].floats != nil
+	for i := 1; i < len(samples); i++ {
+		if samples[i].bounds != b0 || (samples[i].int32s != nil) != i32 || (samples[i].float32s != nil) != f32 || (samples[i].integers != nil) != i64 || (samples[i].floats != nil) != f64 {
+			return false
+		}
+	}
+	return true
+}
+
+// storeDirectGrayAlpha 将8位带透明灰度图像的亮度与透明两分量单趟融合写入RGBA/NRGBA缓冲
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, graySrc 灰度样本, alphaSrc 透明样本, workers 并发上限
+// 返回: error 错误信息
+func storeDirectGrayAlpha(ctx context.Context, pool *waveletPool, target *directDisplayTarget, graySrc, alphaSrc tileSamples, workers int) error {
+	bounds := graySrc.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	gStride, aStride := graySrc.bounds.Dx(), alphaSrc.bounds.Dx()
+	gxShift := bounds.Min.X - graySrc.bounds.Min.X
+	axShift := bounds.Min.X - alphaSrc.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		var gBuf, aBuf [1024]byte
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			y := yMin + dy
+			gRowOff := (y-graySrc.bounds.Min.Y)*gStride + gxShift
+			aRowOff := (y-alphaSrc.bounds.Min.Y)*aStride + axShift
+			dstRowOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			for x := 0; x < width; x += len(gBuf) {
+				n := min(len(gBuf), width-x)
+				sampleToU8Chunk(gBuf[:n], graySrc, gRowOff+x, n)
+				sampleToU8Chunk(aBuf[:n], alphaSrc, aRowOff+x, n)
+				out := target.pix[dstRowOff+x*4 : dstRowOff+(x+n)*4]
+				_ = out[n*4-1]
+				i := 0
+				if target.plan.premultiplied {
+					for ; i+2 <= n; i += 2 {
+						a0, a1 := aBuf[i], aBuf[i+1]
+						g0, g1 := min(gBuf[i], a0), min(gBuf[i+1], a1)
+						p0 := uint64(g0)*0x00010101 | uint64(a0)<<24
+						p1 := uint64(g1)*0x00010101 | uint64(a1)<<24
+						binary.LittleEndian.PutUint64(out[i*4:], p0|p1<<32)
+					}
+					if i < n {
+						a0 := aBuf[i]
+						binary.LittleEndian.PutUint32(out[i*4:], uint32(min(gBuf[i], a0))*0x00010101|uint32(a0)<<24)
+					}
+					continue
+				}
+				for ; i+2 <= n; i += 2 {
+					p0 := uint64(gBuf[i])*0x00010101 | uint64(aBuf[i])<<24
+					p1 := uint64(gBuf[i+1])*0x00010101 | uint64(aBuf[i+1])<<24
+					binary.LittleEndian.PutUint64(out[i*4:], p0|p1<<32)
+				}
+				if i < n {
+					binary.LittleEndian.PutUint32(out[i*4:], uint32(gBuf[i])*0x00010101|uint32(aBuf[i])<<24)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// sampleToU8Chunk 将单分量样本行片段裁剪偏移转换为8位无符号字节块
+// 入参: dst 目标字节切片, src 分量样本, off 起始样本偏移, n 转换元素数
+func sampleToU8Chunk(dst []byte, src tileSamples, off, n int) {
+	if src.int32s != nil {
+		simdStoreComponentI32ToU8(dst, src.int32s[off:off+n], -128, 127, 128)
+		return
+	}
+	if src.float32s != nil {
+		simdStoreComponentF32ToU8(dst, src.float32s[off:off+n], 0, 255, 128, 0, 0)
+		return
+	}
+	if src.integers != nil {
+		s := src.integers[off : off+n]
+		_ = dst[n-1]
+		for i, v := range s {
+			dst[i] = clampSample8I64(v)
+		}
+		return
+	}
+	s := src.floats[off : off+n]
+	_ = dst[n-1]
+	for i, v := range s {
+		dst[i] = clampSample8F64(v)
+	}
+}
+
+// clampSample8I32 将8位无符号偏置int32样本恢复直流偏移并裁剪为字节
+// 入参: v 样本值
+// 返回: byte 8位像素值
+func clampSample8I32(v int32) byte {
+	v += 128
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return byte(v)
+}
+
+// clampSample8I64 将8位无符号偏置int64样本恢复直流偏移并裁剪为字节
+// 入参: v 样本值
+// 返回: byte 8位像素值
+func clampSample8I64(v int64) byte {
+	v += 128
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return byte(v)
+}
+
+// clampSample8F32 将8位无符号偏置float32样本恢复直流偏移、裁剪并四舍五入为字节
+// 入参: v 样本值
+// 返回: byte 8位像素值
+func clampSample8F32(v float32) byte {
+	val := v + 128
+	if val <= 0 {
+		return 0
+	}
+	if val >= 255 {
+		return 255
+	}
+	return byte(int32(val + 0.5))
+}
+
+// clampSample8F64 将8位无符号偏置float64样本恢复直流偏移、裁剪并四舍五入为字节
+// 入参: v 样本值
+// 返回: byte 8位像素值
+func clampSample8F64(v float64) byte {
+	val := v + 128
+	if val <= 0 {
+		return 0
+	}
+	if val >= 255 {
+		return 255
+	}
+	return byte(int64(val + 0.5))
+}
+
+// storeDirectGray 将8位灰度瓦片样本直接融合写入*image.Gray像素缓冲
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, source 瓦片样本, workers 并发上限
+// 返回: error 错误信息
+func storeDirectGray(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, workers int) error {
+	bounds := source.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := source.bounds.Dx()
+	xShiftSrc := bounds.Min.X - source.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX
+			dstRow := target.pix[dstOff : dstOff+width]
+			_ = dstRow[width-1]
+			if source.int32s != nil {
+				simdStoreComponentI32ToU8(dstRow, source.int32s[srcOff:srcOff+width], -128, 127, 128)
+			} else if source.float32s != nil {
+				simdStoreComponentF32ToU8(dstRow, source.float32s[srcOff:srcOff+width], 0, 255, 128, 0, 0)
+			} else if source.integers != nil {
+				srcRow := source.integers[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					dstRow[i] = clampSample8I64(v)
+				}
+			} else {
+				srcRow := source.floats[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					dstRow[i] = clampSample8F64(v)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// storeDirectGrayAlphaColor 将8位带透明灰度图像的亮度分量直接写入RGBA/NRGBA缓冲的RGB三字节
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, source 瓦片样本, workers 并发上限
+// 返回: error 错误信息
+func storeDirectGrayAlphaColor(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, workers int) error {
+	bounds := source.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := source.bounds.Dx()
+	xShiftSrc := bounds.Min.X - source.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			dstRow := target.pix[dstOff : dstOff+width*4]
+			_ = dstRow[width*4-1]
+			if source.int32s != nil {
+				srcRow := source.int32s[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8I32(v))*0x00010101)
+				}
+			} else if source.float32s != nil {
+				srcRow := source.float32s[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8F32(v))*0x00010101)
+				}
+			} else if source.integers != nil {
+				srcRow := source.integers[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8I64(v))*0x00010101)
+				}
+			} else {
+				srcRow := source.floats[srcOff : srcOff+width]
+				for i, v := range srcRow {
+					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8F64(v))*0x00010101)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// storeDirectChannel 将单个8位瓦片分量写入RGBA/NRGBA缓冲的指定通道，可选同时填充不透明Alpha
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, source 瓦片样本, channel 通道字节偏移, fillOpaque 是否同时置A为255, workers 并发上限
+// 返回: error 错误信息
+func storeDirectChannel(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, channel int, fillOpaque bool, workers int) error {
+	bounds := source.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := source.bounds.Dx()
+	xShiftSrc := bounds.Min.X - source.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			dstRow := target.pix[dstOff : dstOff+width*4]
+			_ = dstRow[width*4-1]
+			if source.int32s != nil {
+				srcRow := source.int32s[srcOff : srcOff+width]
+				if fillOpaque {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8I32(v)
+						dstRow[i*4+3] = 0xff
+					}
+				} else {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8I32(v)
+					}
+				}
+			} else if source.float32s != nil {
+				srcRow := source.float32s[srcOff : srcOff+width]
+				if fillOpaque {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8F32(v)
+						dstRow[i*4+3] = 0xff
+					}
+				} else {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8F32(v)
+					}
+				}
+			} else if source.integers != nil {
+				srcRow := source.integers[srcOff : srcOff+width]
+				if fillOpaque {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8I64(v)
+						dstRow[i*4+3] = 0xff
+					}
+				} else {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8I64(v)
+					}
+				}
+			} else {
+				srcRow := source.floats[srcOff : srcOff+width]
+				if fillOpaque {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8F64(v)
+						dstRow[i*4+3] = 0xff
+					}
+				} else {
+					for i, v := range srcRow {
+						dstRow[i*4+channel] = clampSample8F64(v)
+					}
+				}
+			}
+			if channel == 3 && target.plan.premultiplied {
+				clampPremultipliedRGBA8(dstRow)
+			}
+		}
+		return nil
+	})
+}
+
+// storeDirectRGBAMCT 单趟融合执行RCT/ICT逆变换、裁剪与8位3/4分量RGBA/NRGBA打包直出，零中间回写
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, reversible 是否可逆RCT, workers 并发上限
+// 返回: error 错误信息
+func storeDirectRGBAMCT(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha, reversible bool, workers int) error {
+	s0, s1, s2 := samples[0], samples[1], samples[2]
+	if s0.bounds != s1.bounds || s0.bounds != s2.bounds {
+		return FormatError("component transform dimensions")
+	}
+	if reversible {
+		if (s0.int32s != nil && (len(s0.int32s) != len(s1.int32s) || len(s0.int32s) != len(s2.int32s))) ||
+			(s0.integers != nil && (len(s0.integers) != len(s1.integers) || len(s0.integers) != len(s2.integers))) {
+			return FormatError("component transform dimensions")
+		}
+	} else if (s0.float32s != nil && (len(s0.float32s) != len(s1.float32s) || len(s0.float32s) != len(s2.float32s))) ||
+		(s0.floats != nil && (len(s0.floats) != len(s1.floats) || len(s0.floats) != len(s2.floats))) {
+		return FormatError("component transform dimensions")
+	}
+	bounds := s0.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := s0.bounds.Dx()
+	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	pure := !(reversible && s0.integers != nil)
+	premul := hasAlpha && target.plan.premultiplied
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, pure, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			dstRow := target.pix[dstOff : dstOff+width*4]
+			if reversible {
+				if s0.int32s != nil {
+					if hasAlpha {
+						simdRCTPackI32ToRGBA(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width], samples[3].int32s[srcOff:srcOff+width])
+						if premul {
+							clampPremultipliedRGBA8(dstRow)
+						}
+					} else {
+						simdRCTPackI32ToRGBAOpaque(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width])
+					}
+					continue
+				}
+				_ = dstRow[width*4-1]
+				yRow := s0.integers[srcOff : srcOff+width]
+				cbRow := s1.integers[srcOff : srcOff+width]
+				crRow := s2.integers[srcOff : srcOff+width]
+				_ = cbRow[width-1]
+				_ = crRow[width-1]
+				if hasAlpha {
+					aRow := samples[3].integers[srcOff : srcOff+width]
+					_ = aRow[width-1]
+					for i, a := range yRow {
+						b, c := cbRow[i], crRow[i]
+						if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
+							return FormatError("component transform arithmetic range")
+						}
+						g := a - ((b + c) >> 2)
+						rv, gv, bv, av := clampSample8I64(c+g), clampSample8I64(g), clampSample8I64(b+g), clampSample8I64(aRow[i])
+						if premul {
+							rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
+						}
+						p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
+						binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+					}
+					continue
+				}
+				for i, a := range yRow {
+					b, c := cbRow[i], crRow[i]
+					if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
+						return FormatError("component transform arithmetic range")
+					}
+					g := a - ((b + c) >> 2)
+					p := uint32(clampSample8I64(c+g)) | uint32(clampSample8I64(g))<<8 | uint32(clampSample8I64(b+g))<<16 | 0xff000000
+					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+				}
+				continue
+			}
+			if s0.float32s != nil {
+				if hasAlpha {
+					simdICTPackF32ToRGBA(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width], samples[3].float32s[srcOff:srcOff+width])
+					if premul {
+						clampPremultipliedRGBA8(dstRow)
+					}
+				} else {
+					simdICTPackF32ToRGBAOpaque(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width])
+				}
+				continue
+			}
+			_ = dstRow[width*4-1]
+			yRow := s0.floats[srcOff : srcOff+width]
+			cbRow := s1.floats[srcOff : srcOff+width]
+			crRow := s2.floats[srcOff : srcOff+width]
+			_ = cbRow[width-1]
+			_ = crRow[width-1]
+			if hasAlpha {
+				aRow := samples[3].floats[srcOff : srcOff+width]
+				_ = aRow[width-1]
+				for i, a := range yRow {
+					b, c := cbRow[i], crRow[i]
+					r := a + 1.402*c
+					g := a - 0.34413*b - 0.71414*c
+					bl := a + 1.772*b
+					rv, gv, bv, av := clampSample8F64(r), clampSample8F64(g), clampSample8F64(bl), clampSample8F64(aRow[i])
+					if premul {
+						rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
+					}
+					p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
+					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+				}
+				continue
+			}
+			for i, a := range yRow {
+				b, c := cbRow[i], crRow[i]
+				r := a + 1.402*c
+				g := a - 0.34413*b - 0.71414*c
+				bl := a + 1.772*b
+				p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | 0xff000000
+				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+			}
+		}
+		return nil
+	})
+}
+
+// storeDirectRGBA 将无分量变换的3或4分量8位sRGB瓦片样本通过SIMD单趟融合写入RGBA/NRGBA缓冲
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, workers 并发上限
+// 返回: error 错误信息
+func storeDirectRGBA(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha bool, workers int) error {
+	s0, s1, s2 := samples[0], samples[1], samples[2]
+	bounds := s0.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := s0.bounds.Dx()
+	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	premul := hasAlpha && target.plan.premultiplied
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			dstRow := target.pix[dstOff : dstOff+width*4]
+			if s0.int32s != nil {
+				if hasAlpha {
+					simdPackRGBAI32ToRGBA(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width], samples[3].int32s[srcOff:srcOff+width])
+					if premul {
+						clampPremultipliedRGBA8(dstRow)
+					}
+				} else {
+					simdPackRGBI32ToRGBAOpaque(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width])
+				}
+				continue
+			}
+			if s0.float32s != nil {
+				if hasAlpha {
+					simdPackRGBAF32ToRGBA(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width], samples[3].float32s[srcOff:srcOff+width])
+					if premul {
+						clampPremultipliedRGBA8(dstRow)
+					}
+				} else {
+					simdPackRGBF32ToRGBAOpaque(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width])
+				}
+				continue
+			}
+			_ = dstRow[width*4-1]
+			if s0.integers != nil {
+				rRow := s0.integers[srcOff : srcOff+width]
+				gRow := s1.integers[srcOff : srcOff+width]
+				bRow := s2.integers[srcOff : srcOff+width]
+				_ = gRow[width-1]
+				_ = bRow[width-1]
+				if hasAlpha {
+					aRow := samples[3].integers[srcOff : srcOff+width]
+					_ = aRow[width-1]
+					for i, rv := range rRow {
+						r8, g8, b8, a8 := clampSample8I64(rv), clampSample8I64(gRow[i]), clampSample8I64(bRow[i]), clampSample8I64(aRow[i])
+						if premul {
+							r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+						}
+						p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
+						binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+					}
+					continue
+				}
+				for i, rv := range rRow {
+					p := uint32(clampSample8I64(rv)) | uint32(clampSample8I64(gRow[i]))<<8 | uint32(clampSample8I64(bRow[i]))<<16 | 0xff000000
+					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+				}
+				continue
+			}
+			rRow := s0.floats[srcOff : srcOff+width]
+			gRow := s1.floats[srcOff : srcOff+width]
+			bRow := s2.floats[srcOff : srcOff+width]
+			_ = gRow[width-1]
+			_ = bRow[width-1]
+			if hasAlpha {
+				aRow := samples[3].floats[srcOff : srcOff+width]
+				_ = aRow[width-1]
+				for i, rv := range rRow {
+					r8, g8, b8, a8 := clampSample8F64(rv), clampSample8F64(gRow[i]), clampSample8F64(bRow[i]), clampSample8F64(aRow[i])
+					if premul {
+						r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+					}
+					p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
+					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+				}
+				continue
+			}
+			for i, rv := range rRow {
+				p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | 0xff000000
+				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+			}
+		}
+		return nil
+	})
+}
+
+// storeDirectSYCC 将3或4分量8位sYCC瓦片样本（支持可选MCT与Alpha）通过L1块SIMD单趟融合写入RGBA/NRGBA缓冲
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, mct 是否启用分量变换, reversible 是否可逆RCT, workers 并发上限
+// 返回: error 错误信息
+func storeDirectSYCC(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha, mct, reversible bool, workers int) error {
+	s0, s1, s2 := samples[0], samples[1], samples[2]
+	if mct {
+		if s0.bounds != s1.bounds || s0.bounds != s2.bounds {
+			return FormatError("component transform dimensions")
+		}
+		if reversible {
+			if (s0.int32s != nil && (len(s0.int32s) != len(s1.int32s) || len(s0.int32s) != len(s2.int32s))) ||
+				(s0.integers != nil && (len(s0.integers) != len(s1.integers) || len(s0.integers) != len(s2.integers))) {
+				return FormatError("component transform dimensions")
+			}
+		} else if (s0.float32s != nil && (len(s0.float32s) != len(s1.float32s) || len(s0.float32s) != len(s2.float32s))) ||
+			(s0.floats != nil && (len(s0.floats) != len(s1.floats) || len(s0.floats) != len(s2.floats))) {
+			return FormatError("component transform dimensions")
+		}
+	}
+	bounds := s0.bounds.Intersect(target.grid)
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	srcStride := s0.bounds.Dx()
+	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	yMin := bounds.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	pure := !(mct && reversible && s0.integers != nil)
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, pure, func(wctx context.Context, start, end int) error {
+		var yBuf, cbBuf, crBuf, aBuf [1024]byte
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			srcRowOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
+			dstRowOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			for x := 0; x < width; x += len(yBuf) {
+				n := min(len(yBuf), width-x)
+				off := srcRowOff + x
+				if mct {
+					if reversible {
+						if s0.int32s != nil {
+							simdRCTStoreU8(yBuf[:n], cbBuf[:n], crBuf[:n], s0.int32s[off:off+n], s1.int32s[off:off+n], s2.int32s[off:off+n], -128, 127, 128)
+						} else {
+							p0, p1, p2 := s0.integers[off:off+n], s1.integers[off:off+n], s2.integers[off:off+n]
+							for i := range n {
+								a, b, c := p0[i], p1[i], p2[i]
+								if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
+									return FormatError("component transform arithmetic range")
+								}
+								g := a - ((b + c) >> 2)
+								yBuf[i] = clampSample8I64(c + g)
+								cbBuf[i] = clampSample8I64(g)
+								crBuf[i] = clampSample8I64(b + g)
+							}
+						}
+					} else if s0.float32s != nil {
+						simdICTStoreU8(yBuf[:n], cbBuf[:n], crBuf[:n], s0.float32s[off:off+n], s1.float32s[off:off+n], s2.float32s[off:off+n], 0, 255, 128, 0, 0)
+					} else {
+						p0, p1, p2 := s0.floats[off:off+n], s1.floats[off:off+n], s2.floats[off:off+n]
+						for i := range n {
+							a, b, c := p0[i], p1[i], p2[i]
+							yBuf[i] = clampSample8F64(a + 1.402*c)
+							cbBuf[i] = clampSample8F64(a - 0.34413*b - 0.71414*c)
+							crBuf[i] = clampSample8F64(a + 1.772*b)
+						}
+					}
+				} else {
+					sampleToU8Chunk(yBuf[:n], s0, off, n)
+					sampleToU8Chunk(cbBuf[:n], s1, off, n)
+					sampleToU8Chunk(crBuf[:n], s2, off, n)
+				}
+				if hasAlpha {
+					sampleToU8Chunk(aBuf[:n], samples[3], off, n)
+					simdSYCC444ToRGBA(target.pix[dstRowOff+x*4:dstRowOff+(x+n)*4], yBuf[:n], cbBuf[:n], crBuf[:n], aBuf[:n])
+				} else {
+					simdSYCC444ToRGBAOpaque(target.pix[dstRowOff+x*4:dstRowOff+(x+n)*4], yBuf[:n], cbBuf[:n], crBuf[:n])
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// convertDirectSYCCInPlace 对目标缓冲中已就位的8位sYCC瓦片区域就地执行Q16定点sYCC到sRGB转换，保留Alpha字节
+// 入参: ctx 上下文, pool 可复用工作池, target 直写目标, bounds 瓦片有效区域, workers 并发上限
+// 返回: error 错误信息
+func convertDirectSYCCInPlace(ctx context.Context, pool *waveletPool, target *directDisplayTarget, bounds image.Rectangle, workers int) error {
+	if bounds.Empty() {
+		return ctx.Err()
+	}
+	width, height := bounds.Dx(), bounds.Dy()
+	dstBaseX := bounds.Min.X - target.grid.Min.X
+	dstBaseY := bounds.Min.Y - target.grid.Min.Y
+	minRows := max(16, colorParallelSamples/max(1, width))
+	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
+		for dy := start; dy < end; dy++ {
+			if (dy-start)&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
+			simdSYCCRGBAInPlace(target.pix[dstOff : dstOff+width*4])
+		}
+		return nil
+	})
+}
+
+// makeSRGBTransferTables 构造三段线性插值查表，全区间插值误差低于srgbLUTErrBound
+// 返回: srgbTransferTables 分段查表
+func makeSRGBTransferTables() srgbTransferTables {
+	var t srgbTransferTables
+	for i := range t.seg1 {
+		x := srgbLinearCut + (srgbSeg1End-srgbLinearCut)*float64(i)/float64(srgbSeg1Steps)
+		t.seg1[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	for i := range t.seg2 {
+		x := srgbSeg1End + (srgbSeg2End-srgbSeg1End)*float64(i)/float64(srgbSeg2Steps)
+		t.seg2[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	for i := range t.seg3 {
+		x := srgbSeg2End + (1.0-srgbSeg2End)*float64(i)/float64(srgbSeg3Steps)
+		t.seg3[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
+	}
+	t.seg3[srgbSeg3Steps] = 1.0
+	return t
+}
+
+// readRestrictedICC 按ISO15076-1解析矩阵或灰度ICC配置，支持输入、显示及颜色空间类并允许附带多维查找表标签
+// 入参: ctx 上下文, profile ICC配置
+// 返回: iccTransform 颜色转换参数, error 错误信息
+func readRestrictedICC(ctx context.Context, profile []byte) (iccTransform, error) {
+	var result iccTransform
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if len(profile) < 132 || uint64(binary.BigEndian.Uint32(profile)) != uint64(len(profile)) || string(profile[36:40]) != "acsp" {
+		return result, FormatError("ICC profile header")
+	}
+	if profile[8] != 2 && profile[8] != 4 {
+		return result, UnsupportedError("ICC profile version")
+	}
+	if class := string(profile[12:16]); class != "scnr" && class != "mntr" && class != "spac" {
+		return result, UnsupportedError("JP2 requires an ICC input, display or colorspace profile")
+	}
+	if string(profile[20:24]) != "XYZ " {
+		return result, UnsupportedError("JP2 requires an ICC XYZ connection space")
+	}
+	switch string(profile[16:20]) {
+	case "GRAY":
+		result.count = 1
+	case "RGB ":
+		result.count = 3
+	default:
+		return result, UnsupportedError("JP2 requires an ICC gray or matrix RGB profile")
+	}
+	tags := [7]iccTag{{name: "kTRC"}, {name: "rTRC"}, {name: "gTRC"}, {name: "bTRC"}, {name: "rXYZ"}, {name: "gXYZ"}, {name: "bXYZ"}}
+	count := uint64(binary.BigEndian.Uint32(profile[128:132]))
+	start := uint64(132) + 12*count
+	if start > uint64(len(profile)) {
+		return result, FormatError("ICC tag table length")
+	}
+	hasLUT := false
+	for pos := 132; uint64(pos) < start; pos += 12 {
+		if (pos-132)%12288 == 0 {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+		}
+		name := string(profile[pos : pos+4])
+		offset := uint64(binary.BigEndian.Uint32(profile[pos+4 : pos+8]))
+		size := uint64(binary.BigEndian.Uint32(profile[pos+8 : pos+12]))
+		if offset < start || offset&3 != 0 || size < 8 || offset+size > uint64(len(profile)) {
+			return result, FormatError("ICC tag extent")
+		}
+		if (name[:3] == "A2B" || name[:3] == "D2B") && name[3] >= '0' && name[3] <= '3' {
+			hasLUT = true
+		}
+		for i := range tags {
+			if name == tags[i].name {
+				if tags[i].data != nil {
+					return result, FormatError("duplicate ICC transform tag")
+				}
+				tags[i].data = profile[offset : offset+size]
+			}
+		}
+	}
+	if result.count == 1 {
+		if tags[0].data == nil && hasLUT {
+			return result, UnsupportedError("ICC profile requires multidimensional transform")
+		}
+		curve, err := readICCCurve(ctx, tags[0].data, profile[8])
+		result.curves[0] = curve
+		return result, err
+	}
+	if hasLUT {
+		for i := 1; i < len(tags); i++ {
+			if tags[i].data == nil {
+				return result, UnsupportedError("ICC profile requires multidimensional transform")
+			}
+		}
+	}
+	for i := range result.count {
+		curve, err := readICCCurve(ctx, tags[1+i].data, profile[8])
+		if err != nil {
+			return result, err
+		}
+		result.curves[i] = curve
+		data := tags[4+i].data
+		if len(data) != 20 || string(data[:4]) != "XYZ " || binary.BigEndian.Uint32(data[4:8]) != 0 {
+			return result, FormatError("ICC colorant tag")
+		}
+		for row := range 3 {
+			for k := range 3 {
+				result.matrix[row][i] += iccDisplayMatrix[row][k] * iccFixed(data[8+4*k:])
+			}
+		}
+	}
+	return result, nil
+}
+
+// readICCCurve 读取恒等、幂函数、采样及参数曲线
+// 入参: ctx 上下文, data 标签数据, version ICC配置文件的主版本号
+// 返回: iccCurve 曲线, error 错误信息
+func readICCCurve(ctx context.Context, data []byte, version byte) (iccCurve, error) {
+	curve := iccCurve{param: [7]float64{1}}
+	if err := ctx.Err(); err != nil {
+		return curve, err
+	}
+	if len(data) < 12 || binary.BigEndian.Uint32(data[4:8]) != 0 {
+		return curve, FormatError("ICC tone curve tag")
+	}
+	switch string(data[:4]) {
+	case "curv":
+		count := uint64(binary.BigEndian.Uint32(data[8:12]))
+		if 12+count*2 != uint64(len(data)) {
+			return curve, FormatError("ICC sampled curve length")
+		}
+		if count == 1 {
+			curve.param[0] = float64(binary.BigEndian.Uint16(data[12:14])) / 256
+		} else if count > 1 {
+			curve.table = data[12:]
+			for i := 2; i < len(curve.table); i += 2 {
+				if i&8191 == 0 {
+					if err := ctx.Err(); err != nil {
+						return curve, err
+					}
+				}
+				if binary.BigEndian.Uint16(curve.table[i:]) < binary.BigEndian.Uint16(curve.table[i-2:]) {
+					return curve, FormatError("ICC tone curve is not increasing")
+				}
+			}
+		}
+	case "para":
+		if version != 4 {
+			return curve, FormatError("ICC parametric curve requires version 4")
+		}
+		curve.kind = binary.BigEndian.Uint16(data[8:10])
+		if curve.kind > 4 {
+			return curve, UnsupportedError("ICC parametric curve function")
+		}
+		count := [...]int{1, 3, 4, 5, 7}
+		if binary.BigEndian.Uint16(data[10:12]) != 0 || len(data) != 12+4*count[curve.kind] {
+			return curve, FormatError("ICC parametric curve length")
+		}
+		for i := range count[curve.kind] {
+			curve.param[i] = iccFixed(data[12+4*i:])
+		}
+	default:
+		return curve, UnsupportedError("ICC tone curve type")
+	}
+	if err := curve.validate(); err != nil {
+		return curve, err
+	}
+	return curve, nil
+}
+
+// iccFixed 读取ICC有符号15.16定点数
+// 入参: data 定点数数据
+// 返回: float64 数值
+func iccFixed(data []byte) float64 {
+	return float64(int32(binary.BigEndian.Uint32(data))) / 65536
+}
+
+// srgbTransferLUT 通过三段高精度线性插值计算sRGB传递函数近似值
+// 入参: value 位于(srgbLinearCut, 1)区间内的线性强度
+// 返回: float64 近似编码值
+func srgbTransferLUT(value float64) float64 {
+	if value < srgbSeg1End {
+		pos := (value - srgbLinearCut) * srgbSeg1Scale
+		idx := int(pos)
+		lo := srgbTables.seg1[idx]
+		return lo + (srgbTables.seg1[idx+1]-lo)*(pos-float64(idx))
+	}
+	if value < srgbSeg2End {
+		pos := (value - srgbSeg1End) * srgbSeg2Scale
+		idx := int(pos)
+		lo := srgbTables.seg2[idx]
+		return lo + (srgbTables.seg2[idx+1]-lo)*(pos-float64(idx))
+	}
+	pos := (value - srgbSeg2End) * srgbSeg3Scale
+	idx := int(pos)
+	lo := srgbTables.seg3[idx]
+	return lo + (srgbTables.seg3[idx+1]-lo)*(pos-float64(idx))
+}
+
+// srgbTransferQuant 使用分段查表加安全边界回退将线性强度量化到目标范围，与精确math.Pow保持0 LSB误差
+// 入参: value 线性强度, scale 目标满量程
+// 返回: int64 量化整数值
+func srgbTransferQuant(value, scale float64) int64 {
+	if value <= 0 || scale <= 0 {
+		return 0
+	}
+	if value >= 1 {
+		return int64(math.Floor(scale + 0.5))
+	}
+	if value <= srgbLinearCut {
+		return int64(math.Floor(12.92*value*scale + 0.5))
+	}
+	scaled := srgbTransferLUT(value) * scale
+	q := math.Floor(scaled + 0.5)
+	diff := scaled - q
+	safe := 0.5 - srgbLUTErrBound*scale
+	if diff < safe && diff > -safe {
+		return int64(q)
+	}
+	return int64(math.Floor((1.055*math.Pow(value, 1/2.4)-0.055)*scale + 0.5))
+}
+
+// makeICCDisplayMatrix 通过Bradford色适应计算D50白点下XYZ到线性sRGB的转换矩阵
+// 返回: [3][3]float64 XYZ到线性sRGB的转换矩阵
+func makeICCDisplayMatrix() [3][3]float64 {
+	primaries := [3][3]float64{{0.64 / 0.33, 0.30 / 0.60, 0.15 / 0.06}, {1, 1, 1}, {0.03 / 0.33, 0.10 / 0.60, 0.79 / 0.06}}
+	d65 := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
+	d50 := [3]float64{0.9642, 1, 0.8249}
+	inverse := invertICCMatrix(primaries)
+	for col := range 3 {
+		var scale float64
+		for k := range 3 {
+			scale += inverse[col][k] * d65[k]
+		}
+		for row := range 3 {
+			primaries[row][col] *= scale
+		}
+	}
+	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
+	inverse = invertICCMatrix(bradford)
+	for row := range 3 {
+		var source, target float64
+		for k := range 3 {
+			source += bradford[row][k] * d50[k]
+			target += bradford[row][k] * d65[k]
+		}
+		for k := range 3 {
+			bradford[row][k] *= target / source
+		}
+	}
+	return multiplyICCMatrix(invertICCMatrix(primaries), multiplyICCMatrix(inverse, bradford))
+}
+
+// multiplyICCMatrix 计算三阶矩阵乘积
+// 入参: a 左矩阵, b 右矩阵
+// 返回: [3][3]float64 乘积
+func multiplyICCMatrix(a, b [3][3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			for k := range 3 {
+				result[row][col] += a[row][k] * b[k][col]
+			}
+		}
+	}
+	return result
+}
+
+// invertICCMatrix 求可逆三阶矩阵的逆矩阵
+// 入参: m 可逆矩阵
+// 返回: [3][3]float64 逆矩阵
+func invertICCMatrix(m [3][3]float64) [3][3]float64 {
+	var result [3][3]float64
+	for row := range 3 {
+		for col := range 3 {
+			result[col][row] = m[(row+1)%3][(col+1)%3]*m[(row+2)%3][(col+2)%3] - m[(row+1)%3][(col+2)%3]*m[(row+2)%3][(col+1)%3]
+		}
+	}
+	determinant := m[0][0]*result[0][0] + m[0][1]*result[1][0] + m[0][2]*result[2][0]
+	for row := range 3 {
+		for col := range 3 {
+			result[row][col] /= determinant
+		}
+	}
+	return result
+}
+
+// Image 将原始分量转换为标准图像，输出原点为零，不修改原图
+// 显示通道最高支持16位精度，更高精度须通过Component读取原始样本
+// 资源限制仅用于输出图像和转换缓存，不包含原图内存
+// 入参: ctx 上下文, limits 输出及转换缓存的资源限制
+// 返回: image.Image 图像副本, error 错误信息
+func (r *Raster) Image(ctx context.Context, limits Limits) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil raster")
+	}
+	if err := validateInfo(r.info); err != nil {
+		return nil, err
+	}
+	limits = limits.normalized()
+	metadata := displayMetadataMemory
+	if len(r.info.ICCProfile) != 0 {
+		metadata += iccTransformMemory
+	}
+	if _, err := checkTotal("display memory", 0, metadata, limits.MaxMemoryBytes); err != nil {
+		return nil, err
+	}
+	info := r.info
+	info.Bounds = r.extent
+	plan, err := makeDisplayPlan(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	plan.grid = displayGrid(r.info.Bounds, plan.step)
+	return renderRasterImage(ctx, r, plan, limits)
+}
+
+// memory 检查输出尺寸并计算图像及转换参数的内存用量，不含可选查找表
+// 入参: limits 资源限制
+// 返回: uint64 内存字节数, error 错误信息
+func (p displayPlan) memory(limits Limits) (uint64, error) {
+	pixels, err := checkedProduct("display samples", uint64(p.grid.Dx()), uint64(p.grid.Dy()), limits.MaxSamples)
+	if err != nil {
+		return 0, err
+	}
+	memory, err := checkedProduct("display memory", pixels, uint64(p.bytesPerPixel), min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
+	if err != nil {
+		return 0, err
+	}
+	metadata := displayMetadataMemory
+	if p.icc != nil {
+		metadata += iccTransformMemory
+	}
+	return checkTotal("display memory", memory, metadata, limits.MaxMemoryBytes)
 }
 
 // supportBounds 返回覆盖所有分量存储范围的参考网格区域
@@ -1801,7 +2886,7 @@ func (d *Decoder) estimateTileMemory(index int) uint64 {
 }
 
 // decodeSupportingTiles 解码目标区域及显示所需相邻样本所在的瓦片，多独立瓦片自动启用瓦片级并行
-// 入参: ctx Context, result 目标图像, limits 可用资源限制, skip 已重建瓦片索引，负值表示不跳过
+// 入参: ctx 上下文, result 目标图像, limits 可用资源限制, skip 已重建瓦片索引，负值表示不跳过
 // 返回: error 错误信息
 func (d *Decoder) decodeSupportingTiles(ctx context.Context, result *Raster, limits Limits, skip int) error {
 	area := d.index.tileRange(result.supportBounds(), d.options.Reduce)
@@ -1861,7 +2946,7 @@ func (d *Decoder) decodeSupportingTiles(ctx context.Context, result *Raster, lim
 }
 
 // decodeTilesParallel 无锁并发解码互不重叠的独立瓦片，均分预算不足时对未完成瓦片串行回退
-// 入参: ctx Context, tiles 待解码瓦片索引列表, result 目标图像, limits 总可用资源限制, tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发上限
+// 入参: ctx 上下文, tiles 待解码瓦片索引列表, result 目标图像, limits 总可用资源限制, tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发上限
 // 返回: error 错误信息
 func (d *Decoder) decodeTilesParallel(ctx context.Context, tiles []int, result *Raster, limits Limits, tileWorkers, innerWorkers int) error {
 	cacheMem := d.tileCacheMemory()
@@ -1969,41 +3054,8 @@ func (d *Decoder) decodeTilesParallel(ctx context.Context, tiles []int, result *
 	return nil
 }
 
-// canDirectDisplay 判断图像显示计划是否满足Direct-to-Image融合输出条件
-// 入参: info 降分辨率后的图像信息, plan 显示参数
-// 返回: bool 是否可直接按瓦片写入目标标准图像
-func canDirectDisplay(info Info, plan displayPlan) bool {
-	if plan.wide || plan.icc != nil || plan.step != 1 || len(info.Mapping) != 0 || len(info.Palette) != 0 {
-		return false
-	}
-	if plan.space != ColorGray && plan.space != ColorSRGB && (plan.space != ColorSYCC || plan.premultiplied) {
-		return false
-	}
-	expected := plan.count
-	if plan.alpha >= 0 {
-		expected++
-	}
-	if len(info.Components) != expected {
-		return false
-	}
-	for i := range plan.count {
-		if plan.colors[i] != i {
-			return false
-		}
-	}
-	if plan.alpha >= 0 && plan.alpha != plan.count {
-		return false
-	}
-	for _, c := range info.Components {
-		if c.Precision != 8 || c.Signed || c.XStep != 1 || c.YStep != 1 || c.XOffset != 0 || c.YOffset != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // decodeDirectDisplay 跳过中间整图Raster分配，将各瓦片解码结果直接融合写入标准图像，调用前须持有解码器锁
-// 入参: ctx Context, plan 显示参数
+// 入参: ctx 上下文, plan 显示参数
 // 返回: image.Image 标准图像, error 错误信息
 func (d *Decoder) decodeDirectDisplay(ctx context.Context, plan displayPlan) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -2068,7 +3120,7 @@ func (d *Decoder) decodeDirectDisplay(ctx context.Context, plan displayPlan) (im
 }
 
 // decodeTilesDirectParallel 无锁并发解码互不重叠瓦片并直接融合写入标准图像，均分预算不足时串行回退
-// 入参: ctx Context, tiles 瓦片索引列表, target 直写图像目标, limits 总可用预算, tileWorkers 瓦片并发数, innerWorkers 单瓦片内并发上限
+// 入参: ctx 上下文, tiles 瓦片索引列表, target 直写图像目标, limits 总可用预算, tileWorkers 瓦片并发数, innerWorkers 单瓦片内并发上限
 // 返回: error 错误信息
 func (d *Decoder) decodeTilesDirectParallel(ctx context.Context, tiles []int, target *directDisplayTarget, limits Limits, tileWorkers, innerWorkers int) error {
 	tileLimits := limits
@@ -2168,7 +3220,7 @@ func (d *Decoder) decodeTilesDirectParallel(ctx context.Context, tiles []int, ta
 }
 
 // decodeTileDirectWorkers 按指定并发上限和工作池解码单个瓦片并直接融合写入标准图像
-// 入参: ctx Context, tile 瓦片索引, target 直写图像目标, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用工作池
+// 入参: ctx 上下文, tile 瓦片索引, target 直写图像目标, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用工作池
 // 返回: error 错误信息
 func (d *Decoder) decodeTileDirectWorkers(ctx context.Context, tile int, target *directDisplayTarget, limits Limits, workers int, pool *waveletPool) error {
 	prepared, err := d.prepareTile(ctx, tile, target.grid, limits)
@@ -2183,7 +3235,7 @@ func (d *Decoder) decodeTileDirectWorkers(ctx context.Context, tile int, target 
 }
 
 // reconstructTileDirectWorkers 合并同瓦片多分量并发重建并单趟融合直出标准图像像素缓冲，消除中间Raster与全图色彩回写
-// 入参: ctx Context, tile 瓦片解码状态, target 直写图像目标, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用工作池
+// 入参: ctx 上下文, tile 瓦片解码状态, target 直写图像目标, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用工作池
 // 返回: error 错误信息
 func (d *Decoder) reconstructTileDirectWorkers(ctx context.Context, tile *tileDecoding, target *directDisplayTarget, limits Limits, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
@@ -2300,820 +3352,6 @@ func (d *Decoder) reconstructTileDirectWorkers(ctx context.Context, tile *tileDe
 		return convertDirectSYCCInPlace(ctx, pool, target, tileArea, workers)
 	}
 	return nil
-}
-
-// sameSampleKind 判断多分量样本缓冲是否具有相同的边界与底层元素类型
-// 入参: samples 瓦片样本切片
-// 返回: bool 是否同构可单趟打包
-func sameSampleKind(samples []tileSamples) bool {
-	if len(samples) < 2 {
-		return true
-	}
-	b0 := samples[0].bounds
-	i32 := samples[0].int32s != nil
-	f32 := samples[0].float32s != nil
-	i64 := samples[0].integers != nil
-	f64 := samples[0].floats != nil
-	for i := 1; i < len(samples); i++ {
-		if samples[i].bounds != b0 || (samples[i].int32s != nil) != i32 || (samples[i].float32s != nil) != f32 || (samples[i].integers != nil) != i64 || (samples[i].floats != nil) != f64 {
-			return false
-		}
-	}
-	return true
-}
-
-// storeDirectGrayAlpha 将8位带透明灰度图像的亮度与透明两分量单趟融合写入RGBA/NRGBA缓冲
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, graySrc 灰度样本, alphaSrc 透明样本, workers 并发上限
-// 返回: error 错误信息
-func storeDirectGrayAlpha(ctx context.Context, pool *waveletPool, target *directDisplayTarget, graySrc, alphaSrc tileSamples, workers int) error {
-	bounds := graySrc.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	gStride, aStride := graySrc.bounds.Dx(), alphaSrc.bounds.Dx()
-	gxShift := bounds.Min.X - graySrc.bounds.Min.X
-	axShift := bounds.Min.X - alphaSrc.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		var gBuf, aBuf [1024]byte
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			y := yMin + dy
-			gRowOff := (y-graySrc.bounds.Min.Y)*gStride + gxShift
-			aRowOff := (y-alphaSrc.bounds.Min.Y)*aStride + axShift
-			dstRowOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			for x := 0; x < width; x += len(gBuf) {
-				n := min(len(gBuf), width-x)
-				sampleToU8Chunk(gBuf[:n], graySrc, gRowOff+x, n)
-				sampleToU8Chunk(aBuf[:n], alphaSrc, aRowOff+x, n)
-				out := target.pix[dstRowOff+x*4 : dstRowOff+(x+n)*4]
-				_ = out[n*4-1]
-				i := 0
-				for ; i+2 <= n; i += 2 {
-					p0 := uint64(gBuf[i])*0x00010101 | uint64(aBuf[i])<<24
-					p1 := uint64(gBuf[i+1])*0x00010101 | uint64(aBuf[i+1])<<24
-					binary.LittleEndian.PutUint64(out[i*4:], p0|p1<<32)
-				}
-				if i < n {
-					binary.LittleEndian.PutUint32(out[i*4:], uint32(gBuf[i])*0x00010101|uint32(aBuf[i])<<24)
-				}
-			}
-		}
-		return nil
-	})
-}
-
-// sampleToU8Chunk 将单分量样本行片段裁剪偏移转换为8位无符号字节块
-// 入参: dst 目标字节切片, src 分量样本, off 起始样本偏移, n 转换元素数
-func sampleToU8Chunk(dst []byte, src tileSamples, off, n int) {
-	if src.int32s != nil {
-		simdStoreComponentI32ToU8(dst, src.int32s[off:off+n], -128, 127, 128)
-		return
-	}
-	if src.float32s != nil {
-		simdStoreComponentF32ToU8(dst, src.float32s[off:off+n], 0, 255, 128, 0, 0)
-		return
-	}
-	if src.integers != nil {
-		s := src.integers[off : off+n]
-		_ = dst[n-1]
-		for i, v := range s {
-			dst[i] = clampSample8I64(v)
-		}
-		return
-	}
-	s := src.floats[off : off+n]
-	_ = dst[n-1]
-	for i, v := range s {
-		dst[i] = clampSample8F64(v)
-	}
-}
-
-// clampSample8I32 将8位无符号偏置int32样本恢复直流偏移并裁剪为字节
-// 入参: v 样本值
-// 返回: byte 8位像素值
-func clampSample8I32(v int32) byte {
-	v += 128
-	if v <= 0 {
-		return 0
-	}
-	if v >= 255 {
-		return 255
-	}
-	return byte(v)
-}
-
-// clampSample8I64 将8位无符号偏置int64样本恢复直流偏移并裁剪为字节
-// 入参: v 样本值
-// 返回: byte 8位像素值
-func clampSample8I64(v int64) byte {
-	v += 128
-	if v <= 0 {
-		return 0
-	}
-	if v >= 255 {
-		return 255
-	}
-	return byte(v)
-}
-
-// clampSample8F32 将8位无符号偏置float32样本恢复直流偏移、裁剪并四舍五入为字节
-// 入参: v 样本值
-// 返回: byte 8位像素值
-func clampSample8F32(v float32) byte {
-	val := v + 128
-	if val <= 0 {
-		return 0
-	}
-	if val >= 255 {
-		return 255
-	}
-	return byte(int32(val + 0.5))
-}
-
-// clampSample8F64 将8位无符号偏置float64样本恢复直流偏移、裁剪并四舍五入为字节
-// 入参: v 样本值
-// 返回: byte 8位像素值
-func clampSample8F64(v float64) byte {
-	val := v + 128
-	if val <= 0 {
-		return 0
-	}
-	if val >= 255 {
-		return 255
-	}
-	return byte(int64(val + 0.5))
-}
-
-// storeDirectGray 将8位灰度瓦片样本直接融合写入*image.Gray像素缓冲
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, source 瓦片样本, workers 并发上限
-// 返回: error 错误信息
-func storeDirectGray(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, workers int) error {
-	bounds := source.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := source.bounds.Dx()
-	xShiftSrc := bounds.Min.X - source.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX
-			dstRow := target.pix[dstOff : dstOff+width]
-			_ = dstRow[width-1]
-			if source.int32s != nil {
-				simdStoreComponentI32ToU8(dstRow, source.int32s[srcOff:srcOff+width], -128, 127, 128)
-			} else if source.float32s != nil {
-				simdStoreComponentF32ToU8(dstRow, source.float32s[srcOff:srcOff+width], 0, 255, 128, 0, 0)
-			} else if source.integers != nil {
-				srcRow := source.integers[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					dstRow[i] = clampSample8I64(v)
-				}
-			} else {
-				srcRow := source.floats[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					dstRow[i] = clampSample8F64(v)
-				}
-			}
-		}
-		return nil
-	})
-}
-
-// storeDirectGrayAlphaColor 将8位带透明灰度图像的亮度分量直接写入RGBA/NRGBA缓冲的RGB三字节
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, source 瓦片样本, workers 并发上限
-// 返回: error 错误信息
-func storeDirectGrayAlphaColor(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, workers int) error {
-	bounds := source.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := source.bounds.Dx()
-	xShiftSrc := bounds.Min.X - source.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			dstRow := target.pix[dstOff : dstOff+width*4]
-			_ = dstRow[width*4-1]
-			if source.int32s != nil {
-				srcRow := source.int32s[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8I32(v))*0x00010101)
-				}
-			} else if source.float32s != nil {
-				srcRow := source.float32s[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8F32(v))*0x00010101)
-				}
-			} else if source.integers != nil {
-				srcRow := source.integers[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8I64(v))*0x00010101)
-				}
-			} else {
-				srcRow := source.floats[srcOff : srcOff+width]
-				for i, v := range srcRow {
-					binary.LittleEndian.PutUint32(dstRow[i*4:], uint32(clampSample8F64(v))*0x00010101)
-				}
-			}
-		}
-		return nil
-	})
-}
-
-// storeDirectChannel 将单个8位瓦片分量写入RGBA/NRGBA缓冲的指定通道，可选同时填充不透明Alpha
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, source 瓦片样本, channel 通道字节偏移, fillOpaque 是否同时置A为255, workers 并发上限
-// 返回: error 错误信息
-func storeDirectChannel(ctx context.Context, pool *waveletPool, target *directDisplayTarget, source tileSamples, channel int, fillOpaque bool, workers int) error {
-	bounds := source.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := source.bounds.Dx()
-	xShiftSrc := bounds.Min.X - source.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcOff := (yMin+dy-source.bounds.Min.Y)*srcStride + xShiftSrc
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			dstRow := target.pix[dstOff : dstOff+width*4]
-			_ = dstRow[width*4-1]
-			if source.int32s != nil {
-				srcRow := source.int32s[srcOff : srcOff+width]
-				if fillOpaque {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8I32(v)
-						dstRow[i*4+3] = 0xff
-					}
-				} else {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8I32(v)
-					}
-				}
-			} else if source.float32s != nil {
-				srcRow := source.float32s[srcOff : srcOff+width]
-				if fillOpaque {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8F32(v)
-						dstRow[i*4+3] = 0xff
-					}
-				} else {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8F32(v)
-					}
-				}
-			} else if source.integers != nil {
-				srcRow := source.integers[srcOff : srcOff+width]
-				if fillOpaque {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8I64(v)
-						dstRow[i*4+3] = 0xff
-					}
-				} else {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8I64(v)
-					}
-				}
-			} else {
-				srcRow := source.floats[srcOff : srcOff+width]
-				if fillOpaque {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8F64(v)
-						dstRow[i*4+3] = 0xff
-					}
-				} else {
-					for i, v := range srcRow {
-						dstRow[i*4+channel] = clampSample8F64(v)
-					}
-				}
-			}
-		}
-		return nil
-	})
-}
-
-// storeDirectRGBAMCT 单趟融合执行RCT/ICT逆变换、裁剪与8位3/4分量RGBA/NRGBA打包直出，零中间回写
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, reversible 是否可逆RCT, workers 并发上限
-// 返回: error 错误信息
-func storeDirectRGBAMCT(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha, reversible bool, workers int) error {
-	s0, s1, s2 := samples[0], samples[1], samples[2]
-	if s0.bounds != s1.bounds || s0.bounds != s2.bounds {
-		return FormatError("component transform dimensions")
-	}
-	if reversible {
-		if (s0.int32s != nil && (len(s0.int32s) != len(s1.int32s) || len(s0.int32s) != len(s2.int32s))) ||
-			(s0.integers != nil && (len(s0.integers) != len(s1.integers) || len(s0.integers) != len(s2.integers))) {
-			return FormatError("component transform dimensions")
-		}
-	} else if (s0.float32s != nil && (len(s0.float32s) != len(s1.float32s) || len(s0.float32s) != len(s2.float32s))) ||
-		(s0.floats != nil && (len(s0.floats) != len(s1.floats) || len(s0.floats) != len(s2.floats))) {
-		return FormatError("component transform dimensions")
-	}
-	bounds := s0.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := s0.bounds.Dx()
-	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	pure := !(reversible && s0.integers != nil)
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, pure, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			dstRow := target.pix[dstOff : dstOff+width*4]
-			if reversible {
-				if s0.int32s != nil {
-					if hasAlpha {
-						simdRCTPackI32ToRGBA(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width], samples[3].int32s[srcOff:srcOff+width])
-					} else {
-						simdRCTPackI32ToRGBAOpaque(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width])
-					}
-					continue
-				}
-				_ = dstRow[width*4-1]
-				yRow := s0.integers[srcOff : srcOff+width]
-				cbRow := s1.integers[srcOff : srcOff+width]
-				crRow := s2.integers[srcOff : srcOff+width]
-				_ = cbRow[width-1]
-				_ = crRow[width-1]
-				if hasAlpha {
-					aRow := samples[3].integers[srcOff : srcOff+width]
-					_ = aRow[width-1]
-					for i, a := range yRow {
-						b, c := cbRow[i], crRow[i]
-						if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
-							return FormatError("component transform arithmetic range")
-						}
-						g := a - ((b + c) >> 2)
-						p := uint32(clampSample8I64(c+g)) | uint32(clampSample8I64(g))<<8 | uint32(clampSample8I64(b+g))<<16 | uint32(clampSample8I64(aRow[i]))<<24
-						binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-					}
-					continue
-				}
-				for i, a := range yRow {
-					b, c := cbRow[i], crRow[i]
-					if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
-						return FormatError("component transform arithmetic range")
-					}
-					g := a - ((b + c) >> 2)
-					p := uint32(clampSample8I64(c+g)) | uint32(clampSample8I64(g))<<8 | uint32(clampSample8I64(b+g))<<16 | 0xff000000
-					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-				}
-				continue
-			}
-			if s0.float32s != nil {
-				if hasAlpha {
-					simdICTPackF32ToRGBA(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width], samples[3].float32s[srcOff:srcOff+width])
-				} else {
-					simdICTPackF32ToRGBAOpaque(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width])
-				}
-				continue
-			}
-			_ = dstRow[width*4-1]
-			yRow := s0.floats[srcOff : srcOff+width]
-			cbRow := s1.floats[srcOff : srcOff+width]
-			crRow := s2.floats[srcOff : srcOff+width]
-			_ = cbRow[width-1]
-			_ = crRow[width-1]
-			if hasAlpha {
-				aRow := samples[3].floats[srcOff : srcOff+width]
-				_ = aRow[width-1]
-				for i, a := range yRow {
-					b, c := cbRow[i], crRow[i]
-					r := a + 1.402*c
-					g := a - 0.34413*b - 0.71414*c
-					bl := a + 1.772*b
-					p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | uint32(clampSample8F64(aRow[i]))<<24
-					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-				}
-				continue
-			}
-			for i, a := range yRow {
-				b, c := cbRow[i], crRow[i]
-				r := a + 1.402*c
-				g := a - 0.34413*b - 0.71414*c
-				bl := a + 1.772*b
-				p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | 0xff000000
-				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-			}
-		}
-		return nil
-	})
-}
-
-// storeDirectRGBA 将无分量变换的3或4分量8位sRGB瓦片样本通过SIMD单趟融合写入RGBA/NRGBA缓冲
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, workers 并发上限
-// 返回: error 错误信息
-func storeDirectRGBA(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha bool, workers int) error {
-	s0, s1, s2 := samples[0], samples[1], samples[2]
-	bounds := s0.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := s0.bounds.Dx()
-	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			dstRow := target.pix[dstOff : dstOff+width*4]
-			if s0.int32s != nil {
-				if hasAlpha {
-					simdPackRGBAI32ToRGBA(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width], samples[3].int32s[srcOff:srcOff+width])
-				} else {
-					simdPackRGBI32ToRGBAOpaque(dstRow, s0.int32s[srcOff:srcOff+width], s1.int32s[srcOff:srcOff+width], s2.int32s[srcOff:srcOff+width])
-				}
-				continue
-			}
-			if s0.float32s != nil {
-				if hasAlpha {
-					simdPackRGBAF32ToRGBA(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width], samples[3].float32s[srcOff:srcOff+width])
-				} else {
-					simdPackRGBF32ToRGBAOpaque(dstRow, s0.float32s[srcOff:srcOff+width], s1.float32s[srcOff:srcOff+width], s2.float32s[srcOff:srcOff+width])
-				}
-				continue
-			}
-			_ = dstRow[width*4-1]
-			if s0.integers != nil {
-				rRow := s0.integers[srcOff : srcOff+width]
-				gRow := s1.integers[srcOff : srcOff+width]
-				bRow := s2.integers[srcOff : srcOff+width]
-				_ = gRow[width-1]
-				_ = bRow[width-1]
-				if hasAlpha {
-					aRow := samples[3].integers[srcOff : srcOff+width]
-					_ = aRow[width-1]
-					for i, rv := range rRow {
-						p := uint32(clampSample8I64(rv)) | uint32(clampSample8I64(gRow[i]))<<8 | uint32(clampSample8I64(bRow[i]))<<16 | uint32(clampSample8I64(aRow[i]))<<24
-						binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-					}
-					continue
-				}
-				for i, rv := range rRow {
-					p := uint32(clampSample8I64(rv)) | uint32(clampSample8I64(gRow[i]))<<8 | uint32(clampSample8I64(bRow[i]))<<16 | 0xff000000
-					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-				}
-				continue
-			}
-			rRow := s0.floats[srcOff : srcOff+width]
-			gRow := s1.floats[srcOff : srcOff+width]
-			bRow := s2.floats[srcOff : srcOff+width]
-			_ = gRow[width-1]
-			_ = bRow[width-1]
-			if hasAlpha {
-				aRow := samples[3].floats[srcOff : srcOff+width]
-				_ = aRow[width-1]
-				for i, rv := range rRow {
-					p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | uint32(clampSample8F64(aRow[i]))<<24
-					binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-				}
-				continue
-			}
-			for i, rv := range rRow {
-				p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | 0xff000000
-				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-			}
-		}
-		return nil
-	})
-}
-
-// storeDirectSYCC 将3或4分量8位sYCC瓦片样本（支持可选MCT与Alpha）通过L1块SIMD单趟融合写入RGBA/NRGBA缓冲
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, samples 3或4分量瓦片样本, hasAlpha 是否含Alpha分量, mct 是否启用分量变换, reversible 是否可逆RCT, workers 并发上限
-// 返回: error 错误信息
-func storeDirectSYCC(ctx context.Context, pool *waveletPool, target *directDisplayTarget, samples []tileSamples, hasAlpha, mct, reversible bool, workers int) error {
-	s0, s1, s2 := samples[0], samples[1], samples[2]
-	if mct {
-		if s0.bounds != s1.bounds || s0.bounds != s2.bounds {
-			return FormatError("component transform dimensions")
-		}
-		if reversible {
-			if (s0.int32s != nil && (len(s0.int32s) != len(s1.int32s) || len(s0.int32s) != len(s2.int32s))) ||
-				(s0.integers != nil && (len(s0.integers) != len(s1.integers) || len(s0.integers) != len(s2.integers))) {
-				return FormatError("component transform dimensions")
-			}
-		} else if (s0.float32s != nil && (len(s0.float32s) != len(s1.float32s) || len(s0.float32s) != len(s2.float32s))) ||
-			(s0.floats != nil && (len(s0.floats) != len(s1.floats) || len(s0.floats) != len(s2.floats))) {
-			return FormatError("component transform dimensions")
-		}
-	}
-	bounds := s0.bounds.Intersect(target.grid)
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	srcStride := s0.bounds.Dx()
-	xShiftSrc := bounds.Min.X - s0.bounds.Min.X
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	yMin := bounds.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	pure := !(mct && reversible && s0.integers != nil)
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, pure, func(wctx context.Context, start, end int) error {
-		var yBuf, cbBuf, crBuf, aBuf [1024]byte
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			srcRowOff := (yMin+dy-s0.bounds.Min.Y)*srcStride + xShiftSrc
-			dstRowOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			for x := 0; x < width; x += len(yBuf) {
-				n := min(len(yBuf), width-x)
-				off := srcRowOff + x
-				if mct {
-					if reversible {
-						if s0.int32s != nil {
-							simdRCTStoreU8(yBuf[:n], cbBuf[:n], crBuf[:n], s0.int32s[off:off+n], s1.int32s[off:off+n], s2.int32s[off:off+n], -128, 127, 128)
-						} else {
-							p0, p1, p2 := s0.integers[off:off+n], s1.integers[off:off+n], s2.integers[off:off+n]
-							for i := range n {
-								a, b, c := p0[i], p1[i], p2[i]
-								if a < -1<<60 || a > 1<<60 || b < -1<<60 || b > 1<<60 || c < -1<<60 || c > 1<<60 {
-									return FormatError("component transform arithmetic range")
-								}
-								g := a - ((b + c) >> 2)
-								yBuf[i] = clampSample8I64(c + g)
-								cbBuf[i] = clampSample8I64(g)
-								crBuf[i] = clampSample8I64(b + g)
-							}
-						}
-					} else if s0.float32s != nil {
-						simdICTStoreU8(yBuf[:n], cbBuf[:n], crBuf[:n], s0.float32s[off:off+n], s1.float32s[off:off+n], s2.float32s[off:off+n], 0, 255, 128, 0, 0)
-					} else {
-						p0, p1, p2 := s0.floats[off:off+n], s1.floats[off:off+n], s2.floats[off:off+n]
-						for i := range n {
-							a, b, c := p0[i], p1[i], p2[i]
-							yBuf[i] = clampSample8F64(a + 1.402*c)
-							cbBuf[i] = clampSample8F64(a - 0.34413*b - 0.71414*c)
-							crBuf[i] = clampSample8F64(a + 1.772*b)
-						}
-					}
-				} else {
-					sampleToU8Chunk(yBuf[:n], s0, off, n)
-					sampleToU8Chunk(cbBuf[:n], s1, off, n)
-					sampleToU8Chunk(crBuf[:n], s2, off, n)
-				}
-				if hasAlpha {
-					sampleToU8Chunk(aBuf[:n], samples[3], off, n)
-					simdSYCC444ToRGBA(target.pix[dstRowOff+x*4:dstRowOff+(x+n)*4], yBuf[:n], cbBuf[:n], crBuf[:n], aBuf[:n])
-				} else {
-					simdSYCC444ToRGBAOpaque(target.pix[dstRowOff+x*4:dstRowOff+(x+n)*4], yBuf[:n], cbBuf[:n], crBuf[:n])
-				}
-			}
-		}
-		return nil
-	})
-}
-
-// convertDirectSYCCInPlace 对目标缓冲中已就位的8位sYCC瓦片区域就地执行Q16定点sYCC到sRGB转换，保留Alpha字节
-// 入参: ctx Context, pool 可复用工作池, target 直写目标, bounds 瓦片有效区域, workers 并发上限
-// 返回: error 错误信息
-func convertDirectSYCCInPlace(ctx context.Context, pool *waveletPool, target *directDisplayTarget, bounds image.Rectangle, workers int) error {
-	if bounds.Empty() {
-		return ctx.Err()
-	}
-	width, height := bounds.Dx(), bounds.Dy()
-	dstBaseX := bounds.Min.X - target.grid.Min.X
-	dstBaseY := bounds.Min.Y - target.grid.Min.Y
-	minRows := max(16, colorParallelSamples/max(1, width))
-	return runStripeWorkersWithPool(ctx, pool, workers, height, minRows, true, func(wctx context.Context, start, end int) error {
-		for dy := start; dy < end; dy++ {
-			if (dy-start)&31 == 0 {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-			}
-			dstOff := (dstBaseY+dy)*target.stride + dstBaseX*4
-			simdSYCCRGBAInPlace(target.pix[dstOff : dstOff+width*4])
-		}
-		return nil
-	})
-}
-
-// makeSRGBTransferTables 构造三段线性插值查表，全区间插值误差低于srgbLUTErrBound
-// 返回: srgbTransferTables 分段查表
-func makeSRGBTransferTables() srgbTransferTables {
-	var t srgbTransferTables
-	for i := range t.seg1 {
-		x := srgbLinearCut + (srgbSeg1End-srgbLinearCut)*float64(i)/float64(srgbSeg1Steps)
-		t.seg1[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
-	}
-	for i := range t.seg2 {
-		x := srgbSeg1End + (srgbSeg2End-srgbSeg1End)*float64(i)/float64(srgbSeg2Steps)
-		t.seg2[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
-	}
-	for i := range t.seg3 {
-		x := srgbSeg2End + (1.0-srgbSeg2End)*float64(i)/float64(srgbSeg3Steps)
-		t.seg3[i] = 1.055*math.Pow(x, 1/2.4) - 0.055
-	}
-	t.seg3[srgbSeg3Steps] = 1.0
-	return t
-}
-
-// readRestrictedICC 按ISO15076-1解析矩阵或灰度ICC配置，引用原始数据
-// 入参: ctx 上下文, profile ICC配置
-// 返回: iccTransform 颜色转换参数, error 错误信息
-func readRestrictedICC(ctx context.Context, profile []byte) (iccTransform, error) {
-	var result iccTransform
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if len(profile) < 132 || uint64(binary.BigEndian.Uint32(profile)) != uint64(len(profile)) || string(profile[36:40]) != "acsp" {
-		return result, FormatError("ICC profile header")
-	}
-	if profile[8] != 2 && profile[8] != 4 {
-		return result, UnsupportedError("ICC profile version")
-	}
-	if class := string(profile[12:16]); class != "scnr" && class != "mntr" {
-		return result, UnsupportedError("JP2 requires an ICC input or display profile")
-	}
-	if string(profile[20:24]) != "XYZ " {
-		return result, UnsupportedError("JP2 requires an ICC XYZ connection space")
-	}
-	switch string(profile[16:20]) {
-	case "GRAY":
-		result.count = 1
-	case "RGB ":
-		result.count = 3
-	default:
-		return result, UnsupportedError("JP2 requires an ICC gray or matrix RGB profile")
-	}
-	tags := [7]iccTag{{name: "kTRC"}, {name: "rTRC"}, {name: "gTRC"}, {name: "bTRC"}, {name: "rXYZ"}, {name: "gXYZ"}, {name: "bXYZ"}}
-	count := uint64(binary.BigEndian.Uint32(profile[128:132]))
-	start := uint64(132) + 12*count
-	if start > uint64(len(profile)) {
-		return result, FormatError("ICC tag table length")
-	}
-	for pos := 132; uint64(pos) < start; pos += 12 {
-		if (pos-132)%12288 == 0 {
-			if err := ctx.Err(); err != nil {
-				return result, err
-			}
-		}
-		name := string(profile[pos : pos+4])
-		offset := uint64(binary.BigEndian.Uint32(profile[pos+4 : pos+8]))
-		size := uint64(binary.BigEndian.Uint32(profile[pos+8 : pos+12]))
-		if offset < start || offset&3 != 0 || size < 8 || offset+size > uint64(len(profile)) {
-			return result, FormatError("ICC tag extent")
-		}
-		if (name[:3] == "A2B" || name[:3] == "D2B") && name[3] >= '0' && name[3] <= '3' {
-			return result, UnsupportedError("JP2 restricted ICC excludes multidimensional transforms")
-		}
-		for i := range tags {
-			if name == tags[i].name {
-				if tags[i].data != nil {
-					return result, FormatError("duplicate ICC transform tag")
-				}
-				tags[i].data = profile[offset : offset+size]
-			}
-		}
-	}
-	if result.count == 1 {
-		curve, err := readICCCurve(ctx, tags[0].data, profile[8])
-		result.curves[0] = curve
-		return result, err
-	}
-	for i := range result.count {
-		curve, err := readICCCurve(ctx, tags[1+i].data, profile[8])
-		if err != nil {
-			return result, err
-		}
-		result.curves[i] = curve
-		data := tags[4+i].data
-		if len(data) != 20 || string(data[:4]) != "XYZ " || binary.BigEndian.Uint32(data[4:8]) != 0 {
-			return result, FormatError("ICC colorant tag")
-		}
-		for row := range 3 {
-			for k := range 3 {
-				result.matrix[row][i] += iccDisplayMatrix[row][k] * iccFixed(data[8+4*k:])
-			}
-		}
-	}
-	return result, nil
-}
-
-// readICCCurve 读取恒等、幂函数、采样及参数曲线
-// 入参: ctx 上下文, data 标签数据, version ICC配置文件的主版本号
-// 返回: iccCurve 曲线, error 错误信息
-func readICCCurve(ctx context.Context, data []byte, version byte) (iccCurve, error) {
-	curve := iccCurve{param: [7]float64{1}}
-	if err := ctx.Err(); err != nil {
-		return curve, err
-	}
-	if len(data) < 12 || binary.BigEndian.Uint32(data[4:8]) != 0 {
-		return curve, FormatError("ICC tone curve tag")
-	}
-	switch string(data[:4]) {
-	case "curv":
-		count := uint64(binary.BigEndian.Uint32(data[8:12]))
-		if 12+count*2 != uint64(len(data)) {
-			return curve, FormatError("ICC sampled curve length")
-		}
-		if count == 1 {
-			curve.param[0] = float64(binary.BigEndian.Uint16(data[12:14])) / 256
-		} else if count > 1 {
-			curve.table = data[12:]
-			for i := 2; i < len(curve.table); i += 2 {
-				if i&8191 == 0 {
-					if err := ctx.Err(); err != nil {
-						return curve, err
-					}
-				}
-				if binary.BigEndian.Uint16(curve.table[i:]) < binary.BigEndian.Uint16(curve.table[i-2:]) {
-					return curve, FormatError("ICC tone curve is not increasing")
-				}
-			}
-		}
-	case "para":
-		if version != 4 {
-			return curve, FormatError("ICC parametric curve requires version 4")
-		}
-		curve.kind = binary.BigEndian.Uint16(data[8:10])
-		if curve.kind > 4 {
-			return curve, UnsupportedError("ICC parametric curve function")
-		}
-		count := [...]int{1, 3, 4, 5, 7}
-		if binary.BigEndian.Uint16(data[10:12]) != 0 || len(data) != 12+4*count[curve.kind] {
-			return curve, FormatError("ICC parametric curve length")
-		}
-		for i := range count[curve.kind] {
-			curve.param[i] = iccFixed(data[12+4*i:])
-		}
-	default:
-		return curve, UnsupportedError("ICC tone curve type")
-	}
-	if err := curve.validate(); err != nil {
-		return curve, err
-	}
-	return curve, nil
-}
-
-// iccFixed 读取ICC有符号15.16定点数
-// 入参: data 定点数数据
-// 返回: float64 数值
-func iccFixed(data []byte) float64 {
-	return float64(int32(binary.BigEndian.Uint32(data))) / 65536
 }
 
 // validate 检查曲线参数定义域及单调性
@@ -3250,114 +3488,4 @@ func (t *iccTransform) prepare(ctx context.Context, info Info, channels [3]int, 
 		t.input[i] = table
 	}
 	return ctx.Err()
-}
-
-// srgbTransferLUT 通过三段高精度线性插值计算sRGB传递函数近似值
-// 入参: value 位于(srgbLinearCut, 1)区间内的线性强度
-// 返回: float64 近似编码值
-func srgbTransferLUT(value float64) float64 {
-	if value < srgbSeg1End {
-		pos := (value - srgbLinearCut) * srgbSeg1Scale
-		idx := int(pos)
-		lo := srgbTables.seg1[idx]
-		return lo + (srgbTables.seg1[idx+1]-lo)*(pos-float64(idx))
-	}
-	if value < srgbSeg2End {
-		pos := (value - srgbSeg1End) * srgbSeg2Scale
-		idx := int(pos)
-		lo := srgbTables.seg2[idx]
-		return lo + (srgbTables.seg2[idx+1]-lo)*(pos-float64(idx))
-	}
-	pos := (value - srgbSeg2End) * srgbSeg3Scale
-	idx := int(pos)
-	lo := srgbTables.seg3[idx]
-	return lo + (srgbTables.seg3[idx+1]-lo)*(pos-float64(idx))
-}
-
-// srgbTransferQuant 使用分段查表加安全边界回退将线性强度量化到目标范围，与精确math.Pow保持0 LSB误差
-// 入参: value 线性强度, scale 目标满量程
-// 返回: int64 量化整数值
-func srgbTransferQuant(value, scale float64) int64 {
-	if value <= 0 || scale <= 0 {
-		return 0
-	}
-	if value >= 1 {
-		return int64(math.Floor(scale + 0.5))
-	}
-	if value <= srgbLinearCut {
-		return int64(math.Floor(12.92*value*scale + 0.5))
-	}
-	scaled := srgbTransferLUT(value) * scale
-	q := math.Floor(scaled + 0.5)
-	diff := scaled - q
-	safe := 0.5 - srgbLUTErrBound*scale
-	if diff < safe && diff > -safe {
-		return int64(q)
-	}
-	return int64(math.Floor((1.055*math.Pow(value, 1/2.4)-0.055)*scale + 0.5))
-}
-
-// makeICCDisplayMatrix 通过Bradford色适应计算D50白点下XYZ到线性sRGB的转换矩阵
-// 返回: [3][3]float64 XYZ到线性sRGB的转换矩阵
-func makeICCDisplayMatrix() [3][3]float64 {
-	primaries := [3][3]float64{{0.64 / 0.33, 0.30 / 0.60, 0.15 / 0.06}, {1, 1, 1}, {0.03 / 0.33, 0.10 / 0.60, 0.79 / 0.06}}
-	d65 := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
-	d50 := [3]float64{0.9642, 1, 0.8249}
-	inverse := invertICCMatrix(primaries)
-	for col := range 3 {
-		var scale float64
-		for k := range 3 {
-			scale += inverse[col][k] * d65[k]
-		}
-		for row := range 3 {
-			primaries[row][col] *= scale
-		}
-	}
-	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
-	inverse = invertICCMatrix(bradford)
-	for row := range 3 {
-		var source, target float64
-		for k := range 3 {
-			source += bradford[row][k] * d50[k]
-			target += bradford[row][k] * d65[k]
-		}
-		for k := range 3 {
-			bradford[row][k] *= target / source
-		}
-	}
-	return multiplyICCMatrix(invertICCMatrix(primaries), multiplyICCMatrix(inverse, bradford))
-}
-
-// multiplyICCMatrix 计算三阶矩阵乘积
-// 入参: a 左矩阵, b 右矩阵
-// 返回: [3][3]float64 乘积
-func multiplyICCMatrix(a, b [3][3]float64) [3][3]float64 {
-	var result [3][3]float64
-	for row := range 3 {
-		for col := range 3 {
-			for k := range 3 {
-				result[row][col] += a[row][k] * b[k][col]
-			}
-		}
-	}
-	return result
-}
-
-// invertICCMatrix 求可逆三阶矩阵的逆矩阵
-// 入参: m 可逆矩阵
-// 返回: [3][3]float64 逆矩阵
-func invertICCMatrix(m [3][3]float64) [3][3]float64 {
-	var result [3][3]float64
-	for row := range 3 {
-		for col := range 3 {
-			result[col][row] = m[(row+1)%3][(col+1)%3]*m[(row+2)%3][(col+2)%3] - m[(row+1)%3][(col+2)%3]*m[(row+2)%3][(col+1)%3]
-		}
-	}
-	determinant := m[0][0]*result[0][0] + m[0][1]*result[1][0] + m[0][2]*result[2][0]
-	for row := range 3 {
-		for col := range 3 {
-			result[row][col] /= determinant
-		}
-	}
-	return result
 }

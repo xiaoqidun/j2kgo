@@ -32,6 +32,9 @@ const encodedTilePartMemory = 120
 // tileLengthEntries 每条记录占六字节时，单个TLM标记段的最大记录数
 const tileLengthEntries = (65535 - 4) / 6
 
+// errStageOverflow 表示单遍主头回填暂存超出可用内存预算，须回退两遍流式编码
+var errStageOverflow = errors.New("stage buffer limit exceeded")
+
 // encodingSource 按需提供瓦片样本及库内样本缓冲的字节数
 type encodingSource func(index int, limits Limits) (*Raster, uint64, error)
 
@@ -96,20 +99,6 @@ type mainPacketHeaderEncoding struct {
 	remaining uint64
 	first     bool
 	collect   bool
-}
-
-// errStageOverflow 表示单遍主头回填暂存超出可用内存预算，须回退两遍流式编码
-var errStageOverflow = errors.New("stage buffer limit exceeded")
-
-// Write 追加瓦片字节流，超出暂存预算时返回errStageOverflow
-// 入参: p 待写入字节
-// 返回: int 写入字节数, error 错误信息
-func (b *stagedBuffer) Write(p []byte) (int, error) {
-	if uint64(len(p)) > b.limit || uint64(len(b.data)) > b.limit-uint64(len(p)) {
-		return 0, errStageOverflow
-	}
-	b.data = append(b.data, p...)
-	return len(p), nil
 }
 
 // encodeImage 写入主头、瓦片及结束标记，优先单遍编码回填TLM/PLM/PPM主头并在预算紧张时回退两遍流式输出
@@ -288,6 +277,63 @@ func estimateEncodeTileMemory(plan encodingPlan, index int) uint64 {
 	comps := uint64(len(plan.info.Components))
 	activeComp := min(uint64(3), comps)
 	return pixels*activeComp*10 + pixels*comps*2 + uint64(max(bounds.Dx(), bounds.Dy()))*128 + 524288
+}
+
+// newTileLengthEncoding 创建TLM长度表，使用两字节瓦片编号和四字节分段长度
+// 入参: count 分段总数, memory 可用内存字节数
+// 返回: *tileLengthEncoding 分段长度表, error 错误信息
+func newTileLengthEncoding(count int, memory uint64) (*tileLengthEncoding, error) {
+	if count < 1 {
+		return nil, FormatError("encoded TLM tile-part count")
+	}
+	if count > tileLengthEntries*256 {
+		return nil, &LimitError{Resource: "encoded TLM entries", Limit: tileLengthEntries * 256, Required: uint64(count)}
+	}
+	markers := (count-1)/tileLengthEntries + 1
+	size := 6 * (count + markers)
+	if uint64(size)+48 >= memory {
+		return nil, &LimitError{Resource: "encoded TLM memory", Limit: memory, Required: uint64(size) + 49}
+	}
+	result := &tileLengthEncoding{data: make([]byte, size), count: count, collect: true}
+	for offset, index, remaining := 0, 0, count; remaining > 0; index++ {
+		entries := min(remaining, tileLengthEntries)
+		data := result.data[offset:]
+		binary.BigEndian.PutUint16(data, markerTLM)
+		binary.BigEndian.PutUint16(data[2:], uint16(4+6*entries))
+		data[4], data[5] = byte(index), 0x60
+		offset += 6 + 6*entries
+		remaining -= entries
+	}
+	return result, nil
+}
+
+// appendMainPacketLength 按七位分组追加包长，同一瓦片分段的包长编码不得超过255字节
+// 入参: group 当前瓦片分段的包长编码, length 数据包字节数
+// 返回: []byte 追加后的包长编码, error 错误信息
+func appendMainPacketLength(group []byte, length uint64) ([]byte, error) {
+	count := max(1, (bits.Len64(length)+6)/7)
+	if len(group)+count > 255 {
+		return group, &LimitError{Resource: "PLM tile-part bytes", Limit: 255, Required: uint64(len(group) + count)}
+	}
+	for i := range count {
+		value := byte(length >> (7 * (count - i - 1)) & 127)
+		if i != count-1 {
+			value |= 128
+		}
+		group = append(group, value)
+	}
+	return group, nil
+}
+
+// Write 追加瓦片字节流，超出暂存预算时返回errStageOverflow
+// 入参: p 待写入字节
+// 返回: int 写入字节数, error 错误信息
+func (b *stagedBuffer) Write(p []byte) (int, error) {
+	if uint64(len(p)) > b.limit || uint64(len(b.data)) > b.limit-uint64(len(p)) {
+		return 0, errStageOverflow
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
 }
 
 // tileAvailableMemory 扣除主头长度表、集中包头及单遍暂存已占用的内存预算
@@ -659,7 +705,7 @@ func (t *tileEncoding) write(w *codestreamWriter, plan encodingPlan, index int) 
 }
 
 // serialize 将单个瓦片独立序列化到内存缓冲并收集TLM、PLM、PPM主头数据供按序提交
-// 入参: ctx Context, plan 编码参数, index 瓦片序号, needPLM 是否收集PLM, needPPM 是否收集PPM, measureOnly 是否仅统计主头
+// 入参: ctx 上下文, plan 编码参数, index 瓦片序号, needPLM 是否收集PLM, needPPM 是否收集PPM, measureOnly 是否仅统计主头
 // 返回: encodedTileData 瓦片序列化结果, error 错误信息
 func (t *tileEncoding) serialize(ctx context.Context, plan encodingPlan, index int, needPLM, needPPM, measureOnly bool) (encodedTileData, error) {
 	var plmGroups [][]byte
@@ -708,7 +754,7 @@ func (t *tileEncoding) serialize(ctx context.Context, plan encodingPlan, index i
 }
 
 // collectMainHeaders 按瓦片分段收集PPM包头字节切片供主Goroutine顺序写入
-// 入参: ctx Context, plan 编码参数, parts 分段索引, header 可复用包头缓冲
+// 入参: ctx 上下文, plan 编码参数, parts 分段索引, header 可复用包头缓冲
 // 返回: []encodedPPMPart 分段PPM包头列表, error 错误信息
 func (t *tileEncoding) collectMainHeaders(ctx context.Context, plan encodingPlan, parts []encodedTilePart, header []byte) ([]encodedPPMPart, error) {
 	result := make([]encodedPPMPart, len(parts))
@@ -916,34 +962,6 @@ func (p *encodingPlan) prepareTileLengths(ctx context.Context) (*tileLengthEncod
 	return result, nil
 }
 
-// newTileLengthEncoding 创建TLM长度表，使用两字节瓦片编号和四字节分段长度
-// 入参: count 分段总数, memory 可用内存字节数
-// 返回: *tileLengthEncoding 分段长度表, error 错误信息
-func newTileLengthEncoding(count int, memory uint64) (*tileLengthEncoding, error) {
-	if count < 1 {
-		return nil, FormatError("encoded TLM tile-part count")
-	}
-	if count > tileLengthEntries*256 {
-		return nil, &LimitError{Resource: "encoded TLM entries", Limit: tileLengthEntries * 256, Required: uint64(count)}
-	}
-	markers := (count-1)/tileLengthEntries + 1
-	size := 6 * (count + markers)
-	if uint64(size)+48 >= memory {
-		return nil, &LimitError{Resource: "encoded TLM memory", Limit: memory, Required: uint64(size) + 49}
-	}
-	result := &tileLengthEncoding{data: make([]byte, size), count: count, collect: true}
-	for offset, index, remaining := 0, 0, count; remaining > 0; index++ {
-		entries := min(remaining, tileLengthEntries)
-		data := result.data[offset:]
-		binary.BigEndian.PutUint16(data, markerTLM)
-		binary.BigEndian.PutUint16(data[2:], uint16(4+6*entries))
-		data[4], data[5] = byte(index), 0x60
-		offset += 6 + 6*entries
-		remaining -= entries
-	}
-	return result, nil
-}
-
 // record 预编码时记录瓦片编号和分段长度，输出时核对是否一致
 // 入参: tile 瓦片编号, parts 瓦片分段信息
 // 返回: error 错误信息
@@ -1062,24 +1080,6 @@ func (p *mainPacketLengthEncoding) record(group []byte, budget *layoutBudget) er
 	p.markers, p.payload = markers, payload
 	p.data = data
 	return nil
-}
-
-// appendMainPacketLength 按七位分组追加包长，同一瓦片分段的包长编码不得超过255字节
-// 入参: group 当前瓦片分段的包长编码, length 数据包字节数
-// 返回: []byte 追加后的包长编码, error 错误信息
-func appendMainPacketLength(group []byte, length uint64) ([]byte, error) {
-	count := max(1, (bits.Len64(length)+6)/7)
-	if len(group)+count > 255 {
-		return group, &LimitError{Resource: "PLM tile-part bytes", Limit: 255, Required: uint64(len(group) + count)}
-	}
-	for i := range count {
-		value := byte(length >> (7 * (count - i - 1)) & 127)
-		if i != count-1 {
-			value |= 128
-		}
-		group = append(group, value)
-	}
-	return group, nil
 }
 
 // begin 开始处理一个瓦片分段，设置待处理的包头总长度
