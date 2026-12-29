@@ -15,6 +15,7 @@
 package j2kgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -100,11 +101,13 @@ type tileParameters struct {
 
 // headerReader 在资源限制内读取图像头部，不关闭输入流
 type headerReader struct {
-	ctx    context.Context
-	r      io.Reader
-	limits Limits
-	read   uint64
-	memory uint64
+	ctx        context.Context
+	r          io.Reader
+	data       []byte
+	limits     Limits
+	read       uint64
+	memory     uint64
+	configOnly bool
 }
 
 // jp2Header 保存JP2图像头及颜色信息
@@ -211,7 +214,7 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if err != nil {
 		return image.Config{}, err
 	}
-	info, err := readHeader(ctx, r, options.Limits)
+	info, err := readHeader(ctx, r, options.Limits, true)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -220,17 +223,128 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 		return image.Config{}, err
 	}
 	info.Bounds = reduceBounds(info.Bounds, options.Reduce)
-	if len(info.ICCProfile) != 0 {
-		used := colorMetadataSize(info) + uint64(len(info.Components))*componentHeaderMemory
-		if _, err := checkTotal("display header memory", used, iccTransformMemory, options.Limits.MaxMemoryBytes); err != nil {
-			return image.Config{}, err
-		}
-	}
-	plan, err := makeDisplayPlan(ctx, info)
+	plan, err := makeDisplayPlanConfig(ctx, info)
 	if err != nil {
 		return image.Config{}, err
 	}
 	return image.Config{Width: plan.grid.Dx(), Height: plan.grid.Dy(), ColorModel: plan.model}, nil
+}
+
+// parseSIZPayload 解析SIZ标记段载荷，校验图像和瓦片网格并返回图像信息及瓦片网格参数
+// 入参: data SIZ标记参数数据（不含标记与长度字段）, limits 资源限制
+// 返回: Info 图像信息, uint16 能力标志Rsiz, [2]uint32 瓦片尺寸, image.Point 瓦片起点, error 错误信息
+func parseSIZPayload(data []byte, limits Limits) (Info, uint16, [2]uint32, image.Point, error) {
+	if len(data) < 36 {
+		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("SIZ length or component count")
+	}
+	count := int(binary.BigEndian.Uint16(data[34:36]))
+	if count < 1 || count > 16384 || len(data) != 36+3*count {
+		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("SIZ length or component count")
+	}
+	var grid [8]uint64
+	for i := range grid {
+		grid[i] = uint64(binary.BigEndian.Uint32(data[2+i*4 : 6+i*4]))
+	}
+	x, y, x0, y0 := grid[0], grid[1], grid[2], grid[3]
+	tw, th, tx, ty := grid[4], grid[5], grid[6], grid[7]
+	if x <= x0 || y <= y0 || tw == 0 || th == 0 || tx > x0 || ty > y0 || tx+tw <= x0 || ty+th <= y0 {
+		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("reference or tile grid")
+	}
+	if _, err := checkedProduct("tiles", (x-tx+tw-1)/tw, (y-ty+th-1)/th, 65535); err != nil {
+		return Info{}, 0, [2]uint32{}, image.Point{}, err
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	if x > maxInt || y > maxInt {
+		return Info{}, 0, [2]uint32{}, image.Point{}, &LimitError{Resource: "coordinates", Limit: maxInt, Required: max(x, y)}
+	}
+	if _, err := checkedProduct("header memory", uint64(count), componentHeaderMemory, limits.MaxMemoryBytes); err != nil {
+		return Info{}, 0, [2]uint32{}, image.Point{}, err
+	}
+	compData := data[36:]
+	info := Info{Bounds: image.Rect(int(x0), int(y0), int(x), int(y)), Components: make([]ComponentInfo, count)}
+	for i := range info.Components {
+		info.Components[i] = ComponentInfo{
+			Precision: (compData[3*i] & 0x7f) + 1,
+			Signed:    compData[3*i]&0x80 != 0,
+			XStep:     compData[3*i+1],
+			YStep:     compData[3*i+2],
+		}
+	}
+	if err := validateInfo(info); err != nil {
+		return Info{}, 0, [2]uint32{}, image.Point{}, err
+	}
+	rsiz := binary.BigEndian.Uint16(data[:2])
+	tileSize := [2]uint32{uint32(tw), uint32(th)}
+	tileOrigin := image.Pt(int(tx), int(ty))
+	return info, rsiz, tileSize, tileOrigin, nil
+}
+
+// readCodestreamMainHeader 单遍扫描码流主头直至首个SOT标记，消除主头二次扫描
+// 入参: ctx 上下文, reader 标记读取器, limits 资源限制
+// 返回: *streamIndex 已解析主头状态的索引, markerSegment 首个SOT标记, layoutBudget 剩余元数据预算, error 错误信息
+func readCodestreamMainHeader(ctx context.Context, reader *markerReader, limits Limits) (*streamIndex, markerSegment, layoutBudget, error) {
+	marker, err := reader.next(ctx)
+	if err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	if marker.code != markerSOC {
+		return nil, markerSegment{}, layoutBudget{}, FormatError("missing SOC")
+	}
+	marker, err = reader.next(ctx)
+	if err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	if marker.code != markerSIZ {
+		return nil, markerSegment{}, layoutBudget{}, FormatError("SIZ must follow SOC")
+	}
+	info, rsiz, tileSize, tileOrigin, err := parseSIZPayload(marker.data, limits)
+	if err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	capabilities := capabilityHeader{rsiz: rsiz}
+	if capabilities.rsiz&0xb000 != 0 {
+		return nil, markerSegment{}, layoutBudget{}, UnsupportedError("JPEG2000 Part 2 or reserved capabilities")
+	}
+	result := &streamIndex{
+		info:       info,
+		minLevels:  32,
+		tileSize:   tileSize,
+		tileOrigin: tileOrigin,
+		columns:    int(ceilSigned(int64(info.Bounds.Max.X-tileOrigin.X), int64(tileSize[0]))),
+		rows:       int(ceilSigned(int64(info.Bounds.Max.Y-tileOrigin.Y), int64(tileSize[1]))),
+	}
+	budget := layoutBudget{limit: limits.MaxMemoryBytes}
+	if err := budget.add(uint64(result.columns*result.rows), 192); err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	if err := budget.add(uint64(len(info.Components)), componentHeaderMemory); err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	result.tiles = make([]tileIndex, result.columns*result.rows)
+	for {
+		marker, err = reader.next(ctx)
+		if err != nil {
+			return nil, markerSegment{}, layoutBudget{}, err
+		}
+		if marker.code == markerSOT {
+			break
+		}
+		if handled, err := capabilities.parse(marker); err != nil {
+			return nil, markerSegment{}, layoutBudget{}, err
+		} else if handled {
+			continue
+		}
+		if err := result.readMainMarker(marker, &budget); err != nil {
+			return nil, markerSegment{}, layoutBudget{}, err
+		}
+	}
+	if err := capabilities.complete(); err != nil {
+		return nil, markerSegment{}, layoutBudget{}, err
+	}
+	if result.main.defaults == nil || result.main.quantization == nil {
+		return nil, markerSegment{}, layoutBudget{}, FormatError("missing COD or QCD")
+	}
+	return result, marker, budget, nil
 }
 
 // readCodestream 建立码流索引，不读取码字数据
@@ -241,65 +355,15 @@ func readCodestream(ctx context.Context, source *inputSource, extent inputRange,
 	if extent.offset < 0 || extent.length < 2 || extent.offset > source.size || extent.length > source.size-extent.offset {
 		return nil, FormatError("codestream extent")
 	}
-	info, err := readHeader(ctx, io.NewSectionReader(contextReaderAt{ctx: ctx, source: source}, extent.offset, extent.length), limits)
-	if err != nil {
-		return nil, err
+	if uint64(extent.length) > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(extent.length)}
 	}
-	result := &streamIndex{info: info, minLevels: 32}
 	reader := markerReader{source: source, position: extent.offset, end: extent.offset + extent.length, limits: limits}
-	marker, err := reader.next(ctx)
+	result, marker, budget, err := readCodestreamMainHeader(ctx, &reader, limits)
 	if err != nil {
 		return nil, err
 	}
-	if marker.code != markerSOC {
-		return nil, FormatError("missing SOC")
-	}
-	marker, err = reader.next(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if marker.code != markerSIZ || len(marker.data) < 36 {
-		return nil, FormatError("missing SIZ")
-	}
-	capabilities := capabilityHeader{rsiz: binary.BigEndian.Uint16(marker.data)}
-	if capabilities.rsiz&0xb000 != 0 {
-		return nil, UnsupportedError("JPEG2000 Part 2 or reserved capabilities")
-	}
-	result.tileSize = [2]uint32{binary.BigEndian.Uint32(marker.data[18:]), binary.BigEndian.Uint32(marker.data[22:])}
-	result.tileOrigin = image.Pt(int(binary.BigEndian.Uint32(marker.data[26:])), int(binary.BigEndian.Uint32(marker.data[30:])))
-	result.columns = int(ceilSigned(int64(info.Bounds.Max.X-result.tileOrigin.X), int64(result.tileSize[0])))
-	result.rows = int(ceilSigned(int64(info.Bounds.Max.Y-result.tileOrigin.Y), int64(result.tileSize[1])))
-	budget := layoutBudget{limit: limits.MaxMemoryBytes}
-	if err := budget.add(uint64(result.columns*result.rows), 192); err != nil {
-		return nil, err
-	}
-	if err := budget.add(uint64(len(info.Components)), componentHeaderMemory); err != nil {
-		return nil, err
-	}
-	result.tiles = make([]tileIndex, result.columns*result.rows)
-	for {
-		marker, err = reader.next(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if marker.code == markerSOT {
-			break
-		}
-		if handled, err := capabilities.parse(marker); err != nil {
-			return nil, err
-		} else if handled {
-			continue
-		}
-		if err := result.readMainMarker(marker, &budget); err != nil {
-			return nil, err
-		}
-	}
-	if err := capabilities.complete(); err != nil {
-		return nil, err
-	}
-	if result.main.defaults == nil || result.main.quantization == nil {
-		return nil, FormatError("missing COD or QCD")
-	}
+	info := result.info
 	for marker.code == markerSOT {
 		if err := result.readTilePart(ctx, &reader, marker, &budget, warning != nil); err != nil {
 			return nil, err
@@ -376,14 +440,33 @@ func colorBoxBetter(prec int8, approx byte, curPrec int8, curApprox byte) bool {
 	return approx != 0 && curApprox != 0 && approx < curApprox
 }
 
-// readHeader 识别J2K码流或JP2容器并检查图像尺寸
-// 入参: ctx 上下文, r 输入流, limits 资源限制
+// readHeader 识别J2K码流或JP2容器并检查图像尺寸，支持*bytes.Reader与*bytes.Buffer零拷贝及轻量ICC配置模式
+// 入参: ctx 上下文, r 输入流, limits 资源限制, configOnly 是否仅解析配置所需的轻量ICC色彩空间签名
 // 返回: Info 图像信息, error 错误信息
-func readHeader(ctx context.Context, r io.Reader, limits Limits) (Info, error) {
+func readHeader(ctx context.Context, r io.Reader, limits Limits, configOnly bool) (Info, error) {
 	if r == nil {
 		return Info{}, fmt.Errorf("nil reader")
 	}
-	h := &headerReader{ctx: ctx, r: r, limits: limits.normalized()}
+	h := &headerReader{ctx: ctx, r: r, limits: limits.normalized(), configOnly: configOnly}
+	switch src := r.(type) {
+	case *bytes.Reader:
+		if src == nil {
+			return Info{}, fmt.Errorf("nil reader")
+		}
+		if view, ok := borrowBytesReader(src); ok {
+			h.data = view
+		}
+	case *bytes.Buffer:
+		if src == nil {
+			return Info{}, fmt.Errorf("nil reader")
+		}
+		b := src.Bytes()
+		if len(b) == 0 {
+			h.data = emptyBytes
+		} else {
+			h.data = b[:len(b):len(b)]
+		}
+	}
 	var prefix [2]byte
 	if err := h.full(prefix[:]); err != nil {
 		return Info{}, err
@@ -751,7 +834,7 @@ func (h *headerReader) reserve(count, size uint64) error {
 	return err
 }
 
-// full 在输入限制内读满缓冲区，保留底层读取错误
+// full 在输入限制内读满缓冲区，内存切片模式直接切片复制，保留底层读取错误
 // 入参: data 目标缓冲
 // 返回: error 错误信息
 func (h *headerReader) full(data []byte) error {
@@ -761,6 +844,21 @@ func (h *headerReader) full(data []byte) error {
 	total, err := checkTotal("input", h.read, uint64(len(data)), h.limits.MaxInputBytes)
 	if err != nil {
 		return err
+	}
+	if h.data != nil {
+		if len(data) == 0 {
+			return h.ctx.Err()
+		}
+		if h.read >= uint64(len(h.data)) {
+			return fmt.Errorf("read header: %w", io.EOF)
+		}
+		if total > uint64(len(h.data)) {
+			h.read = uint64(len(h.data))
+			return fmt.Errorf("read header: %w", io.ErrUnexpectedEOF)
+		}
+		copy(data, h.data[h.read:total])
+		h.read = total
+		return h.ctx.Err()
 	}
 	err = readFullContext(h.ctx, h.r, data)
 	if err != nil {
@@ -774,8 +872,26 @@ func (h *headerReader) full(data []byte) error {
 // 入参: size 跳过字节数
 // 返回: error 错误信息
 func (h *headerReader) skip(size uint64) error {
-	if _, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes); err != nil {
+	total, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes)
+	if err != nil {
 		return err
+	}
+	if h.data != nil {
+		if size == 0 {
+			return h.ctx.Err()
+		}
+		if err := h.ctx.Err(); err != nil {
+			return err
+		}
+		if h.read >= uint64(len(h.data)) {
+			return fmt.Errorf("read header: %w", io.EOF)
+		}
+		if total > uint64(len(h.data)) {
+			h.read = uint64(len(h.data))
+			return fmt.Errorf("read header: %w", io.ErrUnexpectedEOF)
+		}
+		h.read = total
+		return nil
 	}
 	var scratch [4096]byte
 	for size > 0 {
@@ -803,42 +919,16 @@ func (h *headerReader) siz() (Info, error) {
 	if count < 1 || count > 16384 || length != 38+3*count {
 		return Info{}, FormatError("SIZ length or component count")
 	}
-	var grid [8]uint64
-	for i := range grid {
-		grid[i] = uint64(binary.BigEndian.Uint32(fixed[6+i*4 : 10+i*4]))
-	}
-	x, y, x0, y0 := grid[0], grid[1], grid[2], grid[3]
-	tw, th, tx, ty := grid[4], grid[5], grid[6], grid[7]
-	if x <= x0 || y <= y0 || tw == 0 || th == 0 || tx > x0 || ty > y0 || tx+tw <= x0 || ty+th <= y0 {
-		return Info{}, FormatError("reference or tile grid")
-	}
-	if _, err := checkedProduct("tiles", (x-tx+tw-1)/tw, (y-ty+th-1)/th, 65535); err != nil {
-		return Info{}, err
-	}
-	maxInt := uint64(^uint(0) >> 1)
-	if x > maxInt || y > maxInt {
-		return Info{}, &LimitError{Resource: "coordinates", Limit: maxInt, Required: max(x, y)}
-	}
 	if err := h.reserve(uint64(count), componentHeaderMemory); err != nil {
 		return Info{}, err
 	}
-	data := make([]byte, 3*count)
-	if err := h.full(data); err != nil {
+	payload := make([]byte, length-2)
+	copy(payload[:36], fixed[4:40])
+	if err := h.full(payload[36:]); err != nil {
 		return Info{}, err
 	}
-	info := Info{Bounds: image.Rect(int(x0), int(y0), int(x), int(y)), Components: make([]ComponentInfo, count)}
-	for i := range info.Components {
-		info.Components[i] = ComponentInfo{
-			Precision: (data[3*i] & 0x7f) + 1,
-			Signed:    data[3*i]&0x80 != 0,
-			XStep:     data[3*i+1],
-			YStep:     data[3*i+2],
-		}
-	}
-	if err := validateInfo(info); err != nil {
-		return Info{}, err
-	}
-	return info, nil
+	info, _, _, _, err := parseSIZPayload(payload, h.limits)
+	return info, err
 }
 
 // box 读取JP2框头并检查长度是否超出父框范围
@@ -906,18 +996,30 @@ func (h *headerReader) jp2() (Info, error) {
 				return Info{}, FormatError("missing JP2 header")
 			}
 			original := h.r
+			origData := h.data
 			if end != math.MaxUint64 {
-				h.r = io.LimitReader(original, int64(min(end-h.read, uint64(math.MaxInt64))))
+				if h.data != nil {
+					if end < uint64(len(h.data)) {
+						h.data = h.data[:end]
+					}
+				} else {
+					h.r = io.LimitReader(original, int64(min(end-h.read, uint64(math.MaxInt64))))
+				}
 			}
 			var soc [2]byte
 			if err := h.full(soc[:]); err != nil {
+				h.r = original
+				h.data = origData
 				return Info{}, err
 			}
 			if soc != [2]byte{0xff, 0x4f} {
+				h.r = original
+				h.data = origData
 				return Info{}, FormatError("codestream signature")
 			}
 			info, err := h.siz()
 			h.r = original
+			h.data = origData
 			if err != nil {
 				return Info{}, err
 			}
@@ -1097,6 +1199,49 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 		if header.hasColor && !colorBoxBetter(prec, approx, header.colorPrec, header.colorApprox) {
 			return nil
 		}
+		if h.configOnly {
+			size := length - 3
+			if _, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes); err != nil {
+				return err
+			}
+			var hdr [20]byte
+			if err := h.full(hdr[:]); err != nil {
+				return err
+			}
+			if uint64(binary.BigEndian.Uint32(hdr[:4])) != size {
+				return FormatError("ICC profile header")
+			}
+			if hdr[8] != 2 && hdr[8] != 4 {
+				if header.colorErr == nil {
+					header.colorErr = UnsupportedError("ICC profile version")
+				}
+				return nil
+			}
+			if class := string(hdr[12:16]); class != "scnr" && class != "mntr" && class != "spac" {
+				if header.colorErr == nil {
+					header.colorErr = UnsupportedError("JP2 requires an ICC input, display or colorspace profile")
+				}
+				return nil
+			}
+			if space := string(hdr[16:20]); space != "GRAY" && space != "RGB " {
+				if header.colorErr == nil {
+					header.colorErr = UnsupportedError("JP2 requires an ICC gray or matrix RGB profile")
+				}
+				return nil
+			}
+			if err := h.reserve(20, 1); err != nil {
+				return err
+			}
+			h.memory -= uint64(len(header.icc))
+			iccHead := make([]byte, 20)
+			copy(iccHead, hdr[:])
+			header.color = ColorUnknown
+			header.icc = iccHead
+			header.hasColor = true
+			header.colorPrec = prec
+			header.colorApprox = approx
+			return nil
+		}
 		size, err := checkedProduct("memory", length-3, 1, min(h.limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
 		if err != nil {
 			return err
@@ -1199,6 +1344,11 @@ func (r *markerReader) next(ctx context.Context) (markerSegment, error) {
 	}
 	if uint64(length) > r.limits.MaxMemoryBytes {
 		return result, &LimitError{Resource: "marker memory", Limit: r.limits.MaxMemoryBytes, Required: uint64(length)}
+	}
+	if view, ok := r.source.slice(r.position, int64(length)); ok {
+		result.data = view
+		r.position += int64(length)
+		return result, ctx.Err()
 	}
 	result.data = make([]byte, length)
 	if err := r.full(ctx, result.data); err != nil {

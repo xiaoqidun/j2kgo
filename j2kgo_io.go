@@ -166,6 +166,34 @@ type decodeWork struct {
 	blockSize int
 }
 
+// bytesSliceCapture 捕获bytes.Reader.WriteTo直出的底层字节切片
+type bytesSliceCapture struct {
+	data  []byte
+	calls int
+}
+
+// borrowBytesReader 通过值拷贝只读捕获bytes.Reader剩余底层切片，不修改原读取器游标
+// 入参: br 字节读取器
+// 返回: []byte 只读剩余切片, bool 是否零拷贝命中
+func borrowBytesReader(br *bytes.Reader) ([]byte, bool) {
+	if br == nil {
+		return nil, false
+	}
+	size := int64(br.Len())
+	if size < 0 {
+		return nil, false
+	}
+	if size == 0 {
+		return emptyBytes, true
+	}
+	local := *br
+	var capture bytesSliceCapture
+	if _, err := local.WriteTo(&capture); err != nil || capture.calls != 1 || int64(len(capture.data)) != size {
+		return nil, false
+	}
+	return capture.data[:size:size], true
+}
+
 // newBytesInputSource 基于只读字节切片创建零拷贝输入源
 // 入参: ctx 上下文, data 输入字节切片, limits 资源限制
 // 返回: *inputSource 输入源, error 错误信息
@@ -192,6 +220,9 @@ func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limi
 		return nil, err
 	}
 	if r == nil {
+		return nil, fmt.Errorf("nil reader")
+	}
+	if br, ok := r.(*bytes.Reader); ok && br == nil {
 		return nil, fmt.Errorf("nil reader")
 	}
 	if size < 0 {
@@ -227,6 +258,9 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 	}
 	limits = limits.normalized()
 	if br, ok := r.(*bytes.Reader); ok {
+		if br == nil {
+			return nil, fmt.Errorf("nil reader")
+		}
 		size := int64(br.Len())
 		base := br.Size() - size
 		if base < 0 || size < 0 {
@@ -235,7 +269,25 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		if uint64(size) > limits.MaxInputBytes {
 			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
 		}
+		if view, ok := borrowBytesReader(br); ok {
+			return &inputSource{data: view, size: size}, nil
+		}
 		return &inputSource{r: br, base: base, size: size}, nil
+	}
+	if buf, ok := r.(*bytes.Buffer); ok {
+		if buf == nil {
+			return nil, fmt.Errorf("nil reader")
+		}
+		b := buf.Bytes()
+		size := int64(len(b))
+		if uint64(size) > limits.MaxInputBytes {
+			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
+		}
+		view := emptyBytes
+		if size > 0 {
+			view = b[:size:size]
+		}
+		return &inputSource{data: view, size: size}, nil
 	}
 	if random, ok := r.(interface {
 		io.ReaderAt
@@ -728,6 +780,17 @@ func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, bloc
 		return nil, err
 	}
 	return decoded, nil
+}
+
+// Write 捕获bytes.Reader.WriteTo单次直出的只读切片
+// 入参: p 写入数据切片
+// 返回: int 写入字节数, error 错误信息
+func (w *bytesSliceCapture) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		w.data = p
+	}
+	return len(p), nil
 }
 
 // ReadAt 使用绑定的上下文读取指定位置的数据

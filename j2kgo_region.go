@@ -305,8 +305,8 @@ func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inpu
 		planes[c] = acquireWaveletWork[T](int(count))
 	}
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	var works [4][]T
 	for current := 0; current <= level; current++ {
@@ -462,8 +462,8 @@ func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layou
 		planes[c] = acquireFloat32Slice(int(count), false)
 	}
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	var works [4][]float32
 	for current := 0; current <= level; current++ {
@@ -619,8 +619,8 @@ func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts 
 		planes[c] = acquireWaveletWork[float64](int(count))
 	}
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	var works [4][]float64
 	for current := 0; current <= level; current++ {
@@ -862,8 +862,8 @@ func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSour
 		}
 	}()
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for current := 0; current <= level; current++ {
 		area := regions[current]
@@ -964,8 +964,8 @@ func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *co
 		}
 	}()
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for current := 0; current <= level; current++ {
 		area := regions[current]
@@ -1066,8 +1066,8 @@ func reconstructWindow97(ctx context.Context, source *inputSource, layout *compo
 		}
 	}()
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for current := 0; current <= level; current++ {
 		area := regions[current]
@@ -2017,7 +2017,28 @@ func inverseWindow53[T int32 | int64](ctx context.Context, pool *waveletPool, da
 	originX, originY := window.Min.X, window.Min.Y
 	if w > 1 || originX&1 != 0 {
 		active := min(workers, max(1, h/4))
-		if d32, ok := any(data).([]int32); ok && w >= 16 {
+		if d32, ok := any(data).([]int32); ok && w >= 10 && h >= 4 {
+			if err := pool.dispatchPure(ctx, active, h, func(wctx context.Context, _, start, end int) error {
+				y := start
+				for ; y+4 <= end; y += 4 {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					simdWaveletRows53InverseInterleaved4I32(d32[y*w:], w, w, originX)
+				}
+				for ; y < end; y++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					wavelet53Inverse(d32[y*w:(y+1)*w], originX)
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if d32, ok := any(data).([]int32); ok && w >= 16 {
 			slots := 1
 			if active > 1 && h > 1 && pool != nil {
 				slots = min(active, h, pool.capacity())
@@ -2249,7 +2270,37 @@ func inverseWindow53Multi[T int32 | int64](ctx context.Context, pool *waveletPoo
 	if w > 1 || originX&1 != 0 {
 		totalRows := count * h
 		active := min(workers, max(1, totalRows/4))
-		if isI32 && w >= 16 {
+		if isI32 && w >= 10 && h >= 4 {
+			if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, _, start, end int) error {
+				c, y := start/h, start%h
+				for rem := end - start; rem > 0; {
+					take := min(rem, h-y)
+					d32 := any(planes[c]).([]int32)
+					k := 0
+					for ; k+4 <= take; k += 4 {
+						if k&31 == 0 {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+						}
+						simdWaveletRows53InverseInterleaved4I32(d32[(y+k)*w:], w, w, originX)
+					}
+					for ; k < take; k++ {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+						rowY := y + k
+						wavelet53Inverse(d32[rowY*w:(rowY+1)*w], originX)
+					}
+					rem -= take
+					c++
+					y = 0
+				}
+				return wctx.Err()
+			}); err != nil {
+				return err
+			}
+		} else if isI32 && w >= 16 {
 			slots := 1
 			if active > 1 && totalRows > 1 && pool != nil {
 				slots = min(active, totalRows, pool.capacity())

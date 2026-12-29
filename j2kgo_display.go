@@ -135,19 +135,48 @@ type iccTag struct {
 // 入参: ctx 上下文, info 图像信息
 // 返回: displayPlan 显示参数, error 错误信息
 func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
+	return buildDisplayPlan(ctx, info, false)
+}
+
+// makeDisplayPlanConfig 轻量构造配置显示参数，解析ICC时仅读前20字节色彩空间签名并跳过完整LUT与矩阵解析
+// 入参: ctx 上下文, info 图像信息
+// 返回: displayPlan 显示参数, error 错误信息
+func makeDisplayPlanConfig(ctx context.Context, info Info) (displayPlan, error) {
+	return buildDisplayPlan(ctx, info, true)
+}
+
+// buildDisplayPlan 按完整或轻量模式构建显示参数与颜色模型
+// 入参: ctx 上下文, info 图像信息, configOnly 是否跳过完整ICC曲线和矩阵解析
+// 返回: displayPlan 显示参数, error 错误信息
+func buildDisplayPlan(ctx context.Context, info Info, configOnly bool) (displayPlan, error) {
 	plan := displayPlan{colors: [3]int{0, 1, 2}, alpha: -1, space: info.ColorSpace}
 	if err := ctx.Err(); err != nil {
 		return plan, err
 	}
-	if len(info.ICCProfile) != 0 {
-		transform, err := readRestrictedICC(ctx, info.ICCProfile)
-		if err != nil {
-			return plan, err
-		}
-		plan.icc = &transform
-		plan.space = ColorSRGB
-		if transform.count == 1 {
-			plan.space = ColorGray
+	hasICC := len(info.ICCProfile) != 0
+	if hasICC {
+		if configOnly {
+			if len(info.ICCProfile) < 20 {
+				return plan, FormatError("ICC profile header")
+			}
+			switch string(info.ICCProfile[16:20]) {
+			case "GRAY":
+				plan.space = ColorGray
+			case "RGB ":
+				plan.space = ColorSRGB
+			default:
+				return plan, UnsupportedError("JP2 requires an ICC gray or matrix RGB profile")
+			}
+		} else {
+			transform, err := readRestrictedICC(ctx, info.ICCProfile)
+			if err != nil {
+				return plan, err
+			}
+			plan.icc = &transform
+			plan.space = ColorSRGB
+			if transform.count == 1 {
+				plan.space = ColorGray
+			}
 		}
 	}
 	if plan.space == ColorUnknown && channelCount(info) == 1 {
@@ -191,7 +220,7 @@ func makeDisplayPlan(ctx context.Context, info Info) (displayPlan, error) {
 	}
 	for i := range plan.count {
 		c := channelSpec(info, plan.colors[i])
-		if c.Signed && plan.icc == nil {
+		if c.Signed && !hasICC {
 			return plan, FormatError("enumerated display requires unsigned channels")
 		}
 		if c.Precision > 16 {

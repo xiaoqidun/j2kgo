@@ -1197,3 +1197,166 @@ func dequantStripeF64U32ColGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 
 		}
 	}
 }
+
+// waveletRows53InverseInterleaved4TailI32 完成4行交错5/3水平逆变换的尾标量循环与边界写出
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, even 起点奇偶性, srcOff 读起点偏移, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4行状态数组
+func waveletRows53InverseInterleaved4TailI32(data []int32, stride, w, even, srcOff, mainPairs, donePairs int, state *[8]int32) {
+	for r := range 4 {
+		row := data[r*stride : r*stride+w]
+		hPrev, ePrev := state[r], state[4+r]
+		for t := donePairs; t < mainPairs; t++ {
+			s := srcOff + t*2
+			l, h := row[s], row[s+1]
+			e := l - ((hPrev + h + 2) >> 2)
+			row[s-2] = ePrev
+			row[s-1] = hPrev + ((ePrev + e) >> 1)
+			hPrev, ePrev = h, e
+		}
+		if w&1 == even {
+			row[w-2] = ePrev
+			row[w-1] = hPrev + ((ePrev + ePrev) >> 1)
+			continue
+		}
+		eLast := row[w-1] - ((hPrev + hPrev + 2) >> 2)
+		row[w-3] = ePrev
+		row[w-2] = hPrev + ((ePrev + eLast) >> 1)
+		row[w-1] = eLast
+	}
+}
+
+// waveletRows53InverseInterleaved4Generic 纯Go原地执行4行交错int32水平5/3逆小波变换
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点
+func waveletRows53InverseInterleaved4Generic(data []int32, stride, w, originX int) {
+	if w <= 0 {
+		return
+	}
+	even := originX & 1
+	if w == 1 {
+		if even != 0 {
+			for r := range 4 {
+				data[r*stride] >>= 1
+			}
+		}
+		return
+	}
+	if w == 2 && even == 1 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+2]
+			h0 := row[0]
+			e0 := row[1] - ((h0 + h0 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			row[1] = e0
+		}
+		return
+	}
+	highCount := w - (w+1-even)/2
+	var state [8]int32
+	var mainPairs, srcOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0 := row[1]
+			state[r] = h0
+			state[4+r] = row[0] - ((h0 + h0 + 2) >> 2)
+		}
+		mainPairs = highCount - 1
+		srcOff = 2
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0, l0, h1 := row[0], row[1], row[2]
+			e0 := l0 - ((h0 + h1 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			state[r] = h1
+			state[4+r] = e0
+		}
+		mainPairs = highCount - 2
+		srcOff = 3
+	}
+	waveletRows53InverseInterleaved4TailI32(data, stride, w, even, srcOff, mainPairs, 0, &state)
+}
+
+// waveletRows53Inverse4TailI32 完成4行分区5/3水平逆变换的尾标量循环与边界写出
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, even 起点奇偶性, lowCount 低频样本数, dstOff 写起点偏移, hiOff 高频读起点偏移, mainPairs 主循环总对数, donePairs 已向量处理对数, loBuf 4行低频拷贝缓冲, state 4行状态数组
+func waveletRows53Inverse4TailI32(data []int32, stride, w, even, lowCount, dstOff, hiOff, mainPairs, donePairs int, loBuf []int32, state *[8]int32) {
+	for r := range 4 {
+		row := data[r*stride : r*stride+w]
+		lo := loBuf[r*lowCount : (r+1)*lowCount]
+		hPrev, ePrev := state[r], state[4+r]
+		for t := donePairs; t < mainPairs; t++ {
+			l, h := lo[t+1], row[hiOff+t]
+			e := l - ((hPrev + h + 2) >> 2)
+			d := dstOff + t*2
+			row[d] = ePrev
+			row[d+1] = hPrev + ((ePrev + e) >> 1)
+			hPrev, ePrev = h, e
+		}
+		if w&1 == even {
+			row[w-2] = ePrev
+			row[w-1] = hPrev + ((ePrev + ePrev) >> 1)
+			continue
+		}
+		eLast := lo[lowCount-1] - ((hPrev + hPrev + 2) >> 2)
+		row[w-3] = ePrev
+		row[w-2] = hPrev + ((ePrev + eLast) >> 1)
+		row[w-1] = eLast
+	}
+}
+
+// waveletRows53Inverse4Generic 纯Go原地执行4行分区int32水平5/3逆小波变换
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, loBuf 长度不小于4*lowCount的低频临时缓冲
+func waveletRows53Inverse4Generic(data []int32, stride, w, originX int, loBuf []int32) {
+	if w <= 0 {
+		return
+	}
+	even := originX & 1
+	if w == 1 {
+		if even != 0 {
+			for r := range 4 {
+				data[r*stride] >>= 1
+			}
+		}
+		return
+	}
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	if w == 2 && even == 1 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+2]
+			l0, h0 := row[0], row[1]
+			e0 := l0 - ((h0 + h0 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			row[1] = e0
+		}
+		return
+	}
+	for r := range 4 {
+		copy(loBuf[r*lowCount:(r+1)*lowCount], data[r*stride:r*stride+lowCount])
+	}
+	var state [8]int32
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0 := row[lowCount]
+			state[r] = h0
+			state[4+r] = loBuf[r*lowCount] - ((h0 + h0 + 2) >> 2)
+		}
+		mainPairs = highCount - 1
+		dstOff = 0
+		hiOff = lowCount + 1
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0, h1 := row[lowCount], row[lowCount+1]
+			e0 := loBuf[r*lowCount] - ((h0 + h1 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			state[r] = h1
+			state[4+r] = e0
+		}
+		mainPairs = highCount - 2
+		dstOff = 1
+		hiOff = lowCount + 2
+	}
+	waveletRows53Inverse4TailI32(data, stride, w, even, lowCount, dstOff, hiOff, mainPairs, 0, loBuf, &state)
+}

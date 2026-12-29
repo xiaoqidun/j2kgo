@@ -276,6 +276,16 @@ func storeStripeI32U32ColNEON(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *int32
 //go:noescape
 func dequantStripeF64U32ColNEON(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float64, n int, commonHalf, scale float64)
 
+// lift53HorizInterleaved4RowsI32NEON 使用ARM64 NEON对4行交错int32样本执行4对对齐的水平5/3融合逆变换
+//
+//go:noescape
+func lift53HorizInterleaved4RowsI32NEON(src *int32, strideBytes int, state *int32, count int)
+
+// lift53HorizSplit4RowsI32NEON 使用ARM64 NEON对4行分区int32样本执行4对对齐的水平5/3融合逆变换
+//
+//go:noescape
+func lift53HorizSplit4RowsI32NEON(dst, hi, lo *int32, strideBytes, loStrideBytes int, state *int32, count int)
+
 // simdLift53InvPredictRowI32 通过ARM64 NEON执行单行5/3垂直逆变换偶位预测，不足4元素部分回退纯Go
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53InvPredictRowI32(dst, a, b []int32) {
@@ -1365,4 +1375,91 @@ func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []f
 		return
 	}
 	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
+}
+
+// simdWaveletRows53InverseInterleaved4I32 通过ARM64 NEON四行转置核原地执行交错int32水平5/3逆小波变换
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点
+func simdWaveletRows53InverseInterleaved4I32(data []int32, stride, w, originX int) {
+	if w < 10 {
+		waveletRows53InverseInterleaved4Generic(data, stride, w, originX)
+		return
+	}
+	even := originX & 1
+	highCount := w - (w+1-even)/2
+	var state [8]int32
+	var mainPairs, srcOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0 := row[1]
+			state[r] = h0
+			state[4+r] = row[0] - ((h0 + h0 + 2) >> 2)
+		}
+		mainPairs = highCount - 1
+		srcOff = 2
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0, l0, h1 := row[0], row[1], row[2]
+			e0 := l0 - ((h0 + h1 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			state[r] = h1
+			state[4+r] = e0
+		}
+		mainPairs = highCount - 2
+		srcOff = 3
+	}
+	vecPairs := mainPairs &^ 3
+	if vecPairs > 0 {
+		_ = data[3*stride+w-1]
+		lift53HorizInterleaved4RowsI32NEON(&data[srcOff], stride*4, &state[0], vecPairs)
+	}
+	waveletRows53InverseInterleaved4TailI32(data, stride, w, even, srcOff, mainPairs, vecPairs, &state)
+}
+
+// simdWaveletRows53Inverse4I32 通过ARM64 NEON四行转置核原地执行分区int32水平5/3逆小波变换
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, loBuf 长度不小于4*lowCount的低频临时缓冲
+func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []int32) {
+	if w < 10 {
+		waveletRows53Inverse4Generic(data, stride, w, originX, loBuf)
+		return
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	for r := range 4 {
+		copy(loBuf[r*lowCount:(r+1)*lowCount], data[r*stride:r*stride+lowCount])
+	}
+	var state [8]int32
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0 := row[lowCount]
+			state[r] = h0
+			state[4+r] = loBuf[r*lowCount] - ((h0 + h0 + 2) >> 2)
+		}
+		mainPairs = highCount - 1
+		dstOff = 0
+		hiOff = lowCount + 1
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			h0, h1 := row[lowCount], row[lowCount+1]
+			e0 := loBuf[r*lowCount] - ((h0 + h1 + 2) >> 2)
+			row[0] = h0 + ((e0 + e0) >> 1)
+			state[r] = h1
+			state[4+r] = e0
+		}
+		mainPairs = highCount - 2
+		dstOff = 1
+		hiOff = lowCount + 2
+	}
+	vecPairs := mainPairs &^ 3
+	if vecPairs > 0 {
+		_ = data[3*stride+w-1]
+		_ = loBuf[4*lowCount-1]
+		lift53HorizSplit4RowsI32NEON(&data[dstOff], &data[hiOff], &loBuf[1], stride*4, lowCount*4, &state[0], vecPairs)
+	}
+	waveletRows53Inverse4TailI32(data, stride, w, even, lowCount, dstOff, hiOff, mainPairs, vecPairs, loBuf, &state)
 }

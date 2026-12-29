@@ -419,8 +419,8 @@ func (w *codestreamWriter) tiles(plan encodingPlan, source encodingSource) error
 			return w.tilesParallel(plan, source, tileCount, tileWorkers, max(1, workers/tileWorkers))
 		}
 	}
-	pool := newWaveletPool(workers)
-	defer pool.close()
+	pool := acquireWaveletPool(workers)
+	defer releaseWaveletPool(pool)
 	return w.tilesSerialFrom(plan, source, 0, pool)
 }
 
@@ -483,8 +483,8 @@ func (w *codestreamWriter) tilesParallel(plan encodingPlan, source encodingSourc
 	for range tileWorkers {
 		go func() {
 			defer wg.Done()
-			localPool := newWaveletPool(innerWorkers)
-			defer localPool.close()
+			localPool := acquireWaveletPool(innerWorkers)
+			defer releaseWaveletPool(localPool)
 			for idx := range jobs {
 				if err := child.Err(); err != nil {
 					slots[idx%window] <- tileJobResult{err: err}
@@ -530,8 +530,8 @@ func (w *codestreamWriter) tilesParallel(plan encodingPlan, source encodingSourc
 			wg.Wait()
 			var limitErr *LimitError
 			if w.ctx.Err() == nil && errors.As(res.err, &limitErr) {
-				pool := newWaveletPool(resolveWorkers(plan.workers))
-				defer pool.close()
+				pool := acquireWaveletPool(resolveWorkers(plan.workers))
+				defer releaseWaveletPool(pool)
 				return w.tilesSerialFrom(plan, source, next, pool)
 			}
 			return res.err

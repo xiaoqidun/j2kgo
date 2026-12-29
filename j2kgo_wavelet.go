@@ -18,7 +18,9 @@ import (
 	"context"
 	"image"
 	"math"
+	"runtime"
 	"sync"
+	"time"
 )
 
 // 不可逆9/7小波的提升系数、归一化系数及其倒数
@@ -37,12 +39,16 @@ const (
 	waveletParallelSamples = 16384
 )
 
-// 分量变换并行阈值、块大小及IEEE-754非有限值指数掩码
+// 分量变换并行阈值、块大小、IEEE-754非有限值指数掩码及共享小波工作池空闲回收时长
 const (
-	colorParallelSamples = 65536
-	colorChunkSamples    = 4096
-	float64ExpMask       = 0x7ff0000000000000
+	colorParallelSamples   = 65536
+	colorChunkSamples      = 4096
+	float64ExpMask         = 0x7ff0000000000000
+	waveletPoolIdleTimeout = 15 * time.Millisecond
 )
+
+// sharedWaveletPools 保存进程级惰性复用的小波工作池缓存
+var sharedWaveletPools sharedWaveletPoolCache
 
 // waveletSample 小波变换样本类型
 type waveletSample interface {
@@ -68,6 +74,111 @@ type waveletPool struct {
 	firstErr   error
 	panicked   bool
 	panicValue any
+	idleTimer  *time.Timer
+	idleGen    uint64
+}
+
+// sharedWaveletPoolCache 管理进程级惰性复用的有界小波工作池集合
+type sharedWaveletPoolCache struct {
+	mu          sync.Mutex
+	pools       []*waveletPool
+	idleWorkers int
+}
+
+// acquireWaveletPool 从进程级惰性共享池借用持久化工作池，并发不足2时返回nil
+// 入参: workers 总并发数（含调用Goroutine）
+// 返回: *waveletPool 持久化工作池
+func acquireWaveletPool(workers int) *waveletPool {
+	if workers <= 1 {
+		return nil
+	}
+	sharedWaveletPools.mu.Lock()
+	best := -1
+	for i, p := range sharedWaveletPools.pools {
+		if len(p.ch)+1 >= workers {
+			if best < 0 || len(p.ch) < len(sharedWaveletPools.pools[best].ch) {
+				best = i
+			}
+		}
+	}
+	if best < 0 && len(sharedWaveletPools.pools) > 0 {
+		best = len(sharedWaveletPools.pools) - 1
+	}
+	if best >= 0 {
+		p := sharedWaveletPools.pools[best]
+		last := len(sharedWaveletPools.pools) - 1
+		sharedWaveletPools.pools[best] = sharedWaveletPools.pools[last]
+		sharedWaveletPools.pools[last] = nil
+		sharedWaveletPools.pools = sharedWaveletPools.pools[:last]
+		sharedWaveletPools.idleWorkers -= len(p.ch)
+		p.idleGen++
+		if p.idleTimer != nil {
+			p.idleTimer.Stop()
+			p.idleTimer = nil
+		}
+		sharedWaveletPools.mu.Unlock()
+		p.grow(workers)
+		return p
+	}
+	sharedWaveletPools.mu.Unlock()
+	return newWaveletPool(workers)
+}
+
+// evictIdleWaveletPool 在空闲超时后从进程级共享池摘除未复用工作池并关闭其工作Goroutine与槽位缓冲
+// 入参: target 待回收工作池, gen 归还时记录的空闲代次
+func evictIdleWaveletPool(target *waveletPool, gen uint64) {
+	sharedWaveletPools.mu.Lock()
+	if target.idleGen != gen {
+		sharedWaveletPools.mu.Unlock()
+		return
+	}
+	idx := -1
+	for i, p := range sharedWaveletPools.pools {
+		if p == target {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		sharedWaveletPools.mu.Unlock()
+		return
+	}
+	last := len(sharedWaveletPools.pools) - 1
+	sharedWaveletPools.pools[idx] = sharedWaveletPools.pools[last]
+	sharedWaveletPools.pools[last] = nil
+	sharedWaveletPools.pools = sharedWaveletPools.pools[:last]
+	sharedWaveletPools.idleWorkers -= len(target.ch)
+	target.idleGen++
+	target.idleTimer = nil
+	sharedWaveletPools.mu.Unlock()
+	target.close()
+}
+
+// releaseWaveletPool 裁剪超限临时缓冲后将工作池归还进程级共享池，超出空闲上限或空闲超时后自动关闭回收
+// 入参: p 持久化工作池
+func releaseWaveletPool(p *waveletPool) {
+	if p == nil {
+		return
+	}
+	p.trimScratches()
+	maxIdle := max(4, runtime.GOMAXPROCS(0)*2)
+	sharedWaveletPools.mu.Lock()
+	if sharedWaveletPools.idleWorkers+len(p.ch) <= maxIdle {
+		p.idleGen++
+		gen := p.idleGen
+		if p.idleTimer != nil {
+			p.idleTimer.Stop()
+		}
+		p.idleTimer = time.AfterFunc(waveletPoolIdleTimeout, func() {
+			evictIdleWaveletPool(p, gen)
+		})
+		sharedWaveletPools.pools = append(sharedWaveletPools.pools, p)
+		sharedWaveletPools.idleWorkers += len(p.ch)
+		sharedWaveletPools.mu.Unlock()
+		return
+	}
+	sharedWaveletPools.mu.Unlock()
+	p.close()
 }
 
 // newWaveletPool 启动固定数量的持久化工作Goroutine，并发不足2时返回nil
@@ -1605,8 +1716,8 @@ func transformWavelet53WithPool[T int32 | int64](ctx context.Context, pool *wave
 	workBuf := acquireWaveletWork[T](nWorkers * perWorker)
 	defer releaseWaveletWork(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for step := 0; step < levels; step++ {
 		stage := step
@@ -1655,8 +1766,8 @@ func transformWavelet97WithPool(ctx context.Context, pool *waveletPool, data []f
 	workBuf := acquireFloat64Slice(nWorkers*perWorker, false)
 	defer releaseFloat64Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for step := 0; step < levels; step++ {
 		stage := step
@@ -1705,8 +1816,8 @@ func transformWavelet97F32WithPool(ctx context.Context, pool *waveletPool, data 
 	workBuf := acquireFloat32Slice(nWorkers*perWorker, false)
 	defer releaseFloat32Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	for step := 0; step < levels; step++ {
 		stage := levels - 1 - step
@@ -1809,8 +1920,8 @@ func transformWavelet53MultiWithPool[T int32 | int64](ctx context.Context, pool 
 	workBuf := acquireWaveletWork[T](nWorkers * perWorker)
 	defer releaseWaveletWork(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	_, isI32 := any(planes[0]).([]int32)
 	splitStep := 0
@@ -1839,7 +1950,25 @@ func transformWavelet53MultiWithPool[T int32 | int64](ctx context.Context, pool 
 					}
 					originX, originY := b.Min.X, b.Min.Y
 					if cw > 1 || originX&1 != 0 {
-						if isI32 && cw >= 16 {
+						lowCountX := (cw + 1 - (originX & 1)) / 2
+						if isI32 && cw >= 10 && cw <= 128 && perWorker >= 4*lowCountX {
+							d32 := any(data).([]int32)
+							loBuf := any(workerBuf).([]int32)[:4*lowCountX]
+							s32 := any(workerBuf).([]int32)[:cw]
+							y := 0
+							for ; y+4 <= ch; y += 4 {
+								simdWaveletRows53Inverse4I32(d32[y*stride:], stride, cw, originX, loBuf)
+							}
+							for ; y < ch; y++ {
+								row := d32[y*stride : y*stride+cw]
+								if cw >= 16 {
+									waveletRow53InverseI32(row, s32, originX)
+									continue
+								}
+								waveletUnpack(s32, row, originX)
+								wavelet53InverseInto(row, s32, originX)
+							}
+						} else if isI32 && cw >= 16 {
 							d32 := any(data).([]int32)
 							s32 := any(workerBuf).([]int32)[:cw]
 							for y := range ch {
@@ -1915,7 +2044,46 @@ func transformWavelet53MultiWithPool[T int32 | int64](ctx context.Context, pool 
 		if cw > 1 || originX&1 != 0 {
 			totalRows := count * ch
 			active := min(stageWorkers, max(1, totalRows/4))
-			if isI32 && cw >= 16 {
+			lowCountX := (cw + 1 - (originX & 1)) / 2
+			if isI32 && cw >= 10 && cw <= 128 && perWorker >= 4*lowCountX {
+				w32 := any(workBuf).([]int32)
+				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+					loBuf := w32[id*perWorker : id*perWorker+4*lowCountX]
+					scratch := w32[id*perWorker : id*perWorker+cw]
+					c, y := start/ch, start%ch
+					for rem := end - start; rem > 0; {
+						take := min(rem, ch-y)
+						d32 := any(planes[c]).([]int32)
+						k := 0
+						for ; k+4 <= take; k += 4 {
+							if k&31 == 0 {
+								if err := wctx.Err(); err != nil {
+									return err
+								}
+							}
+							simdWaveletRows53Inverse4I32(d32[(y+k)*stride:], stride, cw, originX, loBuf)
+						}
+						for ; k < take; k++ {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+							row := d32[(y+k)*stride : (y+k)*stride+cw]
+							if cw >= 16 {
+								waveletRow53InverseI32(row, scratch, originX)
+								continue
+							}
+							waveletUnpack(scratch, row, originX)
+							wavelet53InverseInto(row, scratch, originX)
+						}
+						rem -= take
+						c++
+						y = 0
+					}
+					return wctx.Err()
+				}); err != nil {
+					return err
+				}
+			} else if isI32 && cw >= 16 {
 				w32 := any(workBuf).([]int32)
 				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
 					scratch := w32[id*perWorker : id*perWorker+cw]
@@ -2081,8 +2249,8 @@ func transformWavelet97F32MultiWithPool(ctx context.Context, pool *waveletPool, 
 	workBuf := acquireFloat32Slice(nWorkers*perWorker, false)
 	defer releaseFloat32Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	splitStep := 0
 	if nWorkers >= 2 {
@@ -2314,8 +2482,8 @@ func transformWavelet97MultiWithPool(ctx context.Context, pool *waveletPool, pla
 	workBuf := acquireFloat64Slice(nWorkers*perWorker, false)
 	defer releaseFloat64Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	splitStep := 0
 	if nWorkers >= 2 {
@@ -2543,8 +2711,8 @@ func transformWavelet53ForwardMultiWithPool[T int32 | int64](ctx context.Context
 	workBuf := acquireWaveletWork[T](nWorkers * perWorker)
 	defer releaseWaveletWork(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	_, isI32 := any(planes[0]).([]int32)
 	splitStep := levels
@@ -2811,8 +2979,8 @@ func transformWavelet97ForwardMultiWithPool(ctx context.Context, pool *waveletPo
 	workBuf := acquireFloat64Slice(nWorkers*perWorker, false)
 	defer releaseFloat64Slice(workBuf)
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	splitStep := levels
 	if nWorkers >= 2 {
@@ -3026,6 +3194,36 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	active := min(workers, max(1, h/4))
 	originX := bounds.Min.X
 	if inverse {
+		lowCount := (w + 1 - (originX & 1)) / 2
+		if d32, ok := any(data).([]int32); ok && w >= 10 && w <= 128 && perWorker >= 4*lowCount {
+			w32 := any(workBuf).([]int32)
+			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				loBuf := w32[id*perWorker : id*perWorker+4*lowCount]
+				scratch := w32[id*perWorker : id*perWorker+w]
+				y := start
+				for ; y+4 <= end; y += 4 {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					simdWaveletRows53Inverse4I32(d32[y*stride:], stride, w, originX, loBuf)
+				}
+				for ; y < end; y++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					row := d32[y*stride : y*stride+w]
+					if w >= 16 {
+						waveletRow53InverseI32(row, scratch, originX)
+						continue
+					}
+					waveletUnpack(scratch, row, originX)
+					wavelet53InverseInto(row, scratch, originX)
+				}
+				return wctx.Err()
+			})
+		}
 		if d32, ok := any(data).([]int32); ok && w >= 16 {
 			w32 := any(workBuf).([]int32)
 			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
@@ -3664,6 +3862,10 @@ func runStripeWorkersWithPool(ctx context.Context, pool *waveletPool, workers, c
 	if n <= 1 || count <= 1 {
 		return fn(ctx, 0, count)
 	}
+	if pool == nil {
+		pool = acquireWaveletPool(n)
+		defer releaseWaveletPool(pool)
+	}
 	if pool != nil {
 		if pure {
 			return pool.dispatchPure(ctx, n, count, func(wctx context.Context, _, start, end int) error {
@@ -4031,6 +4233,63 @@ func (p *waveletPool) dispatchPure(ctx context.Context, active, count int, fn fu
 		return ctx.Err()
 	}
 	return p.firstErr
+}
+
+// grow 原地扩展持久化工作池的并发槽位至目标上限，复用已有工作Goroutine
+// 入参: workers 目标总并发数（含调用Goroutine）
+func (p *waveletPool) grow(workers int) {
+	if p == nil || workers <= len(p.ch)+1 {
+		return
+	}
+	oldWorkers := len(p.ch) + 1
+	need := workers - oldWorkers
+	scratches := make([]*blockScratch, workers)
+	copy(scratches, p.scratches)
+	p.scratches = scratches
+	for i := range need {
+		ch := make(chan waveletPhaseTask, 1)
+		p.ch = append(p.ch, ch)
+		id := oldWorkers + i
+		p.done.Add(1)
+		go func() {
+			defer p.done.Done()
+			for task := range ch {
+				p.runWorkerTask(id, task)
+			}
+		}()
+	}
+}
+
+// trimScratches 回收工作槽内超大临时切片防止大内存常驻，保留常规4KB码块状态缓冲以便复用
+func (p *waveletPool) trimScratches() {
+	for _, s := range p.scratches {
+		if s == nil {
+			continue
+		}
+		if cap(s.segmentsBuf) > 64 {
+			s.segmentsBuf = nil
+		} else if cap(s.segmentsBuf) > 0 {
+			clear(s.segmentsBuf[:cap(s.segmentsBuf)])
+			s.segmentsBuf = s.segmentsBuf[:0]
+		}
+		if cap(s.codewordBuf) > 65536 {
+			s.codewordBuf = nil
+		} else {
+			s.codewordBuf = s.codewordBuf[:0]
+		}
+		if cap(s.mqBuf) > 65536 {
+			s.mqBuf = nil
+		} else {
+			s.mqBuf = s.mqBuf[:0]
+		}
+		if s.block != nil {
+			if cap(s.block.mag32) > t1MaxMagElems {
+				s.block = nil
+			} else if cap(s.block.magnitude) > 4096 {
+				s.block.magnitude = nil
+			}
+		}
+	}
 }
 
 // close 关闭全部持久化工作Goroutine并归还所有工作槽缓冲

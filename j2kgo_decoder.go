@@ -288,7 +288,12 @@ func decodingColor(info Info, space ColorSpace) (Info, error) {
 // 入参: ctx 上下文, source 输入源, limits 资源限制
 // 返回: inputRange 码流范围, *jp2Header 容器头, error 错误信息
 func locateCodestream(ctx context.Context, source *inputSource, limits Limits) (inputRange, *jp2Header, error) {
-	h := &headerReader{ctx: ctx, r: source.reader(ctx), limits: limits}
+	h := &headerReader{ctx: ctx, limits: limits}
+	if source.data != nil {
+		h.data = source.data
+	} else {
+		h.r = source.reader(ctx)
+	}
 	var signature [12]byte
 	if err := h.full(signature[:2]); err != nil {
 		return inputRange{}, nil, err
@@ -2323,19 +2328,19 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 	return lossless, ctx.Err()
 }
 
-// Close 释放解码索引、工作池与内部缓存，可重复调用，不关闭调用方输入流
+// Close 释放解码索引与内部缓存并将持久化工作池归还进程级共享池，可重复调用，不关闭调用方输入流
 // 返回: error 错误信息
 func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, pool := range d.tilePools {
 		if pool != nil && pool != d.wavelet {
-			pool.close()
+			releaseWaveletPool(pool)
 		}
 	}
 	d.tilePools = nil
 	if d.wavelet != nil {
-		d.wavelet.close()
+		releaseWaveletPool(d.wavelet)
 		d.wavelet = nil
 	}
 	d.releaseIndex()
@@ -2426,7 +2431,7 @@ func (d *Decoder) releaseIndex() {
 	d.clearTileCache()
 }
 
-// ensureWaveletPool 惰性创建或扩容解码器复用的小波工作池，调用前须持有解码器锁
+// ensureWaveletPool 惰性借用或原地扩容解码器复用的小波工作池，调用前须持有解码器锁
 // 入参: workers 请求并发上限
 // 返回: *waveletPool 小波工作池
 func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
@@ -2434,15 +2439,10 @@ func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
 	if n <= 1 {
 		return nil
 	}
-	if d.wavelet != nil && d.wavelet.capacity() < n {
-		if len(d.tilePools) > 0 && d.tilePools[0] == d.wavelet {
-			d.tilePools[0] = nil
-		}
-		d.wavelet.close()
-		d.wavelet = nil
-	}
 	if d.wavelet == nil {
-		d.wavelet = newWaveletPool(n)
+		d.wavelet = acquireWaveletPool(n)
+	} else if d.wavelet.capacity() < n {
+		d.wavelet.grow(n)
 	}
 	return d.wavelet
 }
@@ -2461,12 +2461,10 @@ func (d *Decoder) ensureTilePools(tileWorkers, innerWorkers int) []*waveletPool 
 	}
 	d.tilePools[0] = d.ensureWaveletPool(innerWorkers)
 	for i := 1; i < tileWorkers; i++ {
-		if d.tilePools[i] != nil && d.tilePools[i].capacity() < innerWorkers {
-			d.tilePools[i].close()
-			d.tilePools[i] = nil
-		}
 		if d.tilePools[i] == nil {
-			d.tilePools[i] = newWaveletPool(innerWorkers)
+			d.tilePools[i] = acquireWaveletPool(innerWorkers)
+		} else if d.tilePools[i].capacity() < innerWorkers {
+			d.tilePools[i].grow(innerWorkers)
 		}
 	}
 	return d.tilePools[:tileWorkers]

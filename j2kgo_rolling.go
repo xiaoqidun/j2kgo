@@ -680,8 +680,8 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 		nWorkers = 1
 	}
 	if nWorkers > 1 && (pool == nil || pool.capacity() < nWorkers) {
-		pool = newWaveletPool(nWorkers)
-		defer pool.close()
+		pool = acquireWaveletPool(nWorkers)
+		defer releaseWaveletPool(pool)
 	}
 	comps := make([]rollingComp[T], numComps)
 	defer func() {

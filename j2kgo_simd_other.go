@@ -330,3 +330,15 @@ func simdStoreStripeI32U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int
 func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, commonHalf, scale float64) {
 	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
 }
+
+// simdWaveletRows53InverseInterleaved4I32 在非SIMD平台回退至纯Go实现
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点
+func simdWaveletRows53InverseInterleaved4I32(data []int32, stride, w, originX int) {
+	waveletRows53InverseInterleaved4Generic(data, stride, w, originX)
+}
+
+// simdWaveletRows53Inverse4I32 在非SIMD平台回退至纯Go实现
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, loBuf 长度不小于4*lowCount的低频临时缓冲
+func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []int32) {
+	waveletRows53Inverse4Generic(data, stride, w, originX, loBuf)
+}

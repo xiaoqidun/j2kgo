@@ -102,7 +102,6 @@ type codeBlock struct {
 	width, height   int
 	stripeStride    int
 	colStride       int
-	colDirtyLen     int
 	colDirtyStripes int
 	orientation     bandOrientation
 	style           CodeBlockStyle
@@ -206,12 +205,14 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 	stripes := (height + 3) >> 2
 	colN := stripes * colStride
 	magN := stripes * (width << 2)
+	reallocatedCol := false
 	if buffer == nil {
 		buffer = &codeBlock{
 			mag32:     make([]uint32, magN),
 			colStates: make([]uint32, max(colN, t1MaxColElems)),
 			lowest:    make([]uint8, magN),
 		}
+		reallocatedCol = true
 	} else {
 		if cap(buffer.mag32) < magN {
 			buffer.mag32 = make([]uint32, max(magN, t1MaxMagElems))
@@ -221,30 +222,43 @@ func reuseDecodeCodeBlock(buffer *codeBlock, width, height int, orientation band
 		}
 		if cap(buffer.colStates) < colN {
 			buffer.colStates = make([]uint32, max(colN, t1MaxColElems))
-			buffer.colDirtyLen = 0
+			reallocatedCol = true
 		}
 	}
-	needUnsig := !buffer.useColStates || buffer.width != width || buffer.height != height
+	sameShape := buffer.useColStates && buffer.width == width && buffer.height == height
+	needUnsig := !sameShape
 	if !buffer.useColStates {
 		clear(buffer.rowSig[:])
 		oldStripes := (buffer.height + 3) >> 2
 		clear(buffer.stripeState[:max(stripes, oldStripes, buffer.colDirtyStripes)])
-		if buffer.colDirtyLen > 0 {
-			clear(buffer.colStates[:buffer.colDirtyLen])
-			buffer.colDirtyLen = 0
+		if !reallocatedCol && buffer.colDirtyStripes > 0 {
+			dirtyLen := min(buffer.colDirtyStripes*buffer.colStride, cap(buffer.colStates))
+			clear(buffer.colStates[:dirtyLen])
 		}
 		buffer.colDirtyStripes = 0
-	} else {
-		if buffer.colDirtyLen > 0 {
-			clear(buffer.colStates[:buffer.colDirtyLen])
-			buffer.colDirtyLen = 0
-		}
-		if buffer.colDirtyStripes > 0 {
-			clear(buffer.stripeState[:buffer.colDirtyStripes])
-			clear(buffer.rowSig[:(buffer.colDirtyStripes+15)>>4])
-			buffer.colDirtyStripes = 0
+	} else if buffer.colDirtyStripes > 0 {
+		oldStripes := buffer.colDirtyStripes
+		oldStride := buffer.colStride
+		if reallocatedCol {
+			clear(buffer.stripeState[:oldStripes])
 			needUnsig = true
+		} else {
+			fullCols := buffer.colStates[:cap(buffer.colStates)]
+			for sIdx := range oldStripes {
+				if buffer.stripeState[sIdx] == 0 {
+					continue
+				}
+				base := sIdx * oldStride
+				clear(fullCols[base : base+oldStride])
+				buffer.stripeState[sIdx] = 0
+				if sameShape {
+					rows := min(4, height-sIdx*4)
+					buffer.stripeUnsig[sIdx] = uint16(rows * width)
+				}
+			}
 		}
+		clear(buffer.rowSig[:(oldStripes+15)>>4])
+		buffer.colDirtyStripes = 0
 	}
 	buffer.stripeOr32Valid = false
 	if needUnsig {
@@ -793,7 +807,6 @@ func (b *codeBlock) prepareColStates() {
 		clear(b.colStates)
 	}
 	b.colStride = colStride
-	b.colDirtyLen = 0
 	b.colDirtyStripes = 0
 	b.useColStates = true
 }
@@ -2695,7 +2708,6 @@ func (b *codeBlock) decodeCUPRunColUniform32(mq *mqDecoder, posInfo uint64, runV
 	cols := b.colStates
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(cols)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	yRun := stripe + run
@@ -2857,7 +2869,6 @@ func (b *codeBlock) decodeSignColKnownUniform32(mq *mqDecoder, cM uint32, posInf
 	cols := b.colStates
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(cols)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	b.rowSig[(y>>6)&15] |= uint64(1) << (uint(y) & 63)
@@ -3863,7 +3874,6 @@ func (b *codeBlock) decodeSignColUniform32(mq *mqDecoder, cM uint32, posInfo uin
 	cM |= (uint32(1) << (ur + 1)) | (negative << (ur + 9))
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(cols)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	b.rowSig[(y>>6)&15] |= uint64(1) << (uint(y) & 63)
@@ -3944,7 +3954,6 @@ func (b *codeBlock) decodeSignColKnownCtx(cM uint32, sBase, x, y, r, mi, plane i
 	cM |= (uint32(1) << (ur + 1)) | (negative << (ur + 9))
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(b.colStates)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	b.rowSig[(y>>6)&15] |= uint64(1) << (uint(y) & 63)
@@ -4045,7 +4054,6 @@ func (b *codeBlock) decodeSignCol(mq *mqDecoder, cM uint32, posInfo uint64, a ui
 	cM |= (uint32(1) << (ur + 1)) | (negative << (ur + 9))
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(cols)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	b.rowSig[(y>>6)&15] |= uint64(1) << (uint(y) & 63)
@@ -4088,7 +4096,6 @@ func (b *codeBlock) decodeSignColRaw(cM uint32, sBase, x, y, r, mi, plane int, r
 	cM |= (uint32(1) << (ur + 1)) | (neg << (ur + 9))
 	if !b.hasSig {
 		b.hasSig = true
-		b.colDirtyLen = len(b.colStates)
 		b.colDirtyStripes = (b.height + 3) >> 2
 	}
 	b.rowSig[(y>>6)&15] |= uint64(1) << (uint(y) & 63)
