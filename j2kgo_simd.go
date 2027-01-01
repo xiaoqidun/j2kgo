@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -51,6 +51,13 @@ const (
 	syccQ16CrG     int32   = -46802
 	syccQ16CbB     int32   = 116130
 	syccQ16Half    int32   = 32768
+)
+
+// w97InvF64Consts、w97FwdF64Consts与w97InvF32Consts保存9/7融合SIMD核的精确常量表
+var (
+	w97InvF64Consts = [6]float64{liftScale, invLiftScale, -liftDelta, -liftGamma, -liftBeta, -liftAlpha}
+	w97FwdF64Consts = [6]float64{invLiftScale, liftScale, liftAlpha, liftBeta, liftGamma, liftDelta}
+	w97InvF32Consts = [6]float32{liftScale32, invLiftScale32, -liftDelta32, -liftGamma32, -liftBeta32, -liftAlpha32}
 )
 
 // lift53InvPredictRowGeneric 纯Go执行单行5/3垂直逆变换偶位预测步骤
@@ -1008,23 +1015,24 @@ func packRGBAU8ToRGBAGeneric(dst, r, g, b, a []byte) {
 	}
 }
 
-// collectSigNegU16Generic 纯Go扫描最多256个状态字并收集显著样本下标与符号位
-// 入参: states 条带状态字切片, out 目标打包输出切片
-// 返回: int 收集到的显著样本数
-func collectSigNegU16Generic(states, out []uint16) int {
-	n := len(states)
+// deinterleaveRGBA8Generic 纯Go单趟解交错8位RGBA像素行到4个通道平面
+// 入参: rDst 红通道目标行, gDst 绿通道目标行, bDst 蓝通道目标行, aDst 透明通道目标行, src 交错RGBA源行
+func deinterleaveRGBA8Generic(rDst, gDst, bDst, aDst, src []byte) {
+	n := len(rDst)
 	if n == 0 {
-		return 0
+		return
 	}
-	_ = out[n-1]
-	count := 0
-	for i, st := range states {
-		if st&t1Sig != 0 {
-			out[count] = uint16(i) | ((st & t1Neg) << 2)
-			count++
-		}
+	_ = gDst[n-1]
+	_ = bDst[n-1]
+	_ = aDst[n-1]
+	_ = src[n*4-1]
+	for i := range n {
+		off := i << 2
+		rDst[i] = src[off]
+		gDst[i] = src[off+1]
+		bDst[i] = src[off+2]
+		aDst[i] = src[off+3]
 	}
-	return count
 }
 
 // ictInverseF64Generic 纯Go执行float64不可逆分量逆变换，显式禁止FMA保证跨架构逐位一致
@@ -1359,4 +1367,445 @@ func waveletRows53Inverse4Generic(data []int32, stride, w, originX int, loBuf []
 		hiOff = lowCount + 2
 	}
 	waveletRows53Inverse4TailI32(data, stride, w, even, lowCount, dstOff, hiOff, mainPairs, 0, loBuf, &state)
+}
+
+// waveletRows53Forward4TailI32 完成4行交错5/3水平正变换的尾标量循环、边界写出与高频回拷
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, even 起点奇偶性, lowCount 低频样本数, highCount 高频样本数, srcOff 源读起点偏移, dstLoOff 低频写起点偏移, dstHiOff 高频写起点偏移, mainPairs 主循环总对数, donePairs 已向量处理对数, hiBuf 4行高频暂存缓冲, state 4行状态数组
+func waveletRows53Forward4TailI32(data []int32, stride, w, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, donePairs int, hiBuf []int32, state *[8]int32) {
+	for r := range 4 {
+		row := data[r*stride : r*stride+w]
+		hi := hiBuf[r*highCount : (r+1)*highCount]
+		sPrev, dPrev := state[r], state[4+r]
+		for t := donePairs; t < mainPairs; t++ {
+			srcIdx := srcOff + t*2
+			dCur, sNext := row[srcIdx], row[srcIdx+1]
+			dOut := dCur - ((sPrev + sNext) >> 1)
+			hi[dstHiOff+t] = dOut
+			row[dstLoOff+t] = sPrev + ((dPrev + dOut + 2) >> 2)
+			sPrev, dPrev = sNext, dOut
+		}
+		if (even == 0 && lowCount == highCount) || (even == 1 && highCount > lowCount) {
+			dLast := row[w-1] - ((sPrev + sPrev) >> 1)
+			hi[highCount-1] = dLast
+			row[lowCount-1] = sPrev + ((dPrev + dLast + 2) >> 2)
+		} else {
+			row[lowCount-1] = sPrev + ((dPrev + dPrev + 2) >> 2)
+		}
+		copy(row[lowCount:w], hi)
+	}
+}
+
+// waveletRows53Forward4Generic 纯Go原地执行4行交错int32水平5/3正小波变换并分区写回
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, hiBuf 长度不小于4*highCount的高频临时缓冲
+func waveletRows53Forward4Generic(data []int32, stride, w, originX int, hiBuf []int32) {
+	if w <= 0 {
+		return
+	}
+	even := originX & 1
+	if w == 1 {
+		if even != 0 {
+			for r := range 4 {
+				data[r*stride] <<= 1
+			}
+		}
+		return
+	}
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	if w < 10 {
+		scratch := hiBuf[:w]
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			wavelet53ForwardInto(scratch, row, originX)
+			waveletRepack(row, scratch, originX)
+		}
+		return
+	}
+	var state [8]int32
+	var mainPairs, srcOff, dstLoOff, dstHiOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			s0, d0, s1 := row[0], row[1], row[2]
+			d0Out := d0 - ((s0 + s1) >> 1)
+			hiBuf[r*highCount] = d0Out
+			row[0] = s0 + ((d0Out + d0Out + 2) >> 2)
+			state[r] = s1
+			state[4+r] = d0Out
+		}
+		mainPairs = lowCount - 2
+		srcOff = 3
+		dstLoOff = 1
+		dstHiOff = 1
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			d0, s0 := row[0], row[1]
+			d0Out := d0 - ((s0 + s0) >> 1)
+			hiBuf[r*highCount] = d0Out
+			state[r] = s0
+			state[4+r] = d0Out
+		}
+		mainPairs = lowCount - 1
+		srcOff = 2
+		dstLoOff = 0
+		dstHiOff = 1
+	}
+	waveletRows53Forward4TailI32(data, stride, w, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, 0, hiBuf, &state)
+}
+
+// lift97ColInvStepF64Generic 纯Go执行9/7 float64垂直逆变换单步融合提升（显式禁止FMA）
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func lift97ColInvStepF64Generic(outEven, outOdd, loSrc, hiSrc []float64, state *[4 * 64]float64) {
+	n := len(outEven)
+	if n == 0 {
+		return
+	}
+	_ = outOdd[n-1]
+	_ = loSrc[n-1]
+	_ = hiSrc[n-1]
+	sH0 := state[0:n]
+	sE1 := state[64 : 64+n]
+	sO1 := state[128 : 128+n]
+	sE2 := state[192 : 192+n]
+	for i := range n {
+		l0 := loSrc[i] * liftScale
+		h0 := hiSrc[i] * invLiftScale
+		prevH0, prevE1, prevO1, prevE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+		e1 := l0 + float64((-liftDelta)*(prevH0+h0))
+		o1 := prevH0 + float64((-liftGamma)*(prevE1+e1))
+		e2 := prevE1 + float64((-liftBeta)*(prevO1+o1))
+		o2 := prevO1 + float64((-liftAlpha)*(prevE2+e2))
+		outEven[i] = prevE2
+		outOdd[i] = o2
+		sH0[i], sE1[i], sO1[i], sE2[i] = h0, e1, o1, e2
+	}
+}
+
+// lift97ColFwdStepF64Generic 纯Go执行9/7 float64垂直正变换单步融合提升与缩放（显式禁止FMA）
+// 入参: outLo 低频输出行, outHi 高频输出行, oSrc 奇源行, eSrc 偶源行, state 4行状态缓冲
+func lift97ColFwdStepF64Generic(outLo, outHi, oSrc, eSrc []float64, state *[4 * 64]float64) {
+	n := len(outLo)
+	if n == 0 {
+		return
+	}
+	_ = outHi[n-1]
+	_ = oSrc[n-1]
+	_ = eSrc[n-1]
+	sE0 := state[0:n]
+	sO1 := state[64 : 64+n]
+	sE1 := state[128 : 128+n]
+	sO2 := state[192 : 192+n]
+	for i := range n {
+		prevE0, prevO1, prevE1, prevO2 := sE0[i], sO1[i], sE1[i], sO2[i]
+		eIn := eSrc[i]
+		o1 := oSrc[i] + float64(liftAlpha*(prevE0+eIn))
+		e1 := prevE0 + float64(liftBeta*(prevO1+o1))
+		o2 := prevO1 + float64(liftGamma*(prevE1+e1))
+		e2 := prevE1 + float64(liftDelta*(prevO2+o2))
+		outLo[i] = e2 * invLiftScale
+		outHi[i] = prevO2 * liftScale
+		sE0[i], sO1[i], sE1[i], sO2[i] = eIn, o1, e1, o2
+	}
+}
+
+// lift97ColInvStepF32Generic 纯Go执行9/7 float32垂直逆变换单步融合提升（显式禁止FMA）
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func lift97ColInvStepF32Generic(outEven, outOdd, loSrc, hiSrc []float32, state *[4 * 64]float32) {
+	n := len(outEven)
+	if n == 0 {
+		return
+	}
+	_ = outOdd[n-1]
+	_ = loSrc[n-1]
+	_ = hiSrc[n-1]
+	sH0 := state[0:n]
+	sE1 := state[64 : 64+n]
+	sO1 := state[128 : 128+n]
+	sE2 := state[192 : 192+n]
+	for i := range n {
+		l0 := loSrc[i] * liftScale32
+		h0 := hiSrc[i] * invLiftScale32
+		prevH0, prevE1, prevO1, prevE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+		e1 := l0 + float32((-liftDelta32)*(prevH0+h0))
+		o1 := prevH0 + float32((-liftGamma32)*(prevE1+e1))
+		e2 := prevE1 + float32((-liftBeta32)*(prevO1+o1))
+		o2 := prevO1 + float32((-liftAlpha32)*(prevE2+e2))
+		outEven[i] = prevE2
+		outOdd[i] = o2
+		sH0[i], sE1[i], sO1[i], sE2[i] = h0, e1, o1, e2
+	}
+}
+
+// waveletRow97InverseF64Tail 完成单行9/7 float64流式逆变换的尾标量循环与边界排空
+// 入参: row 目标行, loScratch 低频备份行, even 起点奇偶性, lowCount 低频数, highCount 高频数, dstOff 写起点, hiOff 高频读起点, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4状态数组
+func waveletRow97InverseF64Tail(row, loScratch []float64, even, lowCount, highCount, dstOff, hiOff, mainPairs, donePairs int, state *[4]float64) {
+	w := len(row)
+	sH0, sE1, sO1, sE2 := state[0], state[1], state[2], state[3]
+	for t := donePairs; t < mainPairs; t++ {
+		l0 := loScratch[2+t] * liftScale
+		h0 := row[hiOff+t] * invLiftScale
+		e1 := l0 + float64((-liftDelta)*(sH0+h0))
+		o1 := sH0 + float64((-liftGamma)*(sE1+e1))
+		e2 := sE1 + float64((-liftBeta)*(sO1+o1))
+		o2 := sO1 + float64((-liftAlpha)*(sE2+e2))
+		d := dstOff + t*2
+		row[d] = sE2
+		row[d+1] = o2
+		sH0, sE1, sO1, sE2 = h0, e1, o1, e2
+	}
+	if w&1 == even {
+		o1Last := sH0 + float64((-liftGamma)*(sE1+sE1))
+		e2Last := sE1 + float64((-liftBeta)*(sO1+o1Last))
+		o2Prev := sO1 + float64((-liftAlpha)*(sE2+e2Last))
+		o2Last := o1Last + float64((-liftAlpha)*(e2Last+e2Last))
+		row[w-4] = sE2
+		row[w-3] = o2Prev
+		row[w-2] = e2Last
+		row[w-1] = o2Last
+		return
+	}
+	l0Last := loScratch[lowCount-1] * liftScale
+	e1Last := l0Last + float64((-liftDelta)*(sH0+sH0))
+	o1Last := sH0 + float64((-liftGamma)*(sE1+e1Last))
+	e2Prev := sE1 + float64((-liftBeta)*(sO1+o1Last))
+	o2Prev := sO1 + float64((-liftAlpha)*(sE2+e2Prev))
+	e2Last := e1Last + float64((-liftBeta)*(o1Last+o1Last))
+	o2Last := o1Last + float64((-liftAlpha)*(e2Prev+e2Last))
+	row[w-5] = sE2
+	row[w-4] = o2Prev
+	row[w-3] = e2Prev
+	row[w-2] = o2Last
+	row[w-1] = e2Last
+}
+
+// waveletRow97ForwardF64Tail 完成单行9/7 float64流式正变换的尾标量循环、边界排空与高频回拷
+// 入参: row 源/目标行, hiScratch 高频暂存行, even 起点奇偶性, lowCount 低频数, highCount 高频数, srcOff 源读起点, dstLoOff 低频写起点, dstHiOff 高频写起点, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4状态数组
+func waveletRow97ForwardF64Tail(row, hiScratch []float64, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, donePairs int, state *[4]float64) {
+	w := len(row)
+	sE0, sO1, sE1, sO2 := state[0], state[1], state[2], state[3]
+	for t := donePairs; t < mainPairs; t++ {
+		srcIdx := srcOff + t*2
+		oIn, eIn := row[srcIdx], row[srcIdx+1]
+		o1 := oIn + float64(liftAlpha*(sE0+eIn))
+		e1 := sE0 + float64(liftBeta*(sO1+o1))
+		o2 := sO1 + float64(liftGamma*(sE1+e1))
+		e2 := sE1 + float64(liftDelta*(sO2+o2))
+		row[dstLoOff+t] = e2 * invLiftScale
+		hiScratch[dstHiOff+t] = sO2 * liftScale
+		sE0, sO1, sE1, sO2 = eIn, o1, e1, o2
+	}
+	if (even == 0 && lowCount == highCount) || (even == 1 && highCount > lowCount) {
+		o1Last := row[w-1] + float64(liftAlpha*(sE0+sE0))
+		e1Last := sE0 + float64(liftBeta*(sO1+o1Last))
+		o2Prev := sO1 + float64(liftGamma*(sE1+e1Last))
+		e2Prev := sE1 + float64(liftDelta*(sO2+o2Prev))
+		o2Last := o1Last + float64(liftGamma*(e1Last+e1Last))
+		e2Last := e1Last + float64(liftDelta*(o2Prev+o2Last))
+		row[lowCount-2] = e2Prev * invLiftScale
+		row[lowCount-1] = e2Last * invLiftScale
+		hiScratch[highCount-3] = sO2 * liftScale
+		hiScratch[highCount-2] = o2Prev * liftScale
+		hiScratch[highCount-1] = o2Last * liftScale
+	} else {
+		e1Last := sE0 + float64(liftBeta*(sO1+sO1))
+		o2Last := sO1 + float64(liftGamma*(sE1+e1Last))
+		e2Prev := sE1 + float64(liftDelta*(sO2+o2Last))
+		e2Last := e1Last + float64(liftDelta*(o2Last+o2Last))
+		row[lowCount-2] = e2Prev * invLiftScale
+		row[lowCount-1] = e2Last * invLiftScale
+		hiScratch[highCount-2] = sO2 * liftScale
+		hiScratch[highCount-1] = o2Last * liftScale
+	}
+	copy(row[lowCount:w], hiScratch[:highCount])
+}
+
+// waveletRow97InverseF32Tail 完成单行9/7 float32流式逆变换的尾标量循环与边界排空
+// 入参: row 目标行, loScratch 低频备份行, even 起点奇偶性, lowCount 低频数, highCount 高频数, dstOff 写起点, hiOff 高频读起点, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4状态数组
+func waveletRow97InverseF32Tail(row, loScratch []float32, even, lowCount, highCount, dstOff, hiOff, mainPairs, donePairs int, state *[4]float32) {
+	w := len(row)
+	sH0, sE1, sO1, sE2 := state[0], state[1], state[2], state[3]
+	for t := donePairs; t < mainPairs; t++ {
+		l0 := loScratch[2+t] * liftScale32
+		h0 := row[hiOff+t] * invLiftScale32
+		e1 := l0 + float32((-liftDelta32)*(sH0+h0))
+		o1 := sH0 + float32((-liftGamma32)*(sE1+e1))
+		e2 := sE1 + float32((-liftBeta32)*(sO1+o1))
+		o2 := sO1 + float32((-liftAlpha32)*(sE2+e2))
+		d := dstOff + t*2
+		row[d] = sE2
+		row[d+1] = o2
+		sH0, sE1, sO1, sE2 = h0, e1, o1, e2
+	}
+	if w&1 == even {
+		o1Last := sH0 + float32((-liftGamma32)*(sE1+sE1))
+		e2Last := sE1 + float32((-liftBeta32)*(sO1+o1Last))
+		o2Prev := sO1 + float32((-liftAlpha32)*(sE2+e2Last))
+		o2Last := o1Last + float32((-liftAlpha32)*(e2Last+e2Last))
+		row[w-4] = sE2
+		row[w-3] = o2Prev
+		row[w-2] = e2Last
+		row[w-1] = o2Last
+		return
+	}
+	l0Last := loScratch[lowCount-1] * liftScale32
+	e1Last := l0Last + float32((-liftDelta32)*(sH0+sH0))
+	o1Last := sH0 + float32((-liftGamma32)*(sE1+e1Last))
+	e2Prev := sE1 + float32((-liftBeta32)*(sO1+o1Last))
+	o2Prev := sO1 + float32((-liftAlpha32)*(sE2+e2Prev))
+	e2Last := e1Last + float32((-liftBeta32)*(o1Last+o1Last))
+	o2Last := o1Last + float32((-liftAlpha32)*(e2Prev+e2Last))
+	row[w-5] = sE2
+	row[w-4] = o2Prev
+	row[w-3] = e2Prev
+	row[w-2] = o2Last
+	row[w-1] = e2Last
+}
+
+// bswapU16Generic 纯Go将小端uint16字节行翻转为大端uint16字节行
+// 入参: dst 大端输出行, src 小端输入行
+func bswapU16Generic(dst, src []byte) {
+	n := len(src) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = src[n*2-1]
+	for i := range n {
+		off := i * 2
+		dst[off], dst[off+1] = src[off+1], src[off]
+	}
+}
+
+// packRGBU16ToRGBA64OpaqueGeneric 纯Go将3个小端uint16分量行翻转字节序并打包为不透明大端RGBA64行
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func packRGBU16ToRGBA64OpaqueGeneric(dst, r, g, b []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	for i := range n {
+		so := i * 2
+		do := i * 8
+		dst[do], dst[do+1] = r[so+1], r[so]
+		dst[do+2], dst[do+3] = g[so+1], g[so]
+		dst[do+4], dst[do+5] = b[so+1], b[so]
+		dst[do+6], dst[do+7] = 0xff, 0xff
+	}
+}
+
+// packRGBAU16ToRGBA64Generic 纯Go将4个小端uint16分量行翻转字节序并打包为大端RGBA64行
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func packRGBAU16ToRGBA64Generic(dst, r, g, b, a []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	_ = a[n*2-1]
+	for i := range n {
+		so := i * 2
+		do := i * 8
+		dst[do], dst[do+1] = r[so+1], r[so]
+		dst[do+2], dst[do+3] = g[so+1], g[so]
+		dst[do+4], dst[do+5] = b[so+1], b[so]
+		dst[do+6], dst[do+7] = a[so+1], a[so]
+	}
+}
+
+// scale12ToU16 将12位无符号样本无除法精确缩放为16位满量程样本，对全范围与(min(v,4095)*65535+2047)/4095逐值等价
+// 入参: v 原始小端16位样本
+// 返回: uint16 16位满量程样本
+func scale12ToU16(v uint16) uint16 {
+	if v > 4095 {
+		v = 4095
+	}
+	return (v << 4) + uint16((uint32(v+136)*61456)>>24)
+}
+
+// scale12ToU16BEGeneric 纯Go将小端12位uint16行无损缩放并按大端写出
+// 入参: dst 大端16位输出行, src 小端12位输入行
+func scale12ToU16BEGeneric(dst, src []byte) {
+	n := len(src) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = src[n*2-1]
+	for i := range n {
+		binary.BigEndian.PutUint16(dst[i*2:], scale12ToU16(binary.LittleEndian.Uint16(src[i*2:])))
+	}
+}
+
+// packRGB12ToRGBA64OpaqueGeneric 纯Go将3个小端12位分量行无损缩放并打包为不透明大端RGBA64行
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func packRGB12ToRGBA64OpaqueGeneric(dst, r, g, b []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	for i := range n {
+		so := i * 2
+		do := i * 8
+		binary.BigEndian.PutUint16(dst[do:], scale12ToU16(binary.LittleEndian.Uint16(r[so:])))
+		binary.BigEndian.PutUint16(dst[do+2:], scale12ToU16(binary.LittleEndian.Uint16(g[so:])))
+		binary.BigEndian.PutUint16(dst[do+4:], scale12ToU16(binary.LittleEndian.Uint16(b[so:])))
+		dst[do+6], dst[do+7] = 0xff, 0xff
+	}
+}
+
+// packRGBA12ToRGBA64Generic 纯Go将4个小端12位分量行无损缩放并打包为大端RGBA64行
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func packRGBA12ToRGBA64Generic(dst, r, g, b, a []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	_ = a[n*2-1]
+	for i := range n {
+		so := i * 2
+		do := i * 8
+		binary.BigEndian.PutUint16(dst[do:], scale12ToU16(binary.LittleEndian.Uint16(r[so:])))
+		binary.BigEndian.PutUint16(dst[do+2:], scale12ToU16(binary.LittleEndian.Uint16(g[so:])))
+		binary.BigEndian.PutUint16(dst[do+4:], scale12ToU16(binary.LittleEndian.Uint16(b[so:])))
+		binary.BigEndian.PutUint16(dst[do+6:], scale12ToU16(binary.LittleEndian.Uint16(a[so:])))
+	}
+}
+
+// iccMatrix3x3F64Generic 纯Go执行3x3 ICC线性矩阵行向量乘加，显式禁止FMA保证跨架构逐位一致
+// 入参: dstR R输出, dstG G输出, dstB B输出, srcR R输入, srcG G输入, srcB B输入, mat 行优先3x3矩阵
+func iccMatrix3x3F64Generic(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[9]float64) {
+	n := len(srcR)
+	if n == 0 {
+		return
+	}
+	_ = dstR[n-1]
+	_ = dstG[n-1]
+	_ = dstB[n-1]
+	_ = srcG[n-1]
+	_ = srcB[n-1]
+	m00, m01, m02 := mat[0], mat[1], mat[2]
+	m10, m11, m12 := mat[3], mat[4], mat[5]
+	m20, m21, m22 := mat[6], mat[7], mat[8]
+	for i := range n {
+		lr, lg, lb := srcR[i], srcG[i], srcB[i]
+		dstR[i] = (float64(m00*lr) + float64(m01*lg)) + float64(m02*lb)
+		dstG[i] = (float64(m10*lr) + float64(m11*lg)) + float64(m12*lb)
+		dstB[i] = (float64(m20*lr) + float64(m21*lg)) + float64(m22*lb)
+	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,19 +32,27 @@ var errTilePartEnd = errors.New("end of tile-part")
 // halfExpTable 预计算0.5*2^k查找表，与math.Ldexp逐位等价
 var halfExpTable = makeHalfExpTable()
 
-// Decoder 保存输入、解码索引与可复用小波工作池，输入流由调用方关闭
+// decoderMeta 保存解码器构造完成后全程只读的不可变输入源、码流索引、图像信息与解码选项
+type decoderMeta struct {
+	source  *inputSource
+	index   *streamIndex
+	info    Info
+	options DecodeOptions
+}
+
+// Decoder 保存不可变元数据、有锁共享缓存与可复用小波工作池，输入流由调用方关闭
 // 使用后不可复制；关闭解码器前，调用方须保持输入内容可读且不变
-// 同一解码器的并发及重入调用共用内部内存预算
+// 同一解码器的并发只读解码调用安全并行并共用内部内存预算
 type Decoder struct {
-	mu              sync.Mutex
-	source          *inputSource
-	index           *streamIndex
-	info            Info
-	options         DecodeOptions
+	mu sync.RWMutex
+	*decoderMeta
+	stateMu         sync.Mutex
 	cache           []tileCache
+	cacheReduce     int
+	inFlightMem     uint64
+	activeDecodes   int
 	wavelet         *waveletPool
 	tilePools       []*waveletPool
-	heldMemory      uint64
 	losslessChecked bool
 	losslessValue   bool
 	closed          bool
@@ -171,15 +179,16 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, err
 	}
 	workers := d.options.Workers
-	if memory >= d.options.Limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "display memory", Limit: d.options.Limits.MaxMemoryBytes, Required: memory + 1}
+	if memory >= limits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "display memory", Limit: limits.MaxMemoryBytes, Required: memory + 1}
 	}
-	d.options.Limits.MaxMemoryBytes -= memory
-	if canDirectDisplay(info, plan) {
+	decodeLimits := limits
+	decodeLimits.MaxMemoryBytes -= memory
+	if canDirectDisplayTiles(d.index, d.options.Reduce, info, plan) {
 		m, err := func() (image.Image, error) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			m, err := d.decodeDirectDisplay(ctx, plan)
+			m, err := d.decodeDirectDisplay(ctx, plan, decodeLimits)
 			d.releaseIndex()
 			return m, err
 		}()
@@ -191,14 +200,22 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	raster, pool, err := func() (*Raster, *waveletPool, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		raster, err := d.decodeRegionPooled(ctx, d.info.Bounds, true)
-		pool := d.wavelet
+		raster, err := d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, decodeLimits, true)
+		pool := d.borrowWaveletPool(workers)
 		d.releaseIndex()
 		return raster, pool, err
 	}()
 	if err != nil {
+		if pool != nil {
+			releaseWaveletPool(pool)
+		}
 		return nil, err
 	}
+	defer func() {
+		if pool != nil {
+			releaseWaveletPool(pool)
+		}
+	}()
 	defer raster.release()
 	live := rasterMetadataSize(raster.info) + uint64(len(info.ICCProfile))
 	for _, component := range raster.components {
@@ -249,7 +266,7 @@ func newDecoderFromSource(ctx context.Context, source *inputSource, options Deco
 		return nil, FormatError("requested resolution reduction exceeds decomposition levels")
 	}
 	options.Warning = nil
-	return &Decoder{source: source, index: index, info: index.info, options: options}, nil
+	return &Decoder{decoderMeta: &decoderMeta{source: source, index: index, info: index.info, options: options}}, nil
 }
 
 // decodeOptions 校验解码选项并填充默认资源限制
@@ -1290,51 +1307,27 @@ func storeBlockCoefficients(decoded *codeBlock, blockBounds, bandBounds image.Re
 	}
 	dstBaseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
 	dstBaseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
-	if decoded.useColStates {
-		if reversible {
-			if result.int32s != nil {
-				if decoded.use32 {
-					storeBlockCoefficientsI32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
-					return
-				}
-				storeBlockCoefficientsI32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
-				return
-			}
-			storeBlockCoefficientsI64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.integers)
-			return
-		}
-		if result.float32s != nil {
-			if decoded.use32 {
-				storeBlockCoefficientsF32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
-				return
-			}
-			storeBlockCoefficientsF32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
-			return
-		}
-		storeBlockCoefficientsF64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
-		return
-	}
 	if reversible {
 		if result.int32s != nil {
 			if decoded.use32 {
-				storeBlockCoefficientsI32U32(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
+				storeBlockCoefficientsI32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
 				return
 			}
-			storeBlockCoefficientsI32U64(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
+			storeBlockCoefficientsI32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.int32s)
 			return
 		}
-		storeBlockCoefficientsI64(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.integers)
+		storeBlockCoefficientsI64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, result.integers)
 		return
 	}
 	if result.float32s != nil {
 		if decoded.use32 {
-			storeBlockCoefficientsF32U32(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
+			storeBlockCoefficientsF32U32Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
 			return
 		}
-		storeBlockCoefficientsF32U64(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
+		storeBlockCoefficientsF32U64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.float32s)
 		return
 	}
-	storeBlockCoefficientsF64(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
+	storeBlockCoefficientsF64Col(decoded, bw, bh, dstBaseX, dstBaseY, stride, scale, result.floats)
 }
 
 // storeBlockCoefficientsI32U32Col 直读列打包状态并将32位幅度无损系数写回int32瓦片缓冲
@@ -1752,456 +1745,14 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 	}
 }
 
-// storeBlockCoefficientsI32U32 按4行条带SIMD收集显著状态字并将32位幅度无损系数写回int32瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
-func storeBlockCoefficientsI32U32(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
-	states, mag32, lowest := decoded.states, decoded.mag32, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	var midBit32 uint32
-	if uniformLow && decoded.commonLow > 0 {
-		midBit32 = uint32(1) << (decoded.commonLow - 1)
-	}
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				if uniformLow {
-					if rem == 4 {
-						for _, h := range hits[:n] {
-							cx := int(h&0xff) >> 2
-							r := int(h & 3)
-							if v := mag32[mOff[r]+cx]; v != 0 {
-								val := int32(v | midBit32)
-								neg := -int32(h >> 15)
-								dst[dOff[r]+cx] = (val ^ neg) - neg
-							}
-						}
-						continue
-					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						cx := int(h&0xff) >> 2
-						if v := mag32[mOff[r]+cx]; v != 0 {
-							val := int32(v | midBit32)
-							neg := -int32(h >> 15)
-							dst[dOff[r]+cx] = (val ^ neg) - neg
-						}
-					}
-					continue
-				}
-				if rem == 4 {
-					for _, h := range hits[:n] {
-						cx := int(h&0xff) >> 2
-						r := int(h & 3)
-						mi := mOff[r] + cx
-						if v := mag32[mi]; v != 0 {
-							if low := lowest[mi]; low > 0 {
-								v |= uint32(1) << (low - 1)
-							}
-							val := int32(v)
-							neg := -int32(h >> 15)
-							dst[dOff[r]+cx] = (val ^ neg) - neg
-						}
-					}
-					continue
-				}
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag32[mi]; v != 0 {
-						if low := lowest[mi]; low > 0 {
-							v |= uint32(1) << (low - 1)
-						}
-						val := int32(v)
-						neg := -int32(h >> 15)
-						dst[dOff[r]+cx] = (val ^ neg) - neg
-					}
-				}
-			}
-		}
-	}
-}
-
-// storeBlockCoefficientsI32U64 将64位幅度无损系数写回int32瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
-func storeBlockCoefficientsI32U64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int32) {
-	states, mag64, lowest := decoded.states, decoded.magnitude, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
-	}
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag64[mi]; v != 0 {
-						if uniformLow {
-							v |= midBit64
-						} else if low := lowest[mi]; low > 0 {
-							v |= uint64(1) << (low - 1)
-						}
-						val := int32(v)
-						neg := -int32(h >> 15)
-						dst[dOff[r]+cx] = (val ^ neg) - neg
-					}
-				}
-			}
-		}
-	}
-}
-
-// storeBlockCoefficientsI64 按4行条带SIMD收集显著状态字并将无损系数写回int64瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, dst 目标样本切片
-func storeBlockCoefficientsI64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, dst []int64) {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
-	}
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						cx := int(h&0xff) >> 2
-						mi := mOff[r] + cx
-						if v := uint64(mag32[mi]); v != 0 {
-							if uniformLow {
-								v |= midBit64
-							} else if low := lowest[mi]; low > 0 {
-								v |= uint64(1) << (low - 1)
-							}
-							val := int64(v)
-							neg := -int64(h >> 15)
-							dst[dOff[r]+cx] = (val ^ neg) - neg
-						}
-					}
-					continue
-				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag64[mi]; v != 0 {
-						if uniformLow {
-							v |= midBit64
-						} else if low := lowest[mi]; low > 0 {
-							v |= uint64(1) << (low - 1)
-						}
-						val := int64(v)
-						neg := -int64(h >> 15)
-						dst[dOff[r]+cx] = (val ^ neg) - neg
-					}
-				}
-			}
-		}
-	}
-}
-
-// storeBlockCoefficientsF32U32 按4行条带SIMD收集显著状态字并将32位幅度反量化系数写回float32瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
-func storeBlockCoefficientsF32U32(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
-	states, mag32, lowest := decoded.states, decoded.mag32, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	commonHalf := halfExpTable[decoded.commonLow]
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				if uniformLow {
-					if rem == 4 {
-						for _, h := range hits[:n] {
-							cx := int(h&0xff) >> 2
-							r := int(h & 3)
-							if v := mag32[mOff[r]+cx]; v != 0 {
-								val := float32((float64(v) + commonHalf) * scale)
-								dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-							}
-						}
-						continue
-					}
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						cx := int(h&0xff) >> 2
-						if v := mag32[mOff[r]+cx]; v != 0 {
-							val := float32((float64(v) + commonHalf) * scale)
-							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-						}
-					}
-					continue
-				}
-				if rem == 4 {
-					for _, h := range hits[:n] {
-						cx := int(h&0xff) >> 2
-						r := int(h & 3)
-						mi := mOff[r] + cx
-						if v := mag32[mi]; v != 0 {
-							val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
-							dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-						}
-					}
-					continue
-				}
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag32[mi]; v != 0 {
-						val := float32((float64(v) + halfExpTable[lowest[mi]]) * scale)
-						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-					}
-				}
-			}
-		}
-	}
-}
-
-// storeBlockCoefficientsF32U64 将64位幅度反量化系数写回float32瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
-func storeBlockCoefficientsF32U64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float32) {
-	states, mag64, lowest := decoded.states, decoded.magnitude, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	commonHalf := halfExpTable[decoded.commonLow]
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag64[mi]; v != 0 {
-						half := commonHalf
-						if !uniformLow {
-							half = halfExpTable[lowest[mi]]
-						}
-						val := float32((float64(v) + half) * scale)
-						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (uint32(h&0x8000) << 16))
-					}
-				}
-			}
-		}
-	}
-}
-
-// storeBlockCoefficientsF64 按4行条带SIMD收集显著状态字并将反量化系数写回float64瓦片缓冲
-// 入参: decoded 已解码码块, bw 码块宽, bh 码块高, dstBaseX 目标起始横坐标, dstBaseY 目标起始纵坐标, stride 目标行跨度, scale 量化步长, dst 目标样本切片
-func storeBlockCoefficientsF64(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY, stride int, scale float64, dst []float64) {
-	states, lowest := decoded.states, decoded.lowest
-	stripeStride := decoded.stripeStride
-	uniformLow := decoded.uniformLow
-	commonHalf := halfExpTable[decoded.commonLow]
-	var hits [256]uint16
-	rowWords := (bh + 63) >> 6
-	for word := range rowWords {
-		wMask := decoded.rowSig[word]
-		for wMask != 0 {
-			nibble := bits.TrailingZeros64(wMask) >> 2
-			wMask &^= uint64(0xf) << (nibble << 2)
-			sIdx := word<<4 + nibble
-			y := sIdx << 2
-			if y >= bh {
-				break
-			}
-			rem := min(4, bh-y)
-			sBase := sIdx*stripeStride + 4
-			src0 := y * bw
-			dst0 := (dstBaseY+y)*stride + dstBaseX
-			for x0 := 0; x0 < bw; x0 += 64 {
-				chunk := min(64, bw-x0)
-				n := simdCollectSigNegU16(states[sBase+x0*4:sBase+(x0+chunk)*4], hits[:])
-				if n == 0 {
-					continue
-				}
-				mOff := [4]int{src0 + x0, src0 + bw + x0, src0 + bw*2 + x0, src0 + bw*3 + x0}
-				dOff := [4]int{dst0 + x0, dst0 + stride + x0, dst0 + stride*2 + x0, dst0 + stride*3 + x0}
-				if decoded.use32 {
-					mag32 := decoded.mag32
-					for _, h := range hits[:n] {
-						r := int(h & 3)
-						if r >= rem {
-							continue
-						}
-						cx := int(h&0xff) >> 2
-						mi := mOff[r] + cx
-						if v := mag32[mi]; v != 0 {
-							half := commonHalf
-							if !uniformLow {
-								half = halfExpTable[lowest[mi]]
-							}
-							val := (float64(v) + half) * scale
-							dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
-						}
-					}
-					continue
-				}
-				mag64 := decoded.magnitude
-				for _, h := range hits[:n] {
-					r := int(h & 3)
-					if r >= rem {
-						continue
-					}
-					cx := int(h&0xff) >> 2
-					mi := mOff[r] + cx
-					if v := mag64[mi]; v != 0 {
-						half := commonHalf
-						if !uniformLow {
-							half = halfExpTable[lowest[mi]]
-						}
-						val := (float64(v) + half) * scale
-						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64(h&0x8000) << 48))
-					}
-				}
-			}
-		}
-	}
-}
-
 // Info 返回完整分辨率的图像信息副本，解码器关闭后返回零值
 // 返回: Info 图像信息
 func (d *Decoder) Info() Info {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed || d.decoderMeta == nil {
+		return Info{}
+	}
 	return cloneInfo(d.info)
 }
 
@@ -2209,9 +1760,9 @@ func (d *Decoder) Info() Info {
 // 仅查主头与瓦片头参数，不解析数据包头，解码器关闭后返回false
 // 返回: bool 是否采用可逆无量化编码配置
 func (d *Decoder) Reversible() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return !d.closed && d.info.Reversible && d.options.Reduce == 0
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return !d.closed && d.decoderMeta != nil && d.info.Reversible && d.options.Reduce == 0
 }
 
 // Lossless 检查当前解码配置下图像是否采用可逆无量化且完整无截断的无损编码，仅解析包头不解码像素
@@ -2223,22 +1774,26 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed || d.decoderMeta == nil {
 		return false, fmt.Errorf("decoder is closed")
 	}
 	if !d.info.Reversible || d.options.Reduce > 0 {
 		return false, nil
 	}
+	d.stateMu.Lock()
 	if d.losslessChecked {
-		return d.losslessValue, nil
+		val := d.losslessValue
+		d.stateMu.Unlock()
+		return val, nil
 	}
-	limits, err := d.decodeLimits()
+	canCache := len(d.cache) == 0 && d.activeDecodes == 0 && len(d.index.tiles) <= 64
+	d.stateMu.Unlock()
+	limits, err := d.decodeLimits(d.options.Limits)
 	if err != nil {
 		return false, err
 	}
-	canCache := len(d.cache) == 0 && len(d.index.tiles) <= 64
 	cacheBudget := min(uint64(8<<20), limits.MaxMemoryBytes/4)
 	var cached []tileCache
 	var cachedUsed uint64
@@ -2251,25 +1806,25 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 	lossless := true
 	for tile := range d.index.tiles {
 		var prepared *tileDecoding
-		if existing := d.cachedTile(tile); existing != nil {
+		if existing := d.cachedTile(tile, 0); existing != nil {
 			prepared = existing
 		} else {
 			region := image.Rectangle{}
 			tileLimits := limits
 			keep := false
 			if canCache && cachedUsed < cacheBudget {
-				region = reduceBounds(d.index.tileBounds(tile), d.options.Reduce)
+				region = d.index.tileBounds(tile)
 				tileLimits.MaxMemoryBytes = min(limits.MaxMemoryBytes-cachedUsed, cacheBudget-cachedUsed)
 				keep = true
 			}
-			prepared, err = d.prepareTile(ctx, tile, region, tileLimits)
+			prepared, err = d.prepareTileReduce(ctx, tile, region, 0, tileLimits)
 			if err != nil && keep {
 				var limitErr *LimitError
 				if errors.As(err, &limitErr) {
 					canCache = false
 					cached = nil
 					cachedUsed = 0
-					prepared, err = d.prepareTile(ctx, tile, image.Rectangle{}, limits)
+					prepared, err = d.prepareTileReduce(ctx, tile, image.Rectangle{}, 0, limits)
 				}
 			}
 			if err != nil {
@@ -2320,11 +1875,14 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 			break
 		}
 	}
-	if len(cached) > 0 && len(d.cache) == 0 {
+	d.stateMu.Lock()
+	if len(cached) > 0 && len(d.cache) == 0 && d.activeDecodes == 0 {
 		d.cache = cached
+		d.cacheReduce = 0
 	}
 	d.losslessChecked = true
 	d.losslessValue = lossless
+	d.stateMu.Unlock()
 	return lossless, ctx.Err()
 }
 
@@ -2333,6 +1891,7 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 func (d *Decoder) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.stateMu.Lock()
 	for _, pool := range d.tilePools {
 		if pool != nil && pool != d.wavelet {
 			releaseWaveletPool(pool)
@@ -2343,31 +1902,38 @@ func (d *Decoder) Close() error {
 		releaseWaveletPool(d.wavelet)
 		d.wavelet = nil
 	}
-	d.releaseIndex()
-	d.closed = true
+	d.clearTileCacheLocked()
 	d.losslessChecked = false
 	d.losslessValue = false
-	d.info = Info{}
+	d.stateMu.Unlock()
+	d.decoderMeta = nil
+	d.closed = true
 	return nil
 }
 
-// Decode 解码原始分量，保留精度、符号和采样间隔
+// Decode 解码原始分量，保留精度、符号和采样间隔，支持并发只读调用
 // 入参: ctx 上下文
 // 返回: *Raster 原始图像, error 错误信息
 func (d *Decoder) Decode(ctx context.Context) (*Raster, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.decodeRegion(ctx, d.info.Bounds)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed || d.decoderMeta == nil {
+		return nil, fmt.Errorf("decoder is closed")
+	}
+	return d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, d.options.Limits, false)
 }
 
-// DecodeRegion 解码指定区域，输出坐标使用Reduce指定的分辨率
+// DecodeRegion 解码指定区域，输出坐标使用Reduce指定的分辨率，支持多Goroutine并发只读调用
 // 为显示保留的相邻样本不会扩大返回图像的边界
 // 入参: ctx 上下文, bounds 完整分辨率下的参考网格区域
 // 返回: *Raster 区域图像, error 错误信息
 func (d *Decoder) DecodeRegion(ctx context.Context, bounds image.Rectangle) (*Raster, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.decodeRegion(ctx, bounds)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed || d.decoderMeta == nil {
+		return nil, fmt.Errorf("decoder is closed")
+	}
+	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, d.options.Limits, false)
 }
 
 // ReadByte 读取包头字节，不越过瓦片分段
@@ -2393,18 +1959,18 @@ func (r *packetByteReader) ReadByte() (byte, error) {
 // 入参: size 目标尺寸，宽高须均为正数或均为零
 // 返回: int 分辨率缩减级数, error 参数或解码器状态错误
 func (d *Decoder) Reduction(size image.Point) (int, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.reduction(size)
 }
 
-// DecodeSize 按目标尺寸选择码流分辨率并解码原始分量，不进行像素重采样
-// 指定尺寸时仅覆盖本次解码的Reduce选项，零值沿用原选项
+// DecodeSize 按目标尺寸选择码流分辨率并解码原始分量，不进行像素重采样，支持并发只读调用
+// 指定尺寸时仅覆盖本次解码的Reduce参数，零值沿用原选项
 // 入参: ctx Context, size 目标参考网格尺寸，宽高须均为正数或均为零
 // 返回: *Raster 原始分量图像，尺寸可能大于目标, error 错误信息
 func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2413,25 +1979,114 @@ func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, er
 		return nil, err
 	}
 	if size == (image.Point{}) {
-		return d.decodeRegion(ctx, d.info.Bounds)
+		reduce = d.options.Reduce
 	}
-	d.clearTileCache()
-	oldReduce := d.options.Reduce
-	d.options.Reduce = reduce
-	defer func() {
-		d.clearTileCache()
-		d.options.Reduce = oldReduce
-	}()
-	return d.decodeRegion(ctx, d.info.Bounds)
+	return d.decodeRegionWithReduce(ctx, d.info.Bounds, reduce, d.options.Limits, false)
 }
 
 // releaseIndex 释放输入源、码流索引与瓦片缓存，保留持久化工作池供后续阶段复用
 func (d *Decoder) releaseIndex() {
-	d.source, d.index = nil, nil
-	d.clearTileCache()
+	d.stateMu.Lock()
+	d.clearTileCacheLocked()
+	d.stateMu.Unlock()
+	d.decoderMeta = nil
 }
 
-// ensureWaveletPool 惰性借用或原地扩容解码器复用的小波工作池，调用前须持有解码器锁
+// borrowWaveletPool 独占借用解码器缓存的小波工作池或从进程共享池新借一个，保证并发调用零争用
+// 入参: workers 请求并发上限
+// 返回: *waveletPool 独占小波工作池
+func (d *Decoder) borrowWaveletPool(workers int) *waveletPool {
+	n := resolveWorkers(workers)
+	if n <= 1 {
+		return nil
+	}
+	d.stateMu.Lock()
+	p := d.wavelet
+	d.wavelet = nil
+	d.stateMu.Unlock()
+	if p == nil {
+		return acquireWaveletPool(n)
+	}
+	if p.capacity() < n {
+		p.grow(n)
+	}
+	return p
+}
+
+// returnWaveletPool 归还独占小波工作池至解码器或进程级共享池
+// 入参: p 小波工作池
+func (d *Decoder) returnWaveletPool(p *waveletPool) {
+	if p == nil {
+		return
+	}
+	d.stateMu.Lock()
+	if !d.closed && d.wavelet == nil {
+		d.wavelet = p
+		d.stateMu.Unlock()
+		return
+	}
+	d.stateMu.Unlock()
+	releaseWaveletPool(p)
+}
+
+// borrowTilePools 为多瓦片并发解码独占借用一组持久化工作池
+// 入参: tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发数
+// 返回: []*waveletPool 持久化工作池切片
+func (d *Decoder) borrowTilePools(tileWorkers, innerWorkers int) []*waveletPool {
+	if tileWorkers <= 0 || innerWorkers <= 1 {
+		return nil
+	}
+	d.stateMu.Lock()
+	pools := d.tilePools
+	d.tilePools = nil
+	mainPool := d.wavelet
+	if mainPool != nil {
+		d.wavelet = nil
+	}
+	d.stateMu.Unlock()
+	if len(pools) < tileWorkers {
+		grown := make([]*waveletPool, tileWorkers)
+		copy(grown, pools)
+		pools = grown
+	}
+	if pools[0] == nil {
+		pools[0] = mainPool
+		mainPool = nil
+	}
+	if mainPool != nil {
+		d.returnWaveletPool(mainPool)
+	}
+	for i := range tileWorkers {
+		if pools[i] == nil {
+			pools[i] = acquireWaveletPool(innerWorkers)
+		} else if pools[i].capacity() < innerWorkers {
+			pools[i].grow(innerWorkers)
+		}
+	}
+	return pools
+}
+
+// returnTilePools 归还多瓦片并发借用的持久化工作池切片
+// 入参: pools 工作池切片
+func (d *Decoder) returnTilePools(pools []*waveletPool) {
+	if len(pools) == 0 {
+		return
+	}
+	d.stateMu.Lock()
+	if !d.closed && d.tilePools == nil {
+		d.tilePools = pools
+		d.stateMu.Unlock()
+		return
+	}
+	d.stateMu.Unlock()
+	for _, p := range pools {
+		if p != nil {
+			releaseWaveletPool(p)
+		}
+	}
+}
+
+// ensureWaveletPool 惰性借用或原地扩容解码器复用的小波工作池
 // 入参: workers 请求并发上限
 // 返回: *waveletPool 小波工作池
 func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
@@ -2439,6 +2094,8 @@ func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
 	if n <= 1 {
 		return nil
 	}
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
 	if d.wavelet == nil {
 		d.wavelet = acquireWaveletPool(n)
 	} else if d.wavelet.capacity() < n {
@@ -2447,115 +2104,129 @@ func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
 	return d.wavelet
 }
 
-// ensureTilePools 为多瓦片并发解码提供持久化小波工作池数组，首槽复用解码器主池，调用前须持有解码器锁
-// 入参: tileWorkers 瓦片级并发数, innerWorkers 单瓦片内并发数
-// 返回: []*waveletPool 持久化工作池切片
-func (d *Decoder) ensureTilePools(tileWorkers, innerWorkers int) []*waveletPool {
-	if tileWorkers <= 0 || innerWorkers <= 1 {
-		return nil
-	}
-	if len(d.tilePools) < tileWorkers {
-		grown := make([]*waveletPool, tileWorkers)
-		copy(grown, d.tilePools)
-		d.tilePools = grown
-	}
-	d.tilePools[0] = d.ensureWaveletPool(innerWorkers)
-	for i := 1; i < tileWorkers; i++ {
-		if d.tilePools[i] == nil {
-			d.tilePools[i] = acquireWaveletPool(innerWorkers)
-		} else if d.tilePools[i].capacity() < innerWorkers {
-			d.tilePools[i].grow(innerWorkers)
-		}
-	}
-	return d.tilePools[:tileWorkers]
-}
-
-// decodeRegion 分配独立区域图像并解码所需瓦片，调用前须持有解码器锁
+// decodeRegion 分配独立区域图像并解码所需瓦片
 // 入参: ctx Context, bounds 完整分辨率下的参考网格区域
 // 返回: *Raster 区域图像, error 错误信息
 func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Raster, error) {
-	return d.decodeRegionPooled(ctx, bounds, false)
+	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, d.options.Limits, false)
 }
 
-// decodeRegionPooled 按是否池化选项分配区域图像并解码所需瓦片，调用前须持有解码器锁
-// 入参: ctx Context, bounds 完整分辨率下的参考网格区域, pooled 是否使用有界平面池
+// decodeRegionWithReduce 按显式分辨率缩减级数和总预算并发只读解码目标区域，共享在途内存账本
+// 入参: ctx Context, bounds 完整分辨率下的参考网格区域, reduce 分辨率缩减级数, maxLimits 总内存限制, pooled 是否使用有界平面池
 // 返回: *Raster 区域图像, error 错误信息
-func (d *Decoder) decodeRegionPooled(ctx context.Context, bounds image.Rectangle, pooled bool) (*Raster, error) {
+func (d *Decoder) decodeRegionWithReduce(ctx context.Context, bounds image.Rectangle, reduce int, maxLimits Limits, pooled bool) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if d.closed {
+	if d.closed || d.decoderMeta == nil {
 		return nil, fmt.Errorf("decoder is closed")
 	}
 	info := d.info
 	bounds = bounds.Intersect(info.Bounds)
-	info.Bounds = reduceBounds(bounds, d.options.Reduce)
-	info = reduceResolution(info, d.options.Reduce)
+	info.Bounds = reduceBounds(bounds, reduce)
+	info = reduceResolution(info, reduce)
 	if info.Bounds.Empty() {
 		return nil, fmt.Errorf("requested region has no image samples")
 	}
-	limits, err := d.decodeLimits()
-	if err != nil {
-		return nil, err
+	d.stateMu.Lock()
+	d.activeDecodes++
+	active := d.activeDecodes
+	inFlight := d.inFlightMem
+	cacheMem := d.tileCacheMemoryLocked()
+	d.stateMu.Unlock()
+	var reserved uint64
+	defer func() {
+		d.stateMu.Lock()
+		d.activeDecodes--
+		d.inFlightMem -= reserved
+		d.stateMu.Unlock()
+	}()
+	baseLive := d.index.memory + colorMetadataSize(d.info) + d.source.memory()
+	if baseLive+inFlight >= maxLimits.MaxMemoryBytes {
+		return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: baseLive + inFlight + 1}
 	}
-	live := d.options.Limits.MaxMemoryBytes - limits.MaxMemoryBytes
+	limits := maxLimits
+	limits.MaxMemoryBytes -= baseLive + inFlight
 	available := limits
-	if memory := d.tileCacheMemory(); memory != 0 {
-		if memory >= available.MaxMemoryBytes {
-			d.clearTileCache()
+	if cacheMem != 0 {
+		if cacheMem >= available.MaxMemoryBytes {
+			if active == 1 {
+				d.clearTileCache()
+			} else {
+				return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: baseLive + inFlight + cacheMem + 1}
+			}
 		} else {
-			available.MaxMemoryBytes -= memory
+			available.MaxMemoryBytes -= cacheMem
 		}
 	}
-	result, err := newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, available, pooled)
+	result, err := newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, reduce), reduce, available, pooled)
 	var limitErr *LimitError
-	if err != nil && len(d.cache) != 0 && errors.As(err, &limitErr) {
+	if err != nil && active == 1 && d.hasTileCache() && errors.As(err, &limitErr) {
 		d.clearTileCache()
-		result, err = newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, limits, pooled)
+		result, err = newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, reduce), reduce, limits, pooled)
 	}
 	if err != nil {
 		return nil, err
 	}
+	rasterMem := rasterMetadataSize(info)
 	for _, component := range result.components {
-		live += uint64(len(component.data))
+		rasterMem += uint64(len(component.data))
 	}
-	live += rasterMetadataSize(info)
-	if live >= d.options.Limits.MaxMemoryBytes {
+	d.stateMu.Lock()
+	curActive := d.activeDecodes
+	curLive := baseLive + d.inFlightMem + rasterMem
+	if curLive >= maxLimits.MaxMemoryBytes {
+		d.stateMu.Unlock()
 		result.release()
-		return nil, &LimitError{Resource: "decoder memory", Limit: d.options.Limits.MaxMemoryBytes, Required: live + 1}
+		return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: curLive + 1}
 	}
-	limits.MaxMemoryBytes = d.options.Limits.MaxMemoryBytes - live
-	if err := d.decodeSupportingTiles(ctx, result, limits, -1); err != nil {
+	d.inFlightMem += rasterMem
+	reserved = rasterMem
+	workAvail := maxLimits.MaxMemoryBytes - curLive
+	d.stateMu.Unlock()
+	if curActive > 1 {
+		workAvail = max(1, workAvail/uint64(curActive))
+	}
+	workLimits := maxLimits
+	workLimits.MaxMemoryBytes = workAvail
+	pool := d.borrowWaveletPool(d.options.Workers)
+	defer d.returnWaveletPool(pool)
+	if err := d.decodeSupportingTiles(ctx, result, reduce, workLimits, -1, pool); err != nil {
 		result.release()
 		return nil, err
 	}
 	return result, nil
 }
 
-// decodeLimits 扣除输入、主索引及仍在使用的瓦片索引，调用前须持有解码器锁
+// decodeLimits 扣除输入、主索引及在途并发内存占用计算可用资源上限
+// 入参: maxLimits 总资源限制
 // 返回: Limits 解码可用资源, error 内存预算错误
-func (d *Decoder) decodeLimits() (Limits, error) {
-	limits := d.options.Limits
-	live := d.index.memory + colorMetadataSize(d.info) + d.source.memory() + d.heldMemory
-	if live >= limits.MaxMemoryBytes {
-		return Limits{}, &LimitError{Resource: "decoder memory", Limit: limits.MaxMemoryBytes, Required: live + 1}
+func (d *Decoder) decodeLimits(maxLimits Limits) (Limits, error) {
+	d.stateMu.Lock()
+	inFlight := d.inFlightMem
+	d.stateMu.Unlock()
+	live := d.index.memory + colorMetadataSize(d.info) + d.source.memory() + inFlight
+	if live >= maxLimits.MaxMemoryBytes {
+		return Limits{}, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: live + 1}
 	}
-	limits.MaxMemoryBytes -= live
-	return limits, nil
+	maxLimits.MaxMemoryBytes -= live
+	return maxLimits, nil
 }
 
-// decodeTile 解码一个瓦片并将重建样本写入原始分量，复用解码器小波工作池
+// decodeTile 解码一个瓦片并将重建样本写入原始分量
 // 入参: ctx 上下文, tile 瓦片索引, result 目标图像, limits 可用资源限制
 // 返回: error 错误信息
 func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster, limits Limits) error {
-	return d.decodeTileWorkers(ctx, tile, result, limits, d.options.Workers, d.ensureWaveletPool(d.options.Workers))
+	pool := d.borrowWaveletPool(d.options.Workers)
+	defer d.returnWaveletPool(pool)
+	return d.decodeTileWorkersReduce(ctx, tile, result, d.options.Reduce, limits, d.options.Workers, pool)
 }
 
-// decodeTileWorkers 按指定并发上限和小波工作池解码一个瓦片并将重建样本写入原始分量
-// 入参: ctx Context, tile 瓦片索引, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
+// decodeTileWorkersReduce 按指定缩减级数、并发上限与工作池解码单个瓦片并写入原始分量
+// 入参: ctx Context, tile 瓦片索引, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raster, limits Limits, workers int, pool *waveletPool) error {
-	prepared, err := d.prepareTile(ctx, tile, result.supportBounds(), limits)
+func (d *Decoder) decodeTileWorkersReduce(ctx context.Context, tile int, result *Raster, reduce int, limits Limits, workers int, pool *waveletPool) error {
+	prepared, err := d.prepareTileReduce(ctx, tile, result.supportBounds(), reduce, limits)
 	if err != nil {
 		return err
 	}
@@ -2563,13 +2234,20 @@ func (d *Decoder) decodeTileWorkers(ctx context.Context, tile int, result *Raste
 		return &LimitError{Resource: "tile memory", Limit: limits.MaxMemoryBytes, Required: prepared.memory + 1}
 	}
 	limits.MaxMemoryBytes -= prepared.memory
-	return d.reconstructTileWorkers(ctx, prepared, result, limits, workers, pool)
+	return d.reconstructTileWorkersReduce(ctx, prepared, result, reduce, limits, workers, pool)
 }
 
-// prepareTile 建立可复用的瓦片解码索引，不分配整幅图像样本
+// prepareTile 使用解码器默认Reduce选项建立可复用的瓦片解码索引
 // 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域, limits 资源限制
 // 返回: *tileDecoding 瓦片解码状态, error 错误信息
 func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectangle, limits Limits) (*tileDecoding, error) {
+	return d.prepareTileReduce(ctx, tile, region, d.options.Reduce, limits)
+}
+
+// prepareTileReduce 按显式分辨率缩减级数建立可复用的瓦片解码索引，不分配整幅图像样本
+// 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域, reduce 分辨率缩减级数, limits 资源限制
+// 返回: *tileDecoding 瓦片解码状态, error 错误信息
+func (d *Decoder) prepareTileReduce(ctx context.Context, tile int, region image.Rectangle, reduce int, limits Limits) (*tileDecoding, error) {
 	budget := layoutBudget{limit: limits.MaxMemoryBytes}
 	if err := budget.add(uint64(len(d.info.Components)), 256); err != nil {
 		return nil, err
@@ -2597,26 +2275,19 @@ func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectan
 				}
 			}
 		}
-		selectRegionBlocks(&layouts[c], componentBounds(region, d.info.Components[c]), d.options.Reduce)
+		selectRegionBlocks(&layouts[c], componentBounds(region, d.info.Components[c]), reduce)
 	}
-	truncated, err := d.readTilePackets(ctx, tile, params, layouts, limits, &budget)
+	truncated, err := d.readTilePackets(ctx, tile, params, layouts, reduce, limits, &budget)
 	if err != nil {
 		return nil, err
 	}
 	return &tileDecoding{params: params, layouts: layouts, memory: budget.used, truncated: truncated}, nil
 }
 
-// reconstructTile 根据瓦片索引重建目标分量并执行分量逆变换，复用解码器小波工作池
-// 入参: ctx 上下文, tile 瓦片解码状态, result 目标图像, limits 可用资源限制
+// reconstructTileWorkersReduce 按显式缩减级数、并发上限和小波工作池合并多分量并发重建并写入原始分量
+// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) reconstructTile(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits) error {
-	return d.reconstructTileWorkers(ctx, tile, result, limits, d.options.Workers, d.ensureWaveletPool(d.options.Workers))
-}
-
-// reconstructTileWorkers 按指定并发上限和小波工作池合并多分量并发重建并写入原始分量
-// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
-// 返回: error 错误信息
-func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding, result *Raster, limits Limits, workers int, pool *waveletPool) error {
+func (d *Decoder) reconstructTileWorkersReduce(ctx context.Context, tile *tileDecoding, result *Raster, reduce int, limits Limits, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
 	for first := 0; first < len(layouts); {
 		minCount := 1
@@ -2634,7 +2305,7 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 			mctWin := windows[0].Union(windows[1]).Union(windows[2])
 			windows[0], windows[1], windows[2] = mctWin, mctWin, mctWin
 		}
-		batch := d.prepareTileBatchLayouts(tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount])
+		batch := d.prepareTileBatchLayoutsReduce(tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount], reduce)
 		rolled := 0
 		for rCount := maxCount; rCount >= minCount; rCount-- {
 			if canUseRollingComponents(batch.compLayouts[:rCount], batch.areas[:rCount], batch.useCompact[:rCount], limits, workers) {
@@ -2693,16 +2364,23 @@ func (d *Decoder) reconstructTileWorkers(ctx context.Context, tile *tileDecoding
 	return nil
 }
 
-// prepareTileBatchLayouts 计算瓦片当前批次各分量的降分辨率分区、裁剪窗口、32位紧凑标志与量化参数
+// prepareTileBatchLayouts 使用默认Reduce选项计算瓦片当前批次各分量分区参数
 // 入参: tile 瓦片解码状态, first 起始分量索引, minCount 最小合批分量数, maxCount 最大合批分量数, windows 目标窗口切片, precisions 分量精度切片
 // 返回: tileBatchLayouts 批次分区与量化参数汇总
 func (d *Decoder) prepareTileBatchLayouts(tile *tileDecoding, first, minCount, maxCount int, windows []image.Rectangle, precisions []uint8) tileBatchLayouts {
+	return d.prepareTileBatchLayoutsReduce(tile, first, minCount, maxCount, windows, precisions, d.options.Reduce)
+}
+
+// prepareTileBatchLayoutsReduce 按显式分辨率缩减级数计算瓦片当前批次各分量分区、裁剪窗口、32位紧凑标志与量化参数
+// 入参: tile 瓦片解码状态, first 起始分量索引, minCount 最小合批分量数, maxCount 最大合批分量数, windows 目标窗口切片, precisions 分量精度切片, reduce 分辨率缩减级数
+// 返回: tileBatchLayouts 批次分区与量化参数汇总
+func (d *Decoder) prepareTileBatchLayoutsReduce(tile *tileDecoding, first, minCount, maxCount int, windows []image.Rectangle, precisions []uint8, reduce int) tileBatchLayouts {
 	params, layouts := tile.params, tile.layouts
 	var batch tileBatchLayouts
 	for c := range maxCount {
 		layout := layouts[first+c]
-		layout.bounds = reduceBounds(layout.bounds, d.options.Reduce)
-		layout.coding.levels -= d.options.Reduce
+		layout.bounds = reduceBounds(layout.bounds, reduce)
+		layout.coding.levels -= reduce
 		layout.resolutions = layout.resolutions[:layout.coding.levels+1]
 		batch.compLayouts[c] = layout
 		batch.areas[c] = layout.bounds.Intersect(windows[c])
@@ -2865,9 +2543,9 @@ func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, 
 }
 
 // readTilePackets 顺序读取各瓦片分段的数据包，按分段复用流式缓冲和贡献切片
-// 入参: ctx 上下文, tile 瓦片索引, params 有效参数, layouts 分量分区, limits 资源限制, budget 累计预算
+// 入参: ctx 上下文, tile 瓦片索引, params 有效参数, layouts 分量分区, reduce 分辨率缩减级数, limits 资源限制, budget 累计预算
 // 返回: bool 是否发生数据包或码字尾部截断, error 错误信息
-func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tileParameters, layouts []componentLayout, limits Limits, budget *layoutBudget) (bool, error) {
+func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tileParameters, layouts []componentLayout, reduce int, limits Limits, budget *layoutBudget) (bool, error) {
 	ppm := len(d.index.main.packed) > 0
 	tileParts := d.index.tiles[tile].parts
 	packed := ppm
@@ -3022,7 +2700,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 					if err := headers.beginPacket(); err != nil {
 						return err
 					}
-					r.source = headers
+					r.packed = headers
 				} else {
 					stream.seek(position)
 					r.stream = &stream
@@ -3076,7 +2754,7 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 						declared += int64(contribution.length)
 					}
 				}
-				retain := (d.options.MaxLayers == 0 || address.layer < d.options.MaxLayers) && address.resolution <= params.styles[address.component].levels-d.options.Reduce
+				retain := (d.options.MaxLayers == 0 || address.layer < d.options.MaxLayers) && address.resolution <= params.styles[address.component].levels-reduce
 				var bodyTruncated bool
 				position, bodyTruncated, err = locatePacketPrefix(parts, position, end, retain, last, &partArena)
 				if err != nil {
@@ -3190,7 +2868,7 @@ func (r *packetByteReader) peek(dst []byte) error {
 // 入参: size 目标参考网格尺寸
 // 返回: int 分辨率缩减级数, error 参数或解码器状态错误
 func (d *Decoder) reduction(size image.Point) (int, error) {
-	if d.closed || d.index == nil {
+	if d.closed || d.decoderMeta == nil || d.index == nil {
 		return 0, fmt.Errorf("decoder is closed")
 	}
 	if size.X < 0 || size.Y < 0 || (size.X == 0) != (size.Y == 0) {

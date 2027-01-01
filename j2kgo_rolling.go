@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +18,15 @@ import (
 	"context"
 	"encoding/binary"
 	"image"
+	"unsafe"
+)
+
+// 行式滚动窗口逆小波的样本类型枚举
+const (
+	rollingKindI32 uint8 = iota
+	rollingKindI64
+	rollingKindF32
+	rollingKindF64
 )
 
 // 行式滚动窗口逆小波的触发阈值、波次预算与列条带宽度常量
@@ -150,6 +159,62 @@ type rollingRasterCompMeta struct {
 
 // rollingEmitFunc 在列条带L1缓存内消费刚产出的多分量行片段并直接写入最终目标
 type rollingEmitFunc[T waveletSample] func(y, x0, cols int, rows [4][]T) error
+
+// rollingKindOf 在行循环外部一次性判定泛型样本切片的具体数值类型
+// 返回: uint8 样本类型枚举
+func rollingKindOf[T waveletSample]() uint8 {
+	var zero T
+	switch any(zero).(type) {
+	case int32:
+		return rollingKindI32
+	case int64:
+		return rollingKindI64
+	case float32:
+		return rollingKindF32
+	default:
+		return rollingKindF64
+	}
+}
+
+// rollingI32 零开销将已确认具体类型为int32的泛型切片转为强类型[]int32视图
+// 入参: s 泛型切片
+// 返回: []int32 强类型切片视图
+func rollingI32[T waveletSample](s []T) []int32 {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*int32)(unsafe.Pointer(&s[0])), len(s))
+}
+
+// rollingI64 零开销将已确认具体类型为int64的泛型切片转为强类型[]int64视图
+// 入参: s 泛型切片
+// 返回: []int64 强类型切片视图
+func rollingI64[T waveletSample](s []T) []int64 {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*int64)(unsafe.Pointer(&s[0])), len(s))
+}
+
+// rollingF32 零开销将已确认具体类型为float32的泛型切片转为强类型[]float32视图
+// 入参: s 泛型切片
+// 返回: []float32 强类型切片视图
+func rollingF32[T waveletSample](s []T) []float32 {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*float32)(unsafe.Pointer(&s[0])), len(s))
+}
+
+// rollingF64 零开销将已确认具体类型为float64的泛型切片转为强类型[]float64视图
+// 入参: s 泛型切片
+// 返回: []float64 强类型切片视图
+func rollingF64[T waveletSample](s []T) []float64 {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*float64)(unsafe.Pointer(&s[0])), len(s))
+}
 
 // canUseRollingComponents 判断当前同构分量批是否满足行式滚动窗口逆DWT结构与内存触发条件
 // 入参: layouts 分量分区切片, areas 目标区域切片, useCompact 是否使用32位缓冲, limits 可用资源限制, workers 并发上限
@@ -313,57 +378,61 @@ func rollingHorizInverse[T waveletSample](row, scratch []T, originX int, reversi
 	if w == 0 || (w == 1 && originX&1 == 0) {
 		return
 	}
+	var zero T
+	compact := unsafe.Sizeof(zero) == 4
 	if reversible {
-		if r32, ok := any(row).([]int32); ok {
+		if compact {
+			r32 := rollingI32(row)
 			if w >= 16 {
-				waveletRow53InverseI32(r32, any(scratch).([]int32), originX)
+				waveletRow53InverseI32(r32, rollingI32(scratch), originX)
 				return
 			}
 			if w == 1 {
 				wavelet53Inverse(r32, originX)
 				return
 			}
-			s32 := any(scratch).([]int32)
+			s32 := rollingI32(scratch)
 			waveletUnpack(s32, r32, originX)
 			wavelet53InverseInto(r32, s32, originX)
 			return
 		}
-		r64 := any(row).([]int64)
+		r64 := rollingI64(row)
 		if w == 1 {
 			wavelet53Inverse(r64, originX)
 			return
 		}
-		s64 := any(scratch).([]int64)
+		s64 := rollingI64(scratch)
 		waveletUnpack(s64, r64, originX)
 		wavelet53InverseInto(r64, s64, originX)
 		return
 	}
 	evenX := originX & 1
-	if r32, ok := any(row).([]float32); ok {
+	if compact {
+		r32 := rollingF32(row)
 		if w >= 16 {
-			waveletRow97InverseF32(r32, any(scratch).([]float32), originX)
+			waveletRow97InverseF32(r32, rollingF32(scratch), originX)
 			return
 		}
 		if w == 1 {
 			wavelet97InverseF32(r32, originX)
 			return
 		}
-		s32 := any(scratch).([]float32)
+		s32 := rollingF32(scratch)
 		waveletUnpackScale97F32(s32, r32, originX)
 		lift97PairIntoF32(s32, s32, evenX, -liftDelta32, -liftGamma32)
 		lift97PairIntoF32(r32, s32, evenX, -liftBeta32, -liftAlpha32)
 		return
 	}
-	r64 := any(row).([]float64)
+	r64 := rollingF64(row)
 	if w >= 8 {
-		waveletRow97InverseF64(r64, any(scratch).([]float64), originX)
+		waveletRow97InverseF64(r64, rollingF64(scratch), originX)
 		return
 	}
 	if w == 1 {
 		wavelet97Inverse(r64, originX)
 		return
 	}
-	s64 := any(scratch).([]float64)
+	s64 := rollingF64(scratch)
 	waveletUnpackScale97(s64, r64, originX)
 	lift97PairInto(s64, s64, evenX, -liftDelta, -liftGamma)
 	lift97PairInto(r64, s64, evenX, -liftBeta, -liftAlpha)
@@ -372,11 +441,12 @@ func rollingHorizInverse[T waveletSample](row, scratch []T, originX int, reversi
 // rollingLift53PredictRow 原位执行单行5/3垂直逆变换偶位预测提升
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func rollingLift53PredictRow[T waveletSample](dst, a, b []T) {
-	if d32, ok := any(dst).([]int32); ok {
-		simdLift53InvPredictRowI32(d32, any(a).([]int32), any(b).([]int32))
+	var zero T
+	if unsafe.Sizeof(zero) == 4 {
+		simdLift53InvPredictRowI32(rollingI32(dst), rollingI32(a), rollingI32(b))
 		return
 	}
-	d64, a64, b64 := any(dst).([]int64), any(a).([]int64), any(b).([]int64)
+	d64, a64, b64 := rollingI64(dst), rollingI64(a), rollingI64(b)
 	n := len(d64)
 	if n == 0 {
 		return
@@ -391,11 +461,12 @@ func rollingLift53PredictRow[T waveletSample](dst, a, b []T) {
 // rollingLift53UpdateOutRow 非原地写出执行单行5/3垂直逆变换奇位更新提升
 // 入参: dst 输出奇位行, src 源高频行, a 上相邻偶位行, b 下相邻偶位行
 func rollingLift53UpdateOutRow[T waveletSample](dst, src, a, b []T) {
-	if d32, ok := any(dst).([]int32); ok {
-		simdLift53InvUpdateOutRowI32(d32, any(src).([]int32), any(a).([]int32), any(b).([]int32))
+	var zero T
+	if unsafe.Sizeof(zero) == 4 {
+		simdLift53InvUpdateOutRowI32(rollingI32(dst), rollingI32(src), rollingI32(a), rollingI32(b))
 		return
 	}
-	d64, s64, a64, b64 := any(dst).([]int64), any(src).([]int64), any(a).([]int64), any(b).([]int64)
+	d64, s64, a64, b64 := rollingI64(dst), rollingI64(src), rollingI64(a), rollingI64(b)
 	n := len(d64)
 	if n == 0 {
 		return
@@ -411,64 +482,71 @@ func rollingLift53UpdateOutRow[T waveletSample](dst, src, a, b []T) {
 // rollingScaleCopy97Row 执行单行9/7垂直归一化缩放复制
 // 入参: dst 目标行, src 源行, isLow 是否为低频行
 func rollingScaleCopy97Row[T waveletSample](dst, src []T, isLow bool) {
-	if d32, ok := any(dst).([]float32); ok {
+	var zero T
+	if unsafe.Sizeof(zero) == 4 {
 		scale := invLiftScale32
 		if isLow {
 			scale = liftScale32
 		}
-		simdScaleCopyRowF32(d32, any(src).([]float32), scale)
+		simdScaleCopyRowF32(rollingF32(dst), rollingF32(src), scale)
 		return
 	}
 	scale := invLiftScale
 	if isLow {
 		scale = liftScale
 	}
-	simdScaleCopyRowF64(any(dst).([]float64), any(src).([]float64), scale)
+	simdScaleCopyRowF64(rollingF64(dst), rollingF64(src), scale)
 }
 
 // rollingLift97Row 原位执行单行9/7垂直提升
 // 入参: dst 目标行, a 上相邻行, b 下相邻行, f32 float32系数, f64 float64系数
 func rollingLift97Row[T waveletSample](dst, a, b []T, f32 float32, f64 float64) {
-	if d32, ok := any(dst).([]float32); ok {
-		simdLift97RowF32(d32, any(a).([]float32), any(b).([]float32), f32)
+	var zero T
+	if unsafe.Sizeof(zero) == 4 {
+		simdLift97RowF32(rollingF32(dst), rollingF32(a), rollingF32(b), f32)
 		return
 	}
-	simdLift97RowF64(any(dst).([]float64), any(a).([]float64), any(b).([]float64), f64)
+	simdLift97RowF64(rollingF64(dst), rollingF64(a), rollingF64(b), f64)
 }
 
 // rollingLift97OutRow 非原地写出执行单行9/7垂直提升
 // 入参: dst 输出行, src 源行, a 上相邻行, b 下相邻行, f32 float32系数, f64 float64系数
 func rollingLift97OutRow[T waveletSample](dst, src, a, b []T, f32 float32, f64 float64) {
-	if d32, ok := any(dst).([]float32); ok {
-		simdLift97OutRowF32(d32, any(src).([]float32), any(a).([]float32), any(b).([]float32), f32)
+	var zero T
+	if unsafe.Sizeof(zero) == 4 {
+		simdLift97OutRowF32(rollingF32(dst), rollingF32(src), rollingF32(a), rollingF32(b), f32)
 		return
 	}
-	simdLift97OutRowF64(any(dst).([]float64), any(src).([]float64), any(a).([]float64), any(b).([]float64), f64)
+	simdLift97OutRowF64(rollingF64(dst), rollingF64(src), rollingF64(a), rollingF64(b), f64)
 }
 
 // rollingHalfRow 对单行高度为1且奇起点的高频输出行执行折半缩放
 // 入参: row 样本行, reversible 是否5/3可逆
 func rollingHalfRow[T waveletSample](row []T, reversible bool) {
+	var zero T
+	compact := unsafe.Sizeof(zero) == 4
 	if reversible {
-		if r32, ok := any(row).([]int32); ok {
+		if compact {
+			r32 := rollingI32(row)
 			for i := range r32 {
 				r32[i] >>= 1
 			}
 			return
 		}
-		r64 := any(row).([]int64)
+		r64 := rollingI64(row)
 		for i := range r64 {
 			r64[i] >>= 1
 		}
 		return
 	}
-	if r32, ok := any(row).([]float32); ok {
+	if compact {
+		r32 := rollingF32(row)
 		for i := range r32 {
 			r32[i] *= 0.5
 		}
 		return
 	}
-	r64 := any(row).([]float64)
+	r64 := rollingF64(row)
 	for i := range r64 {
 		r64[i] *= 0.5
 	}
@@ -566,15 +644,18 @@ func buildRollingBand[T waveletSample](layout *componentLayout, quant quantizati
 func storeRollingBandBlock[T waveletSample](decoded *codeBlock, blk *packetBlock, band *rollingBand[T], slotBounds image.Rectangle, reversible bool) {
 	var ts tileSamples
 	ts.bounds = slotBounds
-	switch v := any(band.slot).(type) {
-	case []int32:
-		ts.int32s = v
-	case []int64:
-		ts.integers = v
-	case []float32:
-		ts.float32s = v
-	case []float64:
-		ts.floats = v
+	var zero T
+	compact := unsafe.Sizeof(zero) == 4
+	if reversible {
+		if compact {
+			ts.int32s = rollingI32(band.slot)
+		} else {
+			ts.integers = rollingI64(band.slot)
+		}
+	} else if compact {
+		ts.float32s = rollingF32(band.slot)
+	} else {
+		ts.floats = rollingF64(band.slot)
 	}
 	storeBlockCoefficients(decoded, blk.bounds, slotBounds, 0, 0, band.bandW, reversible, band.scale, ts)
 }
@@ -1576,18 +1657,16 @@ func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, sourc
 			bias64: bias64,
 		}
 	}
+	kind := rollingKindOf[T]()
 	fuseMCTU8 := false
 	if mct && count >= 3 {
 		c0, c1, c2 := metas[0].comp, metas[1].comp, metas[2].comp
 		if c0.width == 1 && c1.width == 1 && c2.width == 1 &&
 			c0.info.Precision == c1.info.Precision && c0.info.Precision == c2.info.Precision &&
 			c0.info.Signed == c1.info.Signed && c0.info.Signed == c2.info.Signed &&
-			c0.storage == c1.storage && c0.storage == c2.storage {
-			var zero T
-			switch any(zero).(type) {
-			case int32, float32:
-				fuseMCTU8 = true
-			}
+			c0.storage == c1.storage && c0.storage == c2.storage &&
+			(kind == rollingKindI32 || kind == rollingKindF32) {
+			fuseMCTU8 = true
 		}
 	}
 	emit := func(y, x0, cols int, rows [4][]T) error {
@@ -1607,14 +1686,14 @@ func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, sourc
 						dstOff := (absY-metas[0].comp.storage.Min.Y)*metas[0].comp.storage.Dx() + (cx0 - metas[0].comp.storage.Min.X)
 						c0, c1, c2 := metas[0].comp, metas[1].comp, metas[2].comp
 						if reversible {
-							r0 := any(rows[0]).([]int32)[loOff : loOff+n]
-							r1 := any(rows[1]).([]int32)[loOff : loOff+n]
-							r2 := any(rows[2]).([]int32)[loOff : loOff+n]
+							r0 := rollingI32(rows[0])[loOff : loOff+n]
+							r1 := rollingI32(rows[1])[loOff : loOff+n]
+							r2 := rollingI32(rows[2])[loOff : loOff+n]
 							simdRCTStoreU8(c0.data[dstOff:dstOff+n], c1.data[dstOff:dstOff+n], c2.data[dstOff:dstOff+n], r0, r1, r2, metas[0].lo32, metas[0].hi32, metas[0].off32)
 						} else {
-							r0 := any(rows[0]).([]float32)[loOff : loOff+n]
-							r1 := any(rows[1]).([]float32)[loOff : loOff+n]
-							r2 := any(rows[2]).([]float32)[loOff : loOff+n]
+							r0 := rollingF32(rows[0])[loOff : loOff+n]
+							r1 := rollingF32(rows[1])[loOff : loOff+n]
+							r2 := rollingF32(rows[2])[loOff : loOff+n]
 							simdICTStoreU8(c0.data[dstOff:dstOff+n], c1.data[dstOff:dstOff+n], c2.data[dstOff:dstOff+n], r0, r1, r2, metas[0].fLo32, metas[0].fHi32, metas[0].fOff32, metas[0].fBias, metas[0].bias32)
 						}
 					}
@@ -1625,25 +1704,26 @@ func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, sourc
 				copy(tmp[0][:cols], rows[0][:cols])
 				copy(tmp[1][:cols], rows[1][:cols])
 				copy(tmp[2][:cols], rows[2][:cols])
-				if reversible {
-					if t0, ok := any(tmp[0][:cols]).([]int32); ok {
-						simdRCTInverseI32(t0, any(tmp[1][:cols]).([]int32), any(tmp[2][:cols]).([]int32))
-					} else if !simdRCTInverseI64(any(tmp[0][:cols]).([]int64), any(tmp[1][:cols]).([]int64), any(tmp[2][:cols]).([]int64)) {
+				switch kind {
+				case rollingKindI32:
+					simdRCTInverseI32(rollingI32(tmp[0][:cols]), rollingI32(tmp[1][:cols]), rollingI32(tmp[2][:cols]))
+				case rollingKindI64:
+					if !simdRCTInverseI64(rollingI64(tmp[0][:cols]), rollingI64(tmp[1][:cols]), rollingI64(tmp[2][:cols])) {
 						return FormatError("component transform arithmetic range")
 					}
-				} else if t0, ok := any(tmp[0][:cols]).([]float32); ok {
-					simdICTInverseF32(t0, any(tmp[1][:cols]).([]float32), any(tmp[2][:cols]).([]float32))
-				} else {
-					simdICTInverseF64(any(tmp[0][:cols]).([]float64), any(tmp[1][:cols]).([]float64), any(tmp[2][:cols]).([]float64))
+				case rollingKindF32:
+					simdICTInverseF32(rollingF32(tmp[0][:cols]), rollingF32(tmp[1][:cols]), rollingF32(tmp[2][:cols]))
+				default:
+					simdICTInverseF64(rollingF64(tmp[0][:cols]), rollingF64(tmp[1][:cols]), rollingF64(tmp[2][:cols]))
 				}
 				for c := range 3 {
-					storeRollingRasterSpan(&metas[c], absY, absX0, absX1, tmp[c][:cols])
+					storeRollingRasterSpan(&metas[c], absY, absX0, absX1, tmp[c][:cols], kind)
 				}
 				startComp = 3
 			}
 		}
 		for c := startComp; c < count; c++ {
-			storeRollingRasterSpan(&metas[c], absY, absX0, absX1, rows[c][:cols])
+			storeRollingRasterSpan(&metas[c], absY, absX0, absX1, rows[c][:cols], kind)
 		}
 		return nil
 	}
@@ -1651,8 +1731,8 @@ func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, sourc
 }
 
 // storeRollingRasterSpan 将单分量L1行片段裁剪并偏移写入目标Raster分量存储
-// 入参: meta 分量写出参数, absY 行绝对纵坐标, absX0 起始绝对横坐标, absX1 结束绝对横坐标, src 样本切片
-func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, absX0, absX1 int, src []T) {
+// 入参: meta 分量写出参数, absY 行绝对纵坐标, absX0 起始绝对横坐标, absX1 结束绝对横坐标, src 样本切片, kind 样本类型枚举
+func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, absX0, absX1 int, src []T, kind uint8) {
 	b := meta.bounds
 	if absY < b.Min.Y || absY >= b.Max.Y {
 		return
@@ -1668,9 +1748,9 @@ func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, 
 	dstStride := comp.storage.Dx()
 	xShiftDst := cx0 - comp.storage.Min.X
 	yShiftDst := absY - comp.storage.Min.Y
-	switch s := any(src).(type) {
-	case []int32:
-		span := s[loOff : loOff+n]
+	switch kind {
+	case rollingKindI32:
+		span := rollingI32(src)[loOff : loOff+n]
 		if comp.width == 1 {
 			dstOff := yShiftDst*dstStride + xShiftDst
 			simdStoreComponentI32ToU8(comp.data[dstOff:dstOff+n], span, meta.lo32, meta.hi32, meta.off32)
@@ -1685,8 +1765,8 @@ func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, 
 			val := max(meta.loAdj, min(meta.hiAdj, int64(v))) + meta.offset
 			comp.setSample(cx0+i, absY, val)
 		}
-	case []int64:
-		span := s[loOff : loOff+n]
+	case rollingKindI64:
+		span := rollingI64(src)[loOff : loOff+n]
 		if comp.width == 1 {
 			dstOff := yShiftDst*dstStride + xShiftDst
 			dstRow := comp.data[dstOff : dstOff+n]
@@ -1719,8 +1799,8 @@ func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, 
 			val := max(meta.loAdj, min(meta.hiAdj, v)) + meta.offset
 			comp.setSample(cx0+i, absY, val)
 		}
-	case []float32:
-		span := s[loOff : loOff+n]
+	case rollingKindF32:
+		span := rollingF32(src)[loOff : loOff+n]
 		if comp.width == 1 {
 			dstOff := yShiftDst*dstStride + xShiftDst
 			simdStoreComponentF32ToU8(comp.data[dstOff:dstOff+n], span, meta.fLo32, meta.fHi32, meta.fOff32, meta.fBias, meta.bias32)
@@ -1740,8 +1820,8 @@ func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, 
 			}
 			comp.setSample(cx0+i, absY, int64(int32(val+meta.fBias+0.5)-meta.bias32))
 		}
-	case []float64:
-		span := s[loOff : loOff+n]
+	default:
+		span := rollingF64(src)[loOff : loOff+n]
 		if comp.width == 1 {
 			dstOff := yShiftDst*dstStride + xShiftDst
 			dstRow := comp.data[dstOff : dstOff+n]
@@ -1818,6 +1898,7 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 	space := target.plan.space
 	hasAlpha := target.plan.alpha >= 0 && count == 2
 	premul := target.plan.premultiplied
+	kind := rollingKindOf[T]()
 	emit := func(y, x0, cols int, rows [4][]T) error {
 		absY := tileBounds.Min.Y + y
 		if absY < bounds.Min.Y || absY >= bounds.Max.Y {
@@ -1838,12 +1919,12 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 		case ColorGray:
 			if !hasAlpha {
 				dstOff := dstY*target.stride + dstX
-				rollingSpanToU8(target.pix[dstOff:dstOff+n], rows[0][loOff:loOff+n])
+				rollingSpanToU8(target.pix[dstOff:dstOff+n], rows[0][loOff:loOff+n], kind)
 				return nil
 			}
 			var gBuf, aBuf [rollingMaxStripWidth]byte
-			rollingSpanToU8(gBuf[:n], rows[0][loOff:loOff+n])
-			rollingSpanToU8(aBuf[:n], rows[1][loOff:loOff+n])
+			rollingSpanToU8(gBuf[:n], rows[0][loOff:loOff+n], kind)
+			rollingSpanToU8(aBuf[:n], rows[1][loOff:loOff+n], kind)
 			dstOff := dstY*target.stride + dstX*4
 			out := target.pix[dstOff : dstOff+n*4]
 			_ = out[n*4-1]
@@ -1875,25 +1956,25 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 			dstOff := dstY*target.stride + dstX*4
 			dstRow := target.pix[dstOff : dstOff+n*4]
 			if mct {
-				return rollingEmitSRGBMCT(dstRow, rows, loOff, n, count == 4, premul, reversible)
+				return rollingEmitSRGBMCT(dstRow, rows, loOff, n, count == 4, premul, kind)
 			}
-			rollingEmitSRGBDirect(dstRow, rows, loOff, n, count == 4, premul)
+			rollingEmitSRGBDirect(dstRow, rows, loOff, n, count == 4, premul, kind)
 			return nil
 		case ColorSYCC:
 			dstOff := dstY*target.stride + dstX*4
 			dstRow := target.pix[dstOff : dstOff+n*4]
 			var yBuf, cbBuf, crBuf, aBuf [rollingMaxStripWidth]byte
 			if mct {
-				if err := rollingEmitMCTToU8(yBuf[:n], cbBuf[:n], crBuf[:n], rows, loOff, n, reversible); err != nil {
+				if err := rollingEmitMCTToU8(yBuf[:n], cbBuf[:n], crBuf[:n], rows, loOff, n, kind); err != nil {
 					return err
 				}
 			} else {
-				rollingSpanToU8(yBuf[:n], rows[0][loOff:loOff+n])
-				rollingSpanToU8(cbBuf[:n], rows[1][loOff:loOff+n])
-				rollingSpanToU8(crBuf[:n], rows[2][loOff:loOff+n])
+				rollingSpanToU8(yBuf[:n], rows[0][loOff:loOff+n], kind)
+				rollingSpanToU8(cbBuf[:n], rows[1][loOff:loOff+n], kind)
+				rollingSpanToU8(crBuf[:n], rows[2][loOff:loOff+n], kind)
 			}
 			if count == 4 {
-				rollingSpanToU8(aBuf[:n], rows[3][loOff:loOff+n])
+				rollingSpanToU8(aBuf[:n], rows[3][loOff:loOff+n], kind)
 				simdSYCC444ToRGBA(dstRow, yBuf[:n], cbBuf[:n], crBuf[:n], aBuf[:n])
 				return nil
 			}
@@ -1906,23 +1987,25 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 }
 
 // rollingSpanToU8 将单分量L1行片段裁剪偏移为8位无符号字节
-// 入参: dst 目标字节切片, src 样本切片
-func rollingSpanToU8[T waveletSample](dst []byte, src []T) {
+// 入参: dst 目标字节切片, src 样本切片, kind 样本类型枚举
+func rollingSpanToU8[T waveletSample](dst []byte, src []T, kind uint8) {
 	n := len(src)
 	if n == 0 {
 		return
 	}
-	switch s := any(src).(type) {
-	case []int32:
-		simdStoreComponentI32ToU8(dst, s, -128, 127, 128)
-	case []float32:
-		simdStoreComponentF32ToU8(dst, s, 0, 255, 128, 0, 0)
-	case []int64:
+	switch kind {
+	case rollingKindI32:
+		simdStoreComponentI32ToU8(dst, rollingI32(src), -128, 127, 128)
+	case rollingKindF32:
+		simdStoreComponentF32ToU8(dst, rollingF32(src), 0, 255, 128, 0, 0)
+	case rollingKindI64:
+		s := rollingI64(src)
 		_ = dst[n-1]
 		for i, v := range s {
 			dst[i] = clampSample8I64(v)
 		}
-	case []float64:
+	default:
+		s := rollingF64(src)
 		_ = dst[n-1]
 		for i, v := range s {
 			dst[i] = clampSample8F64(v)
@@ -1931,33 +2014,33 @@ func rollingSpanToU8[T waveletSample](dst []byte, src []T) {
 }
 
 // rollingEmitSRGBMCT 在L1行片段上单趟融合RCT/ICT逆变换并打包写入8位RGBA/NRGBA目标行
-// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式, reversible 是否可逆RCT
+// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式, kind 样本类型枚举
 // 返回: error 错误信息
-func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied, reversible bool) error {
+func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied bool, kind uint8) error {
 	premul := hasAlpha && premultiplied
-	if reversible {
-		if y32, ok := any(rows[0]).([]int32); ok {
-			y := y32[loOff : loOff+n]
-			cb := any(rows[1]).([]int32)[loOff : loOff+n]
-			cr := any(rows[2]).([]int32)[loOff : loOff+n]
-			if hasAlpha {
-				simdRCTPackI32ToRGBA(dstRow, y, cb, cr, any(rows[3]).([]int32)[loOff:loOff+n])
-				if premul {
-					clampPremultipliedRGBA8(dstRow)
-				}
-				return nil
+	switch kind {
+	case rollingKindI32:
+		y := rollingI32(rows[0])[loOff : loOff+n]
+		cb := rollingI32(rows[1])[loOff : loOff+n]
+		cr := rollingI32(rows[2])[loOff : loOff+n]
+		if hasAlpha {
+			simdRCTPackI32ToRGBA(dstRow, y, cb, cr, rollingI32(rows[3])[loOff:loOff+n])
+			if premul {
+				clampPremultipliedRGBA8(dstRow)
 			}
-			simdRCTPackI32ToRGBAOpaque(dstRow, y, cb, cr)
 			return nil
 		}
+		simdRCTPackI32ToRGBAOpaque(dstRow, y, cb, cr)
+		return nil
+	case rollingKindI64:
 		_ = dstRow[n*4-1]
-		yRow := any(rows[0]).([]int64)[loOff : loOff+n]
-		cbRow := any(rows[1]).([]int64)[loOff : loOff+n]
-		crRow := any(rows[2]).([]int64)[loOff : loOff+n]
+		yRow := rollingI64(rows[0])[loOff : loOff+n]
+		cbRow := rollingI64(rows[1])[loOff : loOff+n]
+		crRow := rollingI64(rows[2])[loOff : loOff+n]
 		_ = cbRow[n-1]
 		_ = crRow[n-1]
 		if hasAlpha {
-			aRow := any(rows[3]).([]int64)[loOff : loOff+n]
+			aRow := rollingI64(rows[3])[loOff : loOff+n]
 			_ = aRow[n-1]
 			for i, a := range yRow {
 				b, c := cbRow[i], crRow[i]
@@ -1984,13 +2067,12 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
 		return nil
-	}
-	if y32, ok := any(rows[0]).([]float32); ok {
-		y := y32[loOff : loOff+n]
-		cb := any(rows[1]).([]float32)[loOff : loOff+n]
-		cr := any(rows[2]).([]float32)[loOff : loOff+n]
+	case rollingKindF32:
+		y := rollingF32(rows[0])[loOff : loOff+n]
+		cb := rollingF32(rows[1])[loOff : loOff+n]
+		cr := rollingF32(rows[2])[loOff : loOff+n]
 		if hasAlpha {
-			simdICTPackF32ToRGBA(dstRow, y, cb, cr, any(rows[3]).([]float32)[loOff:loOff+n])
+			simdICTPackF32ToRGBA(dstRow, y, cb, cr, rollingF32(rows[3])[loOff:loOff+n])
 			if premul {
 				clampPremultipliedRGBA8(dstRow)
 			}
@@ -1998,82 +2080,80 @@ func rollingEmitSRGBMCT[T waveletSample](dstRow []byte, rows [4][]T, loOff, n in
 		}
 		simdICTPackF32ToRGBAOpaque(dstRow, y, cb, cr)
 		return nil
-	}
-	_ = dstRow[n*4-1]
-	yRow := any(rows[0]).([]float64)[loOff : loOff+n]
-	cbRow := any(rows[1]).([]float64)[loOff : loOff+n]
-	crRow := any(rows[2]).([]float64)[loOff : loOff+n]
-	_ = cbRow[n-1]
-	_ = crRow[n-1]
-	if hasAlpha {
-		aRow := any(rows[3]).([]float64)[loOff : loOff+n]
-		_ = aRow[n-1]
+	default:
+		_ = dstRow[n*4-1]
+		yRow := rollingF64(rows[0])[loOff : loOff+n]
+		cbRow := rollingF64(rows[1])[loOff : loOff+n]
+		crRow := rollingF64(rows[2])[loOff : loOff+n]
+		_ = cbRow[n-1]
+		_ = crRow[n-1]
+		if hasAlpha {
+			aRow := rollingF64(rows[3])[loOff : loOff+n]
+			_ = aRow[n-1]
+			for i, a := range yRow {
+				b, c := cbRow[i], crRow[i]
+				r := a + float64(ictCrR64*c)
+				g := (a - float64(ictCbG64*b)) - float64(ictCrG64*c)
+				bl := a + float64(ictCbB64*b)
+				rv, gv, bv, av := clampSample8F64(r), clampSample8F64(g), clampSample8F64(bl), clampSample8F64(aRow[i])
+				if premul {
+					rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
+				}
+				p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
+				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
+			}
+			return nil
+		}
 		for i, a := range yRow {
 			b, c := cbRow[i], crRow[i]
 			r := a + float64(ictCrR64*c)
 			g := (a - float64(ictCbG64*b)) - float64(ictCrG64*c)
 			bl := a + float64(ictCbB64*b)
-			rv, gv, bv, av := clampSample8F64(r), clampSample8F64(g), clampSample8F64(bl), clampSample8F64(aRow[i])
-			if premul {
-				rv, gv, bv = min(rv, av), min(gv, av), min(bv, av)
-			}
-			p := uint32(rv) | uint32(gv)<<8 | uint32(bv)<<16 | uint32(av)<<24
+			p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | 0xff000000
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
 		return nil
 	}
-	for i, a := range yRow {
-		b, c := cbRow[i], crRow[i]
-		r := a + float64(ictCrR64*c)
-		g := (a - float64(ictCbG64*b)) - float64(ictCrG64*c)
-		bl := a + float64(ictCbB64*b)
-		p := uint32(clampSample8F64(r)) | uint32(clampSample8F64(g))<<8 | uint32(clampSample8F64(bl))<<16 | 0xff000000
-		binary.LittleEndian.PutUint32(dstRow[i*4:], p)
-	}
-	return nil
 }
 
 // rollingEmitSRGBDirect 在L1行片段上将无MCT的3或4分量打包写入8位RGBA/NRGBA目标行
-// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式
-func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied bool) {
+// 入参: dstRow 目标像素行字节, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, premultiplied 是否预乘模式, kind 样本类型枚举
+func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, premultiplied bool, kind uint8) {
 	premul := hasAlpha && premultiplied
-	if r32, ok := any(rows[0]).([]int32); ok {
-		r := r32[loOff : loOff+n]
-		g := any(rows[1]).([]int32)[loOff : loOff+n]
-		b := any(rows[2]).([]int32)[loOff : loOff+n]
+	switch kind {
+	case rollingKindI32:
+		r := rollingI32(rows[0])[loOff : loOff+n]
+		g := rollingI32(rows[1])[loOff : loOff+n]
+		b := rollingI32(rows[2])[loOff : loOff+n]
 		if hasAlpha {
-			simdPackRGBAI32ToRGBA(dstRow, r, g, b, any(rows[3]).([]int32)[loOff:loOff+n])
+			simdPackRGBAI32ToRGBA(dstRow, r, g, b, rollingI32(rows[3])[loOff:loOff+n])
 			if premul {
 				clampPremultipliedRGBA8(dstRow)
 			}
 			return
 		}
 		simdPackRGBI32ToRGBAOpaque(dstRow, r, g, b)
-		return
-	}
-	if r32, ok := any(rows[0]).([]float32); ok {
-		r := r32[loOff : loOff+n]
-		g := any(rows[1]).([]float32)[loOff : loOff+n]
-		b := any(rows[2]).([]float32)[loOff : loOff+n]
+	case rollingKindF32:
+		r := rollingF32(rows[0])[loOff : loOff+n]
+		g := rollingF32(rows[1])[loOff : loOff+n]
+		b := rollingF32(rows[2])[loOff : loOff+n]
 		if hasAlpha {
-			simdPackRGBAF32ToRGBA(dstRow, r, g, b, any(rows[3]).([]float32)[loOff:loOff+n])
+			simdPackRGBAF32ToRGBA(dstRow, r, g, b, rollingF32(rows[3])[loOff:loOff+n])
 			if premul {
 				clampPremultipliedRGBA8(dstRow)
 			}
 			return
 		}
 		simdPackRGBF32ToRGBAOpaque(dstRow, r, g, b)
-		return
-	}
-	_ = dstRow[n*4-1]
-	if r64, ok := any(rows[0]).([]int64); ok {
-		rRow := r64[loOff : loOff+n]
-		gRow := any(rows[1]).([]int64)[loOff : loOff+n]
-		bRow := any(rows[2]).([]int64)[loOff : loOff+n]
+	case rollingKindI64:
+		_ = dstRow[n*4-1]
+		rRow := rollingI64(rows[0])[loOff : loOff+n]
+		gRow := rollingI64(rows[1])[loOff : loOff+n]
+		bRow := rollingI64(rows[2])[loOff : loOff+n]
 		_ = gRow[n-1]
 		_ = bRow[n-1]
 		if hasAlpha {
-			aRow := any(rows[3]).([]int64)[loOff : loOff+n]
+			aRow := rollingI64(rows[3])[loOff : loOff+n]
 			_ = aRow[n-1]
 			for i, rv := range rRow {
 				r8, g8, b8, a8 := clampSample8I64(rv), clampSample8I64(gRow[i]), clampSample8I64(bRow[i]), clampSample8I64(aRow[i])
@@ -2089,44 +2169,45 @@ func rollingEmitSRGBDirect[T waveletSample](dstRow []byte, rows [4][]T, loOff, n
 			p := uint32(clampSample8I64(rv)) | uint32(clampSample8I64(gRow[i]))<<8 | uint32(clampSample8I64(bRow[i]))<<16 | 0xff000000
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
-		return
-	}
-	rRow := any(rows[0]).([]float64)[loOff : loOff+n]
-	gRow := any(rows[1]).([]float64)[loOff : loOff+n]
-	bRow := any(rows[2]).([]float64)[loOff : loOff+n]
-	_ = gRow[n-1]
-	_ = bRow[n-1]
-	if hasAlpha {
-		aRow := any(rows[3]).([]float64)[loOff : loOff+n]
-		_ = aRow[n-1]
-		for i, rv := range rRow {
-			r8, g8, b8, a8 := clampSample8F64(rv), clampSample8F64(gRow[i]), clampSample8F64(bRow[i]), clampSample8F64(aRow[i])
-			if premul {
-				r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+	default:
+		_ = dstRow[n*4-1]
+		rRow := rollingF64(rows[0])[loOff : loOff+n]
+		gRow := rollingF64(rows[1])[loOff : loOff+n]
+		bRow := rollingF64(rows[2])[loOff : loOff+n]
+		_ = gRow[n-1]
+		_ = bRow[n-1]
+		if hasAlpha {
+			aRow := rollingF64(rows[3])[loOff : loOff+n]
+			_ = aRow[n-1]
+			for i, rv := range rRow {
+				r8, g8, b8, a8 := clampSample8F64(rv), clampSample8F64(gRow[i]), clampSample8F64(bRow[i]), clampSample8F64(aRow[i])
+				if premul {
+					r8, g8, b8 = min(r8, a8), min(g8, a8), min(b8, a8)
+				}
+				p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
+				binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 			}
-			p := uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
+			return
+		}
+		for i, rv := range rRow {
+			p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | 0xff000000
 			binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 		}
-		return
-	}
-	for i, rv := range rRow {
-		p := uint32(clampSample8F64(rv)) | uint32(clampSample8F64(gRow[i]))<<8 | uint32(clampSample8F64(bRow[i]))<<16 | 0xff000000
-		binary.LittleEndian.PutUint32(dstRow[i*4:], p)
 	}
 }
 
 // rollingEmitMCTToU8 在L1行片段上执行RCT/ICT逆变换并输出三个8位字节缓冲供sYCC转换消费
-// 入参: d0 第0分量字节目标, d1 第1分量字节目标, d2 第2分量字节目标, rows 多分量样本行, loOff 起始偏移, n 像素数, reversible 是否可逆RCT
+// 入参: d0 第0分量字节目标, d1 第1分量字节目标, d2 第2分量字节目标, rows 多分量样本行, loOff 起始偏移, n 像素数, kind 样本类型枚举
 // 返回: error 错误信息
-func rollingEmitMCTToU8[T waveletSample](d0, d1, d2 []byte, rows [4][]T, loOff, n int, reversible bool) error {
-	if reversible {
-		if y32, ok := any(rows[0]).([]int32); ok {
-			simdRCTStoreU8(d0, d1, d2, y32[loOff:loOff+n], any(rows[1]).([]int32)[loOff:loOff+n], any(rows[2]).([]int32)[loOff:loOff+n], -128, 127, 128)
-			return nil
-		}
-		p0 := any(rows[0]).([]int64)[loOff : loOff+n]
-		p1 := any(rows[1]).([]int64)[loOff : loOff+n]
-		p2 := any(rows[2]).([]int64)[loOff : loOff+n]
+func rollingEmitMCTToU8[T waveletSample](d0, d1, d2 []byte, rows [4][]T, loOff, n int, kind uint8) error {
+	switch kind {
+	case rollingKindI32:
+		simdRCTStoreU8(d0, d1, d2, rollingI32(rows[0])[loOff:loOff+n], rollingI32(rows[1])[loOff:loOff+n], rollingI32(rows[2])[loOff:loOff+n], -128, 127, 128)
+		return nil
+	case rollingKindI64:
+		p0 := rollingI64(rows[0])[loOff : loOff+n]
+		p1 := rollingI64(rows[1])[loOff : loOff+n]
+		p2 := rollingI64(rows[2])[loOff : loOff+n]
 		for i := range n {
 			a, b, c := p0[i], p1[i], p2[i]
 			if a < -rctI64Range || a > rctI64Range || b < -rctI64Range || b > rctI64Range || c < -rctI64Range || c > rctI64Range {
@@ -2138,21 +2219,21 @@ func rollingEmitMCTToU8[T waveletSample](d0, d1, d2 []byte, rows [4][]T, loOff, 
 			d2[i] = clampSample8I64(b + g)
 		}
 		return nil
-	}
-	if y32, ok := any(rows[0]).([]float32); ok {
-		simdICTStoreU8(d0, d1, d2, y32[loOff:loOff+n], any(rows[1]).([]float32)[loOff:loOff+n], any(rows[2]).([]float32)[loOff:loOff+n], 0, 255, 128, 0, 0)
+	case rollingKindF32:
+		simdICTStoreU8(d0, d1, d2, rollingF32(rows[0])[loOff:loOff+n], rollingF32(rows[1])[loOff:loOff+n], rollingF32(rows[2])[loOff:loOff+n], 0, 255, 128, 0, 0)
+		return nil
+	default:
+		p0 := rollingF64(rows[0])[loOff : loOff+n]
+		p1 := rollingF64(rows[1])[loOff : loOff+n]
+		p2 := rollingF64(rows[2])[loOff : loOff+n]
+		for i := range n {
+			a, b, c := p0[i], p1[i], p2[i]
+			d0[i] = clampSample8F64(a + float64(ictCrR64*c))
+			d1[i] = clampSample8F64((a - float64(ictCbG64*b)) - float64(ictCrG64*c))
+			d2[i] = clampSample8F64(a + float64(ictCbB64*b))
+		}
 		return nil
 	}
-	p0 := any(rows[0]).([]float64)[loOff : loOff+n]
-	p1 := any(rows[1]).([]float64)[loOff : loOff+n]
-	p2 := any(rows[2]).([]float64)[loOff : loOff+n]
-	for i := range n {
-		a, b, c := p0[i], p1[i], p2[i]
-		d0[i] = clampSample8F64(a + float64(ictCrR64*c))
-		d1[i] = clampSample8F64((a - float64(ictCbG64*b)) - float64(ictCrG64*c))
-		d2[i] = clampSample8F64(a + float64(ictCbB64*b))
-	}
-	return nil
 }
 
 // groupOf 计算子带逻辑行所属码块行带组号

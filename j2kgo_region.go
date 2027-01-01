@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -758,6 +758,7 @@ func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSou
 					if blockCache != nil {
 						if cached, ok := blockCache.get(block); ok {
 							copyCachedWindowBlock(cached, block.bounds, intersection, level, band.orientation, window, data)
+							cached.unref()
 							continue
 						}
 					}
@@ -1160,6 +1161,7 @@ func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, 
 				if blockCache != nil {
 					if cached, ok := blockCache.get(block); ok {
 						copyCachedWindowBlock(cached, block.bounds, intersection, level, band.orientation, window, data)
+						cached.unref()
 						continue
 					}
 				}

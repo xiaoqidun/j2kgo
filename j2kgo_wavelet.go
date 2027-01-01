@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1272,9 +1272,12 @@ func liftSplit97InverseF32(row, sLo, sHi []float32, even int) {
 	}
 }
 
-// waveletRow97InverseF32 通过分离高低频SIMD原地执行分区float32行9/7逆小波变换
+// waveletRow97InverseF32 通过单趟融合SIMD原地执行分区float32行9/7逆小波变换
 // 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
 func waveletRow97InverseF32(row, scratch []float32, originX int) {
+	if simdWaveletRow97InverseF32(row, scratch, originX) {
+		return
+	}
 	n := len(row)
 	even := originX & 1
 	lowCount := (n + 1 - even) / 2
@@ -1380,9 +1383,12 @@ func liftSplit97InverseF64(row, sLo, sHi []float64, even int) {
 	}
 }
 
-// waveletRow97InverseF64 通过分离高低频SIMD原地执行分区float64行9/7逆小波变换
+// waveletRow97InverseF64 通过单趟融合SIMD原地执行分区float64行9/7逆小波变换
 // 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
 func waveletRow97InverseF64(row, scratch []float64, originX int) {
+	if simdWaveletRow97InverseF64(row, scratch, originX) {
+		return
+	}
 	n := len(row)
 	even := originX & 1
 	lowCount := (n + 1 - even) / 2
@@ -1416,9 +1422,12 @@ func waveletRow97InverseInterleavedF64(row, scratch []float64, originX int) {
 	liftSplit97InverseF64(row, sLo, sHi, even)
 }
 
-// waveletRow97ForwardF64 通过解交错与分离高低频SIMD原地执行float64行9/7正小波变换并缩放分区写回
+// waveletRow97ForwardF64 通过单趟融合SIMD原地执行float64行9/7正小波变换并缩放分区写回
 // 入参: row 交错源行切片（原地分区输出）, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
 func waveletRow97ForwardF64(row, scratch []float64, originX int) {
+	if simdWaveletRow97ForwardF64(row, scratch, originX) {
+		return
+	}
 	n := len(row)
 	even := originX & 1
 	lowCount := (n + 1 - even) / 2
@@ -1951,7 +1960,7 @@ func transformWavelet53MultiWithPool[T int32 | int64](ctx context.Context, pool 
 					originX, originY := b.Min.X, b.Min.Y
 					if cw > 1 || originX&1 != 0 {
 						lowCountX := (cw + 1 - (originX & 1)) / 2
-						if isI32 && cw >= 10 && cw <= 128 && perWorker >= 4*lowCountX {
+						if isI32 && cw >= 10 && perWorker >= 4*lowCountX {
 							d32 := any(data).([]int32)
 							loBuf := any(workerBuf).([]int32)[:4*lowCountX]
 							s32 := any(workerBuf).([]int32)[:cw]
@@ -2045,7 +2054,7 @@ func transformWavelet53MultiWithPool[T int32 | int64](ctx context.Context, pool 
 			totalRows := count * ch
 			active := min(stageWorkers, max(1, totalRows/4))
 			lowCountX := (cw + 1 - (originX & 1)) / 2
-			if isI32 && cw >= 10 && cw <= 128 && perWorker >= 4*lowCountX {
+			if isI32 && cw >= 10 && perWorker >= 4*lowCountX {
 				w32 := any(workBuf).([]int32)
 				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
 					loBuf := w32[id*perWorker : id*perWorker+4*lowCountX]
@@ -2305,22 +2314,10 @@ func transformWavelet97F32MultiWithPool(ctx context.Context, pool *waveletPool, 
 						}
 						continue
 					}
-					even := originY & 1
-					odd := 1 - even
-					lowCount := (ch + 1 - even) / 2
 					block := workerBuf[:strip*ch]
 					for x0 := 0; x0 < cw; x0 += strip {
 						cols := min(strip, cw-x0)
-						for y := range lowCount {
-							dstY := 2*y + even
-							simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale32)
-						}
-						for y := lowCount; y < ch; y++ {
-							dstY := 2*(y-lowCount) + odd
-							simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale32)
-						}
-						liftCols97PairF32(block, cols, cols, ch, even, -liftDelta32, -liftGamma32)
-						liftCols97PairOutF32(data[x0:], stride, block, cols, cols, ch, even, -liftBeta32, -liftAlpha32)
+						liftCols97StripInverseF32(data[x0:], stride, block, cols, ch, originY)
 					}
 				}
 			}
@@ -2417,9 +2414,6 @@ func transformWavelet97F32MultiWithPool(ctx context.Context, pool *waveletPool, 
 		}
 		blocks := (cw + strip - 1) / strip
 		totalBlocks := count * blocks
-		even := originY & 1
-		odd := 1 - even
-		lowCount := (ch + 1 - even) / 2
 		if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*ch]
 			c, blk := start/blocks, start%blocks
@@ -2432,16 +2426,7 @@ func transformWavelet97F32MultiWithPool(ctx context.Context, pool *waveletPool, 
 					}
 					x0 := (blk + k) * strip
 					cols := min(strip, cw-x0)
-					for y := range lowCount {
-						dstY := 2*y + even
-						simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale32)
-					}
-					for y := lowCount; y < ch; y++ {
-						dstY := 2*(y-lowCount) + odd
-						simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale32)
-					}
-					liftCols97PairF32(block, cols, cols, ch, even, -liftDelta32, -liftGamma32)
-					liftCols97PairOutF32(data[x0:], stride, block, cols, cols, ch, even, -liftBeta32, -liftAlpha32)
+					liftCols97StripInverseF32(data[x0:], stride, block, cols, ch, originY)
 				}
 				rem -= take
 				c++
@@ -2538,20 +2523,10 @@ func transformWavelet97MultiWithPool(ctx context.Context, pool *waveletPool, pla
 						}
 						continue
 					}
-					even := originY & 1
-					odd := 1 - even
-					lowCount := (ch + 1 - even) / 2
 					block := workerBuf[:strip*ch]
 					for x0 := 0; x0 < cw; x0 += strip {
 						cols := min(strip, cw-x0)
-						for y := range lowCount {
-							simdScaleCopyRowF64(block[(2*y+even)*cols:(2*y+even+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale)
-						}
-						for y := lowCount; y < ch; y++ {
-							simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale)
-						}
-						liftCols97PairF64(block, cols, cols, ch, even, -liftDelta, -liftGamma)
-						liftCols97PairOutF64(data[x0:], stride, block, cols, cols, ch, even, -liftBeta, -liftAlpha)
+						liftCols97StripInverseF64(data[x0:], stride, block, cols, ch, originY)
 					}
 				}
 			}
@@ -2648,9 +2623,6 @@ func transformWavelet97MultiWithPool(ctx context.Context, pool *waveletPool, pla
 		}
 		blocks := (cw + strip - 1) / strip
 		totalBlocks := count * blocks
-		even := originY & 1
-		odd := 1 - even
-		lowCount := (ch + 1 - even) / 2
 		if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*ch]
 			c, blk := start/blocks, start%blocks
@@ -2663,14 +2635,7 @@ func transformWavelet97MultiWithPool(ctx context.Context, pool *waveletPool, pla
 					}
 					x0 := (blk + k) * strip
 					cols := min(strip, cw-x0)
-					for y := range lowCount {
-						simdScaleCopyRowF64(block[(2*y+even)*cols:(2*y+even+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale)
-					}
-					for y := lowCount; y < ch; y++ {
-						simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale)
-					}
-					liftCols97PairF64(block, cols, cols, ch, even, -liftDelta, -liftGamma)
-					liftCols97PairOutF64(data[x0:], stride, block, cols, cols, ch, even, -liftBeta, -liftAlpha)
+					liftCols97StripInverseF64(data[x0:], stride, block, cols, ch, originY)
 				}
 				rem -= take
 				c++
@@ -2817,7 +2782,46 @@ func transformWavelet53ForwardMultiWithPool[T int32 | int64](ctx context.Context
 		if cw > 1 || originX&1 != 0 {
 			totalRows := count * ch
 			active := min(stageWorkers, max(1, totalRows/4))
-			if isI32 && cw >= 16 {
+			highCountX := cw - (cw+1-(originX&1))/2
+			if isI32 && cw >= 10 && perWorker >= 4*highCountX {
+				w32 := any(workBuf).([]int32)
+				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
+					hiBuf := w32[id*perWorker : id*perWorker+4*highCountX]
+					scratch := w32[id*perWorker : id*perWorker+cw]
+					c, y := start/ch, start%ch
+					for rem := end - start; rem > 0; {
+						take := min(rem, ch-y)
+						d32 := any(planes[c]).([]int32)
+						k := 0
+						for ; k+4 <= take; k += 4 {
+							if k&31 == 0 {
+								if err := wctx.Err(); err != nil {
+									return err
+								}
+							}
+							simdWaveletRows53Forward4I32(d32[(y+k)*stride:], stride, cw, originX, hiBuf)
+						}
+						for ; k < take; k++ {
+							if err := wctx.Err(); err != nil {
+								return err
+							}
+							row := d32[(y+k)*stride : (y+k)*stride+cw]
+							if cw >= 16 {
+								waveletRow53ForwardI32(row, scratch, originX)
+								continue
+							}
+							wavelet53ForwardInto(scratch, row, originX)
+							waveletRepack(row, scratch, originX)
+						}
+						rem -= take
+						c++
+						y = 0
+					}
+					return wctx.Err()
+				}); err != nil {
+					return err
+				}
+			} else if isI32 && cw >= 16 {
 				w32 := any(workBuf).([]int32)
 				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
 					scratch := w32[id*perWorker : id*perWorker+cw]
@@ -2923,7 +2927,25 @@ func transformWavelet53ForwardMultiWithPool[T int32 | int64](ctx context.Context
 						}
 					}
 					if cw > 1 || originX&1 != 0 {
-						if isI32 && cw >= 16 {
+						highCountX := cw - (cw+1-(originX&1))/2
+						if isI32 && cw >= 10 && perWorker >= 4*highCountX {
+							d32 := any(data).([]int32)
+							hiBuf := any(workerBuf).([]int32)[:4*highCountX]
+							s32 := any(workerBuf).([]int32)[:cw]
+							y := 0
+							for ; y+4 <= ch; y += 4 {
+								simdWaveletRows53Forward4I32(d32[y*stride:], stride, cw, originX, hiBuf)
+							}
+							for ; y < ch; y++ {
+								row := d32[y*stride : y*stride+cw]
+								if cw >= 16 {
+									waveletRow53ForwardI32(row, s32, originX)
+									continue
+								}
+								wavelet53ForwardInto(s32, row, originX)
+								waveletRepack(row, s32, originX)
+							}
+						} else if isI32 && cw >= 16 {
 							d32 := any(data).([]int32)
 							s32 := any(workerBuf).([]int32)[:cw]
 							for y := range ch {
@@ -3020,9 +3042,6 @@ func transformWavelet97ForwardMultiWithPool(ctx context.Context, pool *waveletPo
 		} else {
 			blocks := (cw + strip - 1) / strip
 			totalBlocks := count * blocks
-			even := originY & 1
-			odd := 1 - even
-			lowCount := (ch + 1 - even) / 2
 			if err := pool.dispatchPure(ctx, min(stageWorkers, totalBlocks), totalBlocks, func(wctx context.Context, id, start, end int) error {
 				block := workBuf[id*perWorker : id*perWorker+strip*ch]
 				c, blk := start/blocks, start%blocks
@@ -3035,14 +3054,7 @@ func transformWavelet97ForwardMultiWithPool(ctx context.Context, pool *waveletPo
 						}
 						x0 := (blk + k) * strip
 						cols := min(strip, cw-x0)
-						liftCols97PairOutF64(block, cols, data[x0:], stride, cols, ch, odd, liftAlpha, liftBeta)
-						liftCols97PairF64(block, cols, cols, ch, odd, liftGamma, liftDelta)
-						for y := range lowCount {
-							simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
-						}
-						for y := lowCount; y < ch; y++ {
-							simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
-						}
+						liftCols97StripForwardF64(data[x0:], stride, block, cols, ch, originY)
 					}
 					rem -= take
 					c++
@@ -3136,20 +3148,10 @@ func transformWavelet97ForwardMultiWithPool(ctx context.Context, pool *waveletPo
 							}
 						}
 					} else {
-						even := originY & 1
-						odd := 1 - even
-						lowCount := (ch + 1 - even) / 2
 						block := workerBuf[:strip*ch]
 						for x0 := 0; x0 < cw; x0 += strip {
 							cols := min(strip, cw-x0)
-							liftCols97PairOutF64(block, cols, data[x0:], stride, cols, ch, odd, liftAlpha, liftBeta)
-							liftCols97PairF64(block, cols, cols, ch, odd, liftGamma, liftDelta)
-							for y := range lowCount {
-								simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
-							}
-							for y := lowCount; y < ch; y++ {
-								simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
-							}
+							liftCols97StripForwardF64(data[x0:], stride, block, cols, ch, originY)
 						}
 					}
 					evenX := originX & 1
@@ -3195,7 +3197,7 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 	originX := bounds.Min.X
 	if inverse {
 		lowCount := (w + 1 - (originX & 1)) / 2
-		if d32, ok := any(data).([]int32); ok && w >= 10 && w <= 128 && perWorker >= 4*lowCount {
+		if d32, ok := any(data).([]int32); ok && w >= 10 && perWorker >= 4*lowCount {
 			w32 := any(workBuf).([]int32)
 			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
 				loBuf := w32[id*perWorker : id*perWorker+4*lowCount]
@@ -3220,6 +3222,36 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 					}
 					waveletUnpack(scratch, row, originX)
 					wavelet53InverseInto(row, scratch, originX)
+				}
+				return wctx.Err()
+			})
+		}
+		highCount := w - (w+1-(originX&1))/2
+		if d32, ok := any(data).([]int32); ok && w >= 10 && perWorker >= 4*highCount {
+			w32 := any(workBuf).([]int32)
+			return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+				hiBuf := w32[id*perWorker : id*perWorker+4*highCount]
+				scratch := w32[id*perWorker : id*perWorker+w]
+				y := start
+				for ; y+4 <= end; y += 4 {
+					if (y-start)&31 == 0 {
+						if err := wctx.Err(); err != nil {
+							return err
+						}
+					}
+					simdWaveletRows53Forward4I32(d32[y*stride:], stride, w, originX, hiBuf)
+				}
+				for ; y < end; y++ {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					row := d32[y*stride : y*stride+w]
+					if w >= 16 {
+						waveletRow53ForwardI32(row, scratch, originX)
+						continue
+					}
+					wavelet53ForwardInto(scratch, row, originX)
+					waveletRepack(row, scratch, originX)
 				}
 				return wctx.Err()
 			})
@@ -3254,6 +3286,36 @@ func waveletRows53[T int32 | int64](ctx context.Context, pool *waveletPool, data
 				}
 				waveletUnpack(scratch, row, originX)
 				wavelet53InverseInto(row, scratch, originX)
+			}
+			return wctx.Err()
+		})
+	}
+	highCount := w - (w+1-(originX&1))/2
+	if d32, ok := any(data).([]int32); ok && w >= 10 && perWorker >= 4*highCount {
+		w32 := any(workBuf).([]int32)
+		return pool.dispatchPure(ctx, active, h, func(wctx context.Context, id, start, end int) error {
+			hiBuf := w32[id*perWorker : id*perWorker+4*highCount]
+			scratch := w32[id*perWorker : id*perWorker+w]
+			y := start
+			for ; y+4 <= end; y += 4 {
+				if (y-start)&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				simdWaveletRows53Forward4I32(d32[y*stride:], stride, w, originX, hiBuf)
+			}
+			for ; y < end; y++ {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				row := d32[y*stride : y*stride+w]
+				if w >= 16 {
+					waveletRow53ForwardI32(row, scratch, originX)
+					continue
+				}
+				wavelet53ForwardInto(scratch, row, originX)
+				waveletRepack(row, scratch, originX)
 			}
 			return wctx.Err()
 		})
@@ -3622,7 +3684,317 @@ func waveletRows97(ctx context.Context, pool *waveletPool, data []float64, strid
 	})
 }
 
-// waveletCols97 采用单向流缩放与末轮直写执行float64 9/7垂直变换，消除条带回拷与回读冲突
+// liftCols97StripInverseF64 对单列条带执行单趟L1环缓冲9/7 float64垂直逆提升，仅备份低频半缓冲并融合直写主平面
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 工作缓冲, cols 当前条带列数, h 行数, originY 纵轴起点
+func liftCols97StripInverseF64(data []float64, stride int, block []float64, cols, h, originY int) {
+	even := originY & 1
+	odd := 1 - even
+	lowCount := (h + 1 - even) / 2
+	highCount := h - lowCount
+	if h < 12 || cols > 64 {
+		for y := range lowCount {
+			simdScaleCopyRowF64(block[(2*y+even)*cols:(2*y+even+1)*cols], data[y*stride:y*stride+cols], liftScale)
+		}
+		for y := lowCount; y < h; y++ {
+			simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride:y*stride+cols], invLiftScale)
+		}
+		liftCols97PairF64(block, cols, cols, h, even, -liftDelta, -liftGamma)
+		liftCols97PairOutF64(data, stride, block, cols, cols, h, even, -liftBeta, -liftAlpha)
+		return
+	}
+	for y := range lowCount {
+		copy(block[y*cols:(y+1)*cols], data[y*stride:y*stride+cols])
+	}
+	var state [4 * 64]float64
+	sH0 := state[0:cols]
+	sE1 := state[64 : 64+cols]
+	sO1 := state[128 : 128+cols]
+	sE2 := state[192 : 192+cols]
+	lo0, lo1 := block[:cols], block[cols:2*cols]
+	hi0 := data[lowCount*stride : lowCount*stride+cols]
+	hi1 := data[(lowCount+1)*stride : (lowCount+1)*stride+cols]
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		for i := range cols {
+			l0, h0 := lo0[i]*liftScale, hi0[i]*invLiftScale
+			l1, h1 := lo1[i]*liftScale, hi1[i]*invLiftScale
+			e10 := l0 + float64((-liftDelta)*(h0+h0))
+			e11 := l1 + float64((-liftDelta)*(h0+h1))
+			o10 := h0 + float64((-liftGamma)*(e10+e11))
+			e20 := e10 + float64((-liftBeta)*(o10+o10))
+			sH0[i], sE1[i], sO1[i], sE2[i] = h1, e11, o10, e20
+		}
+		mainPairs = highCount - 2
+		dstOff = 0
+		hiOff = lowCount + 2
+	} else {
+		hi2 := data[(lowCount+2)*stride : (lowCount+2)*stride+cols]
+		out0 := data[:cols]
+		for i := range cols {
+			h0, l0 := hi0[i]*invLiftScale, lo0[i]*liftScale
+			h1, l1 := hi1[i]*invLiftScale, lo1[i]*liftScale
+			h2 := hi2[i] * invLiftScale
+			e10 := l0 + float64((-liftDelta)*(h0+h1))
+			e11 := l1 + float64((-liftDelta)*(h1+h2))
+			o10 := h0 + float64((-liftGamma)*(e10+e10))
+			o11 := h1 + float64((-liftGamma)*(e10+e11))
+			e20 := e10 + float64((-liftBeta)*(o10+o11))
+			out0[i] = o10 + float64((-liftAlpha)*(e20+e20))
+			sH0[i], sE1[i], sO1[i], sE2[i] = h2, e11, o11, e20
+		}
+		mainPairs = min(lowCount-2, highCount-3)
+		dstOff = 1
+		hiOff = lowCount + 3
+	}
+	simdLift97ColInvChunkF64(data, stride, block, &state, dstOff, hiOff, cols, mainPairs)
+	if h&1 == even {
+		d0 := data[(h-4)*stride : (h-4)*stride+cols]
+		d1 := data[(h-3)*stride : (h-3)*stride+cols]
+		d2 := data[(h-2)*stride : (h-2)*stride+cols]
+		d3 := data[(h-1)*stride : (h-1)*stride+cols]
+		for i := range cols {
+			pH0, pE1, pO1, pE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+			o1Last := pH0 + float64((-liftGamma)*(pE1+pE1))
+			e2Last := pE1 + float64((-liftBeta)*(pO1+o1Last))
+			o2Prev := pO1 + float64((-liftAlpha)*(pE2+e2Last))
+			o2Last := o1Last + float64((-liftAlpha)*(e2Last+e2Last))
+			d0[i], d1[i], d2[i], d3[i] = pE2, o2Prev, e2Last, o2Last
+		}
+		return
+	}
+	loLast := block[(lowCount-1)*cols : lowCount*cols]
+	d0 := data[(h-5)*stride : (h-5)*stride+cols]
+	d1 := data[(h-4)*stride : (h-4)*stride+cols]
+	d2 := data[(h-3)*stride : (h-3)*stride+cols]
+	d3 := data[(h-2)*stride : (h-2)*stride+cols]
+	d4 := data[(h-1)*stride : (h-1)*stride+cols]
+	for i := range cols {
+		pH0, pE1, pO1, pE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+		l0Last := loLast[i] * liftScale
+		e1Last := l0Last + float64((-liftDelta)*(pH0+pH0))
+		o1Last := pH0 + float64((-liftGamma)*(pE1+e1Last))
+		e2Prev := pE1 + float64((-liftBeta)*(pO1+o1Last))
+		o2Prev := pO1 + float64((-liftAlpha)*(pE2+e2Prev))
+		e2Last := e1Last + float64((-liftBeta)*(o1Last+o1Last))
+		o2Last := o1Last + float64((-liftAlpha)*(e2Prev+e2Last))
+		d0[i], d1[i], d2[i], d3[i], d4[i] = pE2, o2Prev, e2Prev, o2Last, e2Last
+	}
+}
+
+// liftCols97StripForwardF64 对单列条带执行单趟L1环缓冲9/7 float64垂直正提升，低频直写主平面、高频半缓冲回拷
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 工作缓冲, cols 当前条带列数, h 行数, originY 纵轴起点
+func liftCols97StripForwardF64(data []float64, stride int, block []float64, cols, h, originY int) {
+	even := originY & 1
+	odd := 1 - even
+	lowCount := (h + 1 - even) / 2
+	highCount := h - lowCount
+	if h < 12 || cols > 64 {
+		liftCols97PairOutF64(block, cols, data, stride, cols, h, odd, liftAlpha, liftBeta)
+		liftCols97PairF64(block, cols, cols, h, odd, liftGamma, liftDelta)
+		for y := range lowCount {
+			simdScaleCopyRowF64(data[y*stride:y*stride+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
+		}
+		for y := lowCount; y < h; y++ {
+			simdScaleCopyRowF64(data[y*stride:y*stride+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
+		}
+		return
+	}
+	var state [4 * 64]float64
+	sE0 := state[0:cols]
+	sO1 := state[64 : 64+cols]
+	sE1 := state[128 : 128+cols]
+	sO2 := state[192 : 192+cols]
+	var mainPairs, srcOff, dstLoOff, dstHiOff int
+	if even == 0 {
+		r0 := data[:cols]
+		r1 := data[stride : stride+cols]
+		r2 := data[2*stride : 2*stride+cols]
+		r3 := data[3*stride : 3*stride+cols]
+		r4 := data[4*stride : 4*stride+cols]
+		for i := range cols {
+			e0, o0, e1, o1, e2 := r0[i], r1[i], r2[i], r3[i], r4[i]
+			o10 := o0 + float64(liftAlpha*(e0+e1))
+			o11 := o1 + float64(liftAlpha*(e1+e2))
+			e10 := e0 + float64(liftBeta*(o10+o10))
+			e11 := e1 + float64(liftBeta*(o10+o11))
+			o20 := o10 + float64(liftGamma*(e10+e11))
+			e20 := e10 + float64(liftDelta*(o20+o20))
+			r0[i] = e20 * invLiftScale
+			sE0[i], sO1[i], sE1[i], sO2[i] = e2, o11, e11, o20
+		}
+		mainPairs = lowCount - 3
+		srcOff = 5
+		dstLoOff = 1
+		dstHiOff = 0
+	} else {
+		r0 := data[:cols]
+		r1 := data[stride : stride+cols]
+		r2 := data[2*stride : 2*stride+cols]
+		r3 := data[3*stride : 3*stride+cols]
+		for i := range cols {
+			o0, e0, o1, e1 := r0[i], r1[i], r2[i], r3[i]
+			o10 := o0 + float64(liftAlpha*(e0+e0))
+			o11 := o1 + float64(liftAlpha*(e0+e1))
+			e10 := e0 + float64(liftBeta*(o10+o11))
+			o20 := o10 + float64(liftGamma*(e10+e10))
+			sE0[i], sO1[i], sE1[i], sO2[i] = e1, o11, e10, o20
+		}
+		mainPairs = lowCount - 2
+		srcOff = 4
+		dstLoOff = 0
+		dstHiOff = 0
+	}
+	simdLift97ColFwdChunkF64(data, stride, block, &state, srcOff, dstLoOff, dstHiOff, cols, mainPairs)
+	loA := data[(lowCount-2)*stride : (lowCount-2)*stride+cols]
+	loB := data[(lowCount-1)*stride : (lowCount-1)*stride+cols]
+	if (even == 0 && lowCount == highCount) || (even == 1 && highCount > lowCount) {
+		rLast := data[(h-1)*stride : (h-1)*stride+cols]
+		hiA := block[(highCount-3)*cols : (highCount-2)*cols]
+		hiB := block[(highCount-2)*cols : (highCount-1)*cols]
+		hiC := block[(highCount-1)*cols : highCount*cols]
+		for i := range cols {
+			pE0, pO1, pE1, pO2 := sE0[i], sO1[i], sE1[i], sO2[i]
+			o1Last := rLast[i] + float64(liftAlpha*(pE0+pE0))
+			e1Last := pE0 + float64(liftBeta*(pO1+o1Last))
+			o2Prev := pO1 + float64(liftGamma*(pE1+e1Last))
+			e2Prev := pE1 + float64(liftDelta*(pO2+o2Prev))
+			o2Last := o1Last + float64(liftGamma*(e1Last+e1Last))
+			e2Last := e1Last + float64(liftDelta*(o2Prev+o2Last))
+			loA[i] = e2Prev * invLiftScale
+			loB[i] = e2Last * invLiftScale
+			hiA[i] = pO2 * liftScale
+			hiB[i] = o2Prev * liftScale
+			hiC[i] = o2Last * liftScale
+		}
+	} else {
+		hiA := block[(highCount-2)*cols : (highCount-1)*cols]
+		hiB := block[(highCount-1)*cols : highCount*cols]
+		for i := range cols {
+			pE0, pO1, pE1, pO2 := sE0[i], sO1[i], sE1[i], sO2[i]
+			e1Last := pE0 + float64(liftBeta*(pO1+pO1))
+			o2Last := pO1 + float64(liftGamma*(pE1+e1Last))
+			e2Prev := pE1 + float64(liftDelta*(pO2+o2Last))
+			e2Last := e1Last + float64(liftDelta*(o2Last+o2Last))
+			loA[i] = e2Prev * invLiftScale
+			loB[i] = e2Last * invLiftScale
+			hiA[i] = pO2 * liftScale
+			hiB[i] = o2Last * liftScale
+		}
+	}
+	for y := range highCount {
+		copy(data[(lowCount+y)*stride:(lowCount+y)*stride+cols], block[y*cols:(y+1)*cols])
+	}
+}
+
+// liftCols97StripInverseF32 对单列条带执行单趟L1环缓冲9/7 float32垂直逆提升，仅备份低频半缓冲并融合直写主平面
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 工作缓冲, cols 当前条带列数, h 行数, originY 纵轴起点
+func liftCols97StripInverseF32(data []float32, stride int, block []float32, cols, h, originY int) {
+	even := originY & 1
+	odd := 1 - even
+	lowCount := (h + 1 - even) / 2
+	highCount := h - lowCount
+	if h < 12 || cols > 64 {
+		for y := range lowCount {
+			dstY := 2*y + even
+			simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride:y*stride+cols], liftScale32)
+		}
+		for y := lowCount; y < h; y++ {
+			dstY := 2*(y-lowCount) + odd
+			simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride:y*stride+cols], invLiftScale32)
+		}
+		liftCols97PairF32(block, cols, cols, h, even, -liftDelta32, -liftGamma32)
+		liftCols97PairOutF32(data, stride, block, cols, cols, h, even, -liftBeta32, -liftAlpha32)
+		return
+	}
+	for y := range lowCount {
+		copy(block[y*cols:(y+1)*cols], data[y*stride:y*stride+cols])
+	}
+	var state [4 * 64]float32
+	sH0 := state[0:cols]
+	sE1 := state[64 : 64+cols]
+	sO1 := state[128 : 128+cols]
+	sE2 := state[192 : 192+cols]
+	lo0, lo1 := block[:cols], block[cols:2*cols]
+	hi0 := data[lowCount*stride : lowCount*stride+cols]
+	hi1 := data[(lowCount+1)*stride : (lowCount+1)*stride+cols]
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		for i := range cols {
+			l0, h0 := lo0[i]*liftScale32, hi0[i]*invLiftScale32
+			l1, h1 := lo1[i]*liftScale32, hi1[i]*invLiftScale32
+			e10 := l0 + float32((-liftDelta32)*(h0+h0))
+			e11 := l1 + float32((-liftDelta32)*(h0+h1))
+			o10 := h0 + float32((-liftGamma32)*(e10+e11))
+			e20 := e10 + float32((-liftBeta32)*(o10+o10))
+			sH0[i], sE1[i], sO1[i], sE2[i] = h1, e11, o10, e20
+		}
+		mainPairs = highCount - 2
+		dstOff = 0
+		hiOff = lowCount + 2
+	} else {
+		hi2 := data[(lowCount+2)*stride : (lowCount+2)*stride+cols]
+		out0 := data[:cols]
+		for i := range cols {
+			h0, l0 := hi0[i]*invLiftScale32, lo0[i]*liftScale32
+			h1, l1 := hi1[i]*invLiftScale32, lo1[i]*liftScale32
+			h2 := hi2[i] * invLiftScale32
+			e10 := l0 + float32((-liftDelta32)*(h0+h1))
+			e11 := l1 + float32((-liftDelta32)*(h1+h2))
+			o10 := h0 + float32((-liftGamma32)*(e10+e10))
+			o11 := h1 + float32((-liftGamma32)*(e10+e11))
+			e20 := e10 + float32((-liftBeta32)*(o10+o11))
+			out0[i] = o10 + float32((-liftAlpha32)*(e20+e20))
+			sH0[i], sE1[i], sO1[i], sE2[i] = h2, e11, o11, e20
+		}
+		mainPairs = min(lowCount-2, highCount-3)
+		dstOff = 1
+		hiOff = lowCount + 3
+	}
+	for t := range mainPairs {
+		dRow := dstOff + t*2
+		simdLift97ColInvStepF32(
+			data[dRow*stride:dRow*stride+cols],
+			data[(dRow+1)*stride:(dRow+1)*stride+cols],
+			block[(2+t)*cols:(3+t)*cols],
+			data[(hiOff+t)*stride:(hiOff+t)*stride+cols],
+			&state,
+		)
+	}
+	if h&1 == even {
+		d0 := data[(h-4)*stride : (h-4)*stride+cols]
+		d1 := data[(h-3)*stride : (h-3)*stride+cols]
+		d2 := data[(h-2)*stride : (h-2)*stride+cols]
+		d3 := data[(h-1)*stride : (h-1)*stride+cols]
+		for i := range cols {
+			pH0, pE1, pO1, pE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+			o1Last := pH0 + float32((-liftGamma32)*(pE1+pE1))
+			e2Last := pE1 + float32((-liftBeta32)*(pO1+o1Last))
+			o2Prev := pO1 + float32((-liftAlpha32)*(pE2+e2Last))
+			o2Last := o1Last + float32((-liftAlpha32)*(e2Last+e2Last))
+			d0[i], d1[i], d2[i], d3[i] = pE2, o2Prev, e2Last, o2Last
+		}
+		return
+	}
+	loLast := block[(lowCount-1)*cols : lowCount*cols]
+	d0 := data[(h-5)*stride : (h-5)*stride+cols]
+	d1 := data[(h-4)*stride : (h-4)*stride+cols]
+	d2 := data[(h-3)*stride : (h-3)*stride+cols]
+	d3 := data[(h-2)*stride : (h-2)*stride+cols]
+	d4 := data[(h-1)*stride : (h-1)*stride+cols]
+	for i := range cols {
+		pH0, pE1, pO1, pE2 := sH0[i], sE1[i], sO1[i], sE2[i]
+		l0Last := loLast[i] * liftScale32
+		e1Last := l0Last + float32((-liftDelta32)*(pH0+pH0))
+		o1Last := pH0 + float32((-liftGamma32)*(pE1+e1Last))
+		e2Prev := pE1 + float32((-liftBeta32)*(pO1+o1Last))
+		o2Prev := pO1 + float32((-liftAlpha32)*(pE2+e2Prev))
+		e2Last := e1Last + float32((-liftBeta32)*(o1Last+o1Last))
+		o2Last := o1Last + float32((-liftAlpha32)*(e2Prev+e2Last))
+		d0[i], d1[i], d2[i], d3[i], d4[i] = pE2, o2Prev, e2Prev, o2Last, e2Last
+	}
+}
+
+// waveletCols97 采用单趟L1环缓冲融合提升执行float64 9/7垂直变换，消除全高条带往返与L2溢出
 // 入参: ctx Context, pool 持久化工作池, data 样本, stride 行跨度, bounds 当前级边界, inverse 是否逆变换, workBuf 工作缓冲, perWorker 单Goroutine缓冲长度, strip 行主序分块列数, workers 并发数
 // 返回: error 错误信息
 func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, stride int, bounds image.Rectangle, inverse bool, workBuf []float64, perWorker, strip, workers int) error {
@@ -3647,9 +4019,6 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 		return ctx.Err()
 	}
 	blocks := (w + strip - 1) / strip
-	even := originY & 1
-	odd := 1 - even
-	lowCount := (h + 1 - even) / 2
 	if inverse {
 		return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 			block := workBuf[id*perWorker : id*perWorker+strip*h]
@@ -3659,14 +4028,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 				}
 				x0 := blk * strip
 				cols := min(strip, w-x0)
-				for y := range lowCount {
-					simdScaleCopyRowF64(block[(2*y+even)*cols:(2*y+even+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale)
-				}
-				for y := lowCount; y < h; y++ {
-					simdScaleCopyRowF64(block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale)
-				}
-				liftCols97PairF64(block, cols, cols, h, even, -liftDelta, -liftGamma)
-				liftCols97PairOutF64(data[x0:], stride, block, cols, cols, h, even, -liftBeta, -liftAlpha)
+				liftCols97StripInverseF64(data[x0:], stride, block, cols, h, originY)
 			}
 			return wctx.Err()
 		})
@@ -3679,14 +4041,7 @@ func waveletCols97(ctx context.Context, pool *waveletPool, data []float64, strid
 			}
 			x0 := blk * strip
 			cols := min(strip, w-x0)
-			liftCols97PairOutF64(block, cols, data[x0:], stride, cols, h, odd, liftAlpha, liftBeta)
-			liftCols97PairF64(block, cols, cols, h, odd, liftGamma, liftDelta)
-			for y := range lowCount {
-				simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*y+even)*cols:(2*y+even+1)*cols], invLiftScale)
-			}
-			for y := lowCount; y < h; y++ {
-				simdScaleCopyRowF64(data[y*stride+x0:y*stride+x0+cols], block[(2*(y-lowCount)+odd)*cols:(2*(y-lowCount)+odd+1)*cols], liftScale)
-			}
+			liftCols97StripForwardF64(data[x0:], stride, block, cols, h, originY)
 		}
 		return wctx.Err()
 	})
@@ -3759,9 +4114,6 @@ func waveletCols97F32(ctx context.Context, pool *waveletPool, data []float32, st
 		return ctx.Err()
 	}
 	blocks := (w + strip - 1) / strip
-	even := originY & 1
-	odd := 1 - even
-	lowCount := (h + 1 - even) / 2
 	return pool.dispatchPure(ctx, min(workers, blocks), blocks, func(wctx context.Context, id, start, end int) error {
 		block := workBuf[id*perWorker : id*perWorker+strip*h]
 		for blk := start; blk < end; blk++ {
@@ -3770,16 +4122,7 @@ func waveletCols97F32(ctx context.Context, pool *waveletPool, data []float32, st
 			}
 			x0 := blk * strip
 			cols := min(strip, w-x0)
-			for y := range lowCount {
-				dstY := 2*y + even
-				simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], liftScale32)
-			}
-			for y := lowCount; y < h; y++ {
-				dstY := 2*(y-lowCount) + odd
-				simdScaleCopyRowF32(block[dstY*cols:(dstY+1)*cols], data[y*stride+x0:y*stride+x0+cols], invLiftScale32)
-			}
-			liftCols97PairF32(block, cols, cols, h, even, -liftDelta32, -liftGamma32)
-			liftCols97PairOutF32(data[x0:], stride, block, cols, cols, h, even, -liftBeta32, -liftAlpha32)
+			liftCols97StripInverseF32(data[x0:], stride, block, cols, h, originY)
 		}
 		return wctx.Err()
 	})
@@ -4281,6 +4624,11 @@ func (p *waveletPool) trimScratches() {
 			s.mqBuf = nil
 		} else {
 			s.mqBuf = s.mqBuf[:0]
+		}
+		if cap(s.ptsBuf) > 1024 {
+			s.ptsBuf = nil
+		} else {
+			s.ptsBuf = s.ptsBuf[:0]
 		}
 		if s.block != nil {
 			if cap(s.block.mag32) > t1MaxMagElems {

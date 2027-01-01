@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -668,15 +668,15 @@ func resolutionFraction(value float64) (uint16, uint16) {
 // 入参: ctx 上下文
 // 返回: []MetadataBox 元数据框, error 错误信息
 func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if d.closed || d.index == nil || d.source == nil {
+	if d.closed || d.decoderMeta == nil || d.index == nil || d.source == nil {
 		return nil, fmt.Errorf("decoder is closed")
 	}
-	limits, err := d.decodeLimits()
+	limits, err := d.decodeLimits(d.options.Limits)
 	if err != nil {
 		return nil, err
 	}

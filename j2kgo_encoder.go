@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -477,7 +477,7 @@ func standardImageInfo(m image.Image) Info {
 	return info
 }
 
-// standardImageTile 按分量精度提取单个瓦片的样本
+// standardImageTile 按分量精度提取单个瓦片的样本，对RGBA/YCbCr/CMYK等标准图像直读源平面与SIMD单趟解交错
 // 入参: ctx 上下文, m 图像, info 图像信息, bounds 瓦片边界, limits 资源限制
 // 返回: *Raster 瓦片样本, error 错误信息
 func standardImageTile(ctx context.Context, m image.Image, info Info, bounds image.Rectangle, limits Limits) (*Raster, error) {
@@ -497,6 +497,9 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 	var pixels []byte
 	var stride, sampleWidth int
 	var alphaBroadcast bool
+	var cmykSrc *image.CMYK
+	var ycbcrSrc *image.YCbCr
+	var nycbcraSrc *image.NYCbCrA
 	if bounds.Add(origin).In(m.Bounds()) {
 		switch source := m.(type) {
 		case *image.Gray:
@@ -515,6 +518,12 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 			pixels, stride, sampleWidth, alphaBroadcast = source.Pix, source.Stride, 1, true
 		case *image.Alpha16:
 			pixels, stride, sampleWidth, alphaBroadcast = source.Pix, source.Stride, 2, true
+		case *image.CMYK:
+			cmykSrc = source
+		case *image.YCbCr:
+			ycbcrSrc = source
+		case *image.NYCbCrA:
+			nycbcraSrc = source
 		}
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
@@ -523,6 +532,7 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 				return nil, err
 			}
 			right := left + min(4096, bounds.Max.X-left)
+			width := right - left
 			if pixels != nil {
 				channels := len(raster.components)
 				srcChannels := channels
@@ -531,11 +541,42 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 				}
 				pixelWidth := srcChannels * sampleWidth
 				start := y*stride + left*pixelWidth
-				src := pixels[start : start+(right-left)*pixelWidth]
+				src := pixels[start : start+width*pixelWidth]
+				if sampleWidth == 1 && srcChannels == 4 && channels == 4 {
+					c0, c1, c2, c3 := &raster.components[0], &raster.components[1], &raster.components[2], &raster.components[3]
+					o0 := (y-c0.storage.Min.Y)*c0.storage.Dx() + left - c0.storage.Min.X
+					o1 := (y-c1.storage.Min.Y)*c1.storage.Dx() + left - c1.storage.Min.X
+					o2 := (y-c2.storage.Min.Y)*c2.storage.Dx() + left - c2.storage.Min.X
+					o3 := (y-c3.storage.Min.Y)*c3.storage.Dx() + left - c3.storage.Min.X
+					simdDeinterleaveRGBA8(c0.data[o0:o0+width], c1.data[o1:o1+width], c2.data[o2:o2+width], c3.data[o3:o3+width], src)
+					left = right
+					continue
+				}
+				if sampleWidth == 2 && srcChannels == 4 && channels == 4 {
+					c0, c1, c2, c3 := &raster.components[0], &raster.components[1], &raster.components[2], &raster.components[3]
+					o0 := ((y-c0.storage.Min.Y)*c0.storage.Dx() + left - c0.storage.Min.X) * 2
+					o1 := ((y-c1.storage.Min.Y)*c1.storage.Dx() + left - c1.storage.Min.X) * 2
+					o2 := ((y-c2.storage.Min.Y)*c2.storage.Dx() + left - c2.storage.Min.X) * 2
+					o3 := ((y-c3.storage.Min.Y)*c3.storage.Dx() + left - c3.storage.Min.X) * 2
+					d0, d1, d2, d3 := c0.data[o0:o0+width*2], c1.data[o1:o1+width*2], c2.data[o2:o2+width*2], c3.data[o3:o3+width*2]
+					_ = d0[width*2-1]
+					_ = d1[width*2-1]
+					_ = d2[width*2-1]
+					_ = d3[width*2-1]
+					_ = src[width*8-1]
+					for i, s := 0, 0; i < width*2; i, s = i+2, s+8 {
+						d0[i], d0[i+1] = src[s+1], src[s]
+						d1[i], d1[i+1] = src[s+3], src[s+2]
+						d2[i], d2[i+1] = src[s+5], src[s+4]
+						d3[i], d3[i+1] = src[s+7], src[s+6]
+					}
+					left = right
+					continue
+				}
 				for c := range raster.components {
 					component := &raster.components[c]
-					start := ((y-component.storage.Min.Y)*component.storage.Dx() + left - component.storage.Min.X) * sampleWidth
-					dst := component.data[start : start+(right-left)*sampleWidth]
+					dstStart := ((y-component.storage.Min.Y)*component.storage.Dx() + left - component.storage.Min.X) * sampleWidth
+					dst := component.data[dstStart : dstStart+width*sampleWidth]
 					if sampleWidth == 1 && srcChannels == 1 {
 						copy(dst, src)
 					} else if sampleWidth == 1 {
@@ -551,6 +592,50 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 							dst[i], dst[i+1] = src[offset+1], src[offset]
 						}
 					}
+				}
+				left = right
+				continue
+			}
+			if cmykSrc != nil {
+				c0, c1, c2 := &raster.components[0], &raster.components[1], &raster.components[2]
+				o0 := (y-c0.storage.Min.Y)*c0.storage.Dx() + left - c0.storage.Min.X
+				o1 := (y-c1.storage.Min.Y)*c1.storage.Dx() + left - c1.storage.Min.X
+				o2 := (y-c2.storage.Min.Y)*c2.storage.Dx() + left - c2.storage.Min.X
+				rDst, gDst, bDst := c0.data[o0:o0+width], c1.data[o1:o1+width], c2.data[o2:o2+width]
+				srcOff := cmykSrc.PixOffset(origin.X+left, origin.Y+y)
+				src := cmykSrc.Pix[srcOff : srcOff+width*4]
+				_ = rDst[width-1]
+				_ = gDst[width-1]
+				_ = bDst[width-1]
+				_ = src[width*4-1]
+				for i, s := 0, 0; i < width; i, s = i+1, s+4 {
+					w := 0xffff - uint32(src[s+3])*0x101
+					rx := (0xffff - uint32(src[s])*0x101) * w
+					gx := (0xffff - uint32(src[s+1])*0x101) * w
+					bx := (0xffff - uint32(src[s+2])*0x101) * w
+					rDst[i] = byte((rx + 1 + (rx >> 16)) >> 24)
+					gDst[i] = byte((gx + 1 + (gx >> 16)) >> 24)
+					bDst[i] = byte((bx + 1 + (bx >> 16)) >> 24)
+				}
+				left = right
+				continue
+			}
+			if ycbcrSrc != nil || nycbcraSrc != nil {
+				yc := ycbcrSrc
+				if nycbcraSrc != nil {
+					yc = &nycbcraSrc.YCbCr
+				}
+				c0, c1, c2 := &raster.components[0], &raster.components[1], &raster.components[2]
+				o0 := (y-c0.storage.Min.Y)*c0.storage.Dx() + left - c0.storage.Min.X
+				o1 := (y-c1.storage.Min.Y)*c1.storage.Dx() + left - c1.storage.Min.X
+				o2 := (y-c2.storage.Min.Y)*c2.storage.Dx() + left - c2.storage.Min.X
+				rDst, gDst, bDst := c0.data[o0:o0+width], c1.data[o1:o1+width], c2.data[o2:o2+width]
+				copyYCbCrRowToRGBPlanes(rDst, gDst, bDst, yc, origin.X+left, origin.Y+y, width)
+				if nycbcraSrc != nil {
+					c3 := &raster.components[3]
+					o3 := (y-c3.storage.Min.Y)*c3.storage.Dx() + left - c3.storage.Min.X
+					aOff := nycbcraSrc.AOffset(origin.X+left, origin.Y+y)
+					copy(c3.data[o3:o3+width], nycbcraSrc.A[aOff:aOff+width])
 				}
 				left = right
 				continue
@@ -585,6 +670,183 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 		return nil, err
 	}
 	return raster, nil
+}
+
+// copyYCbCrRowToRGBPlanes 直读YCbCr源平面并按与Go标准库逐位一致的整数公式单趟输出RGB三平面
+// 入参: rDst 红通道目标行, gDst 绿通道目标行, bDst 蓝通道目标行, src YCbCr源图像, x0 源起始横坐标, y0 源纵坐标, width 像素宽度
+func copyYCbCrRowToRGBPlanes(rDst, gDst, bDst []byte, src *image.YCbCr, x0, y0, width int) {
+	if width == 0 {
+		return
+	}
+	_ = rDst[width-1]
+	_ = gDst[width-1]
+	_ = bDst[width-1]
+	yOff := src.YOffset(x0, y0)
+	yRow := src.Y[yOff : yOff+width]
+	_ = yRow[width-1]
+	cOff0 := src.COffset(x0, y0)
+	switch src.SubsampleRatio {
+	case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+		cbRow := src.Cb[cOff0 : cOff0+width]
+		crRow := src.Cr[cOff0 : cOff0+width]
+		_ = cbRow[width-1]
+		_ = crRow[width-1]
+		for i := range width {
+			yy1 := int32(yRow[i]) * 0x10101
+			cb1 := int32(cbRow[i]) - 128
+			cr1 := int32(crRow[i]) - 128
+			r := yy1 + 91881*cr1
+			if uint32(r)&0xff000000 == 0 {
+				r >>= 16
+			} else {
+				r = ^(r >> 31)
+			}
+			g := yy1 - 22554*cb1 - 46802*cr1
+			if uint32(g)&0xff000000 == 0 {
+				g >>= 16
+			} else {
+				g = ^(g >> 31)
+			}
+			b := yy1 + 116130*cb1
+			if uint32(b)&0xff000000 == 0 {
+				b >>= 16
+			} else {
+				b = ^(b >> 31)
+			}
+			rDst[i] = byte(r)
+			gDst[i] = byte(g)
+			bDst[i] = byte(b)
+		}
+		return
+	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+		if x0 >= 0 {
+			i := 0
+			ci := cOff0
+			if x0&1 != 0 {
+				yy1 := int32(yRow[0]) * 0x10101
+				cb1 := int32(src.Cb[ci]) - 128
+				cr1 := int32(src.Cr[ci]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 16
+				} else {
+					r = ^(r >> 31)
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 16
+				} else {
+					g = ^(g >> 31)
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 16
+				} else {
+					b = ^(b >> 31)
+				}
+				rDst[0], gDst[0], bDst[0] = byte(r), byte(g), byte(b)
+				i = 1
+				ci++
+			}
+			for ; i+1 < width; i, ci = i+2, ci+1 {
+				cb1 := int32(src.Cb[ci]) - 128
+				cr1 := int32(src.Cr[ci]) - 128
+				crR := 91881 * cr1
+				cg := -22554*cb1 - 46802*cr1
+				cbB := 116130 * cb1
+				yA := int32(yRow[i]) * 0x10101
+				rA := yA + crR
+				if uint32(rA)&0xff000000 == 0 {
+					rA >>= 16
+				} else {
+					rA = ^(rA >> 31)
+				}
+				gA := yA + cg
+				if uint32(gA)&0xff000000 == 0 {
+					gA >>= 16
+				} else {
+					gA = ^(gA >> 31)
+				}
+				bA := yA + cbB
+				if uint32(bA)&0xff000000 == 0 {
+					bA >>= 16
+				} else {
+					bA = ^(bA >> 31)
+				}
+				rDst[i], gDst[i], bDst[i] = byte(rA), byte(gA), byte(bA)
+				yB := int32(yRow[i+1]) * 0x10101
+				rB := yB + crR
+				if uint32(rB)&0xff000000 == 0 {
+					rB >>= 16
+				} else {
+					rB = ^(rB >> 31)
+				}
+				gB := yB + cg
+				if uint32(gB)&0xff000000 == 0 {
+					gB >>= 16
+				} else {
+					gB = ^(gB >> 31)
+				}
+				bB := yB + cbB
+				if uint32(bB)&0xff000000 == 0 {
+					bB >>= 16
+				} else {
+					bB = ^(bB >> 31)
+				}
+				rDst[i+1], gDst[i+1], bDst[i+1] = byte(rB), byte(gB), byte(bB)
+			}
+			if i < width {
+				yy1 := int32(yRow[i]) * 0x10101
+				cb1 := int32(src.Cb[ci]) - 128
+				cr1 := int32(src.Cr[ci]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 16
+				} else {
+					r = ^(r >> 31)
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 16
+				} else {
+					g = ^(g >> 31)
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 16
+				} else {
+					b = ^(b >> 31)
+				}
+				rDst[i], gDst[i], bDst[i] = byte(r), byte(g), byte(b)
+			}
+			return
+		}
+	}
+	for i := range width {
+		ci := src.COffset(x0+i, y0)
+		yy1 := int32(yRow[i]) * 0x10101
+		cb1 := int32(src.Cb[ci]) - 128
+		cr1 := int32(src.Cr[ci]) - 128
+		r := yy1 + 91881*cr1
+		if uint32(r)&0xff000000 == 0 {
+			r >>= 16
+		} else {
+			r = ^(r >> 31)
+		}
+		g := yy1 - 22554*cb1 - 46802*cr1
+		if uint32(g)&0xff000000 == 0 {
+			g >>= 16
+		} else {
+			g = ^(g >> 31)
+		}
+		b := yy1 + 116130*cb1
+		if uint32(b)&0xff000000 == 0 {
+			b >>= 16
+		} else {
+			b = ^(b >> 31)
+		}
+		rDst[i], gDst[i], bDst[i] = byte(r), byte(g), byte(b)
+	}
 }
 
 // standardPixel 读取像素通道值，保留标准图像的精度和预乘状态

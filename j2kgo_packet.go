@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,10 +25,11 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
-// cachedBlockEntryOverhead 单个缓存码块条目含映射开销的估算字节数
-const cachedBlockEntryOverhead uint64 = 96
+// cachedBlockEntryOverhead 单个缓存码块条目含映射与侵入式链表开销的估算字节数
+const cachedBlockEntryOverhead uint64 = 120
 
 // inputRange 记录输入数据的起始偏移和长度
 type inputRange struct {
@@ -144,11 +145,14 @@ type tagTree struct {
 	leaves int
 }
 
-// cachedBlock 保存区域解码复用的已解码码块系数快照
+// cachedBlock 保存区域解码复用的已解码码块系数快照及侵入式LRU链表节点
 type cachedBlock struct {
+	key      *packetBlock
+	prev     *cachedBlock
+	next     *cachedBlock
 	level    int
-	stamp    uint64
 	allZero  bool
+	refs     atomic.Int32
 	int32s   []int32
 	float32s []float32
 	int64s   []int64
@@ -156,13 +160,29 @@ type cachedBlock struct {
 	bytes    uint64
 }
 
-// regionBlockCache 为区域重建缓存共享的低频码块，受内存上限严格约束
+// lruList 按分辨率级分桶维护的侵入式双向LRU链表
+type lruList struct {
+	head  *cachedBlock
+	tail  *cachedBlock
+	bytes uint64
+}
+
+// regionBlockCache 为区域重建缓存共享的低频码块，按分辨率级分桶O(1)淘汰并受字节上限严格约束
 type regionBlockCache struct {
-	mu      sync.Mutex
-	entries map[*packetBlock]*cachedBlock
-	used    uint64
-	limit   uint64
-	clock   uint64
+	mu           sync.Mutex
+	entries      map[*packetBlock]*cachedBlock
+	levels       [33]lruList
+	nonEmptyMask uint64
+	used         uint64
+	limit        uint64
+}
+
+// packetStreamCursor 描述多路归并渐进迭代器的单个分量分辨率游标
+type packetStreamCursor struct {
+	component  int
+	resolution int
+	precinct   int
+	precincts  []precinctLayout
 }
 
 // tileCache 保存区域读取的瓦片索引及建立索引时的预算
@@ -226,25 +246,23 @@ func readPacketHeader(ctx context.Context, r *packetBits, bands []packetBand, la
 	return result, nil
 }
 
-// readBlockPlanes 读取首次出现的码块位平面数
+// readBlockPlanes 单趟解析首次出现的码块前导零位平面数
 // 入参: r 位流, band 子带, index 码块序号
 // 返回: error 错误信息
 func readBlockPlanes(r *packetBits, band *packetBand, index int) error {
 	if band.maxPlanes < 1 || band.maxPlanes > 292 {
 		return UnsupportedError("code-block coefficient precision")
 	}
-	for missing := 0; missing < band.maxPlanes; missing++ {
-		known, err := band.zeroPlanes.decode(r, index, uint32(missing+1))
-		if err != nil {
-			return err
-		}
-		if known {
-			band.blocks[index].bitPlanes = int32(band.maxPlanes - missing)
-			band.blocks[index].lengthBits = 3
-			return nil
-		}
+	missing, ok, err := band.zeroPlanes.decodeValue(r, index, uint32(band.maxPlanes))
+	if err != nil {
+		return err
 	}
-	return FormatError("code-block has no coded bitplanes")
+	if !ok {
+		return FormatError("code-block has no coded bitplanes")
+	}
+	band.blocks[index].bitPlanes = int32(band.maxPlanes - int(missing))
+	band.blocks[index].lengthBits = 3
+	return nil
 }
 
 // appendBlockSegment 为码块追加空白编码段，首段优先使用内联槽位，扩容时修正内联区间引用
@@ -355,24 +373,11 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 	if count > total-int(block.passes) {
 		return dst, FormatError("packet coding passes exceed bitplanes")
 	}
-	for lCount := 0; ; lCount++ {
-		if lCount&63 == 63 {
-			if err := ctx.Err(); err != nil {
-				return dst, err
-			}
-		}
-		v, err := r.bit()
-		if err != nil {
-			return dst, err
-		}
-		if v == 0 {
-			break
-		}
-		block.lengthBits++
-		if block.lengthBits > math.MaxInt-8 {
-			return dst, FormatError("packet codeword length overflow")
-		}
+	inc, err := r.readUnaryOnes(ctx, math.MaxInt-8-block.lengthBits)
+	if err != nil {
+		return dst, err
 	}
+	block.lengthBits += inc
 	for count > 0 {
 		first, used := int(block.passes), 0
 		if len(block.segments) > 0 {
@@ -720,7 +725,7 @@ func zeroPacketPrefix(ctx context.Context, headers packedHeaders, future []*tile
 			if err := headers.beginPacket(); err != nil {
 				return err
 			}
-			reader := packetBits{source: &headers}
+			reader := packetBits{packed: &headers}
 			var err error
 			parts, err = readPacketHeader(ctx, &reader, address.area.bands, address.layer, params.styles[address.component].style, parts)
 			if err != nil {
@@ -830,7 +835,7 @@ func orderedPacked(packed map[byte]inputRange, budget *layoutBudget) ([]inputRan
 	return result, nil
 }
 
-// walkPacketVolumeBudget 按渐进顺序访问数据包，排序索引与包头状态共用内存预算
+// walkPacketVolumeBudget 按渐进顺序访问数据包，标准五种渐进顺序优先走零排序直出迭代器
 // 入参: ctx 上下文, components 分量分区, volume 渐进范围, limits 资源限制, budget 累计预算, visit 数据包回调
 // 返回: error 错误信息
 func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, volume progressionVolume, limits Limits, budget *layoutBudget, visit func(packetAddress) error) error {
@@ -838,6 +843,119 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 		return FormatError("progression volume")
 	}
 	volume.componentEnd = min(volume.componentEnd, len(components))
+	if volume.componentStart >= volume.componentEnd {
+		return ctx.Err()
+	}
+	maxRes := 0
+	for c := volume.componentStart; c < volume.componentEnd; c++ {
+		maxRes = max(maxRes, min(volume.resolutionEnd, len(components[c].resolutions)))
+	}
+	if volume.resolutionStart >= maxRes {
+		return ctx.Err()
+	}
+	checked := 0
+	switch volume.order {
+	case LRCP:
+		for layer := 0; layer < volume.layerEnd; layer++ {
+			for r := volume.resolutionStart; r < maxRes; r++ {
+				for c := volume.componentStart; c < volume.componentEnd; c++ {
+					if r >= len(components[c].resolutions) {
+						continue
+					}
+					precincts := components[c].resolutions[r].precincts
+					for p := range precincts {
+						if checked&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						checked++
+						if err := visitPacketLayer(packetAddress{component: c, resolution: r, precinct: p, area: &precincts[p]}, layer, visit); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		return ctx.Err()
+	case RLCP:
+		for r := volume.resolutionStart; r < maxRes; r++ {
+			for layer := 0; layer < volume.layerEnd; layer++ {
+				for c := volume.componentStart; c < volume.componentEnd; c++ {
+					if r >= len(components[c].resolutions) {
+						continue
+					}
+					precincts := components[c].resolutions[r].precincts
+					for p := range precincts {
+						if checked&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						checked++
+						if err := visitPacketLayer(packetAddress{component: c, resolution: r, precinct: p, area: &precincts[p]}, layer, visit); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		return ctx.Err()
+	case RPCL:
+		if volume.componentEnd-volume.componentStart <= 64 {
+			var cursorsBuf [64]packetStreamCursor
+			for r := volume.resolutionStart; r < maxRes; r++ {
+				cursors := cursorsBuf[:0]
+				for c := volume.componentStart; c < volume.componentEnd; c++ {
+					if r < len(components[c].resolutions) && len(components[c].resolutions[r].precincts) > 0 {
+						cursors = append(cursors, packetStreamCursor{component: c, resolution: r, precincts: components[c].resolutions[r].precincts})
+					}
+				}
+				if err := walkMergedPacketCursors(ctx, cursors, volume.layerEnd, &checked, visit); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		}
+	case CPRL:
+		var cursorsBuf [33]packetStreamCursor
+		for c := volume.componentStart; c < volume.componentEnd; c++ {
+			cursors := cursorsBuf[:0]
+			rEnd := min(volume.resolutionEnd, len(components[c].resolutions))
+			for r := volume.resolutionStart; r < rEnd; r++ {
+				if len(components[c].resolutions[r].precincts) > 0 {
+					cursors = append(cursors, packetStreamCursor{component: c, resolution: r, precincts: components[c].resolutions[r].precincts})
+				}
+			}
+			if err := walkMergedPacketCursors(ctx, cursors, volume.layerEnd, &checked, visit); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	case PCRL:
+		streams := 0
+		for c := volume.componentStart; c < volume.componentEnd; c++ {
+			rEnd := min(volume.resolutionEnd, len(components[c].resolutions))
+			for r := volume.resolutionStart; r < rEnd; r++ {
+				if len(components[c].resolutions[r].precincts) > 0 {
+					streams++
+				}
+			}
+		}
+		if streams <= 64 {
+			var cursorsBuf [64]packetStreamCursor
+			cursors := cursorsBuf[:0]
+			for c := volume.componentStart; c < volume.componentEnd; c++ {
+				rEnd := min(volume.resolutionEnd, len(components[c].resolutions))
+				for r := volume.resolutionStart; r < rEnd; r++ {
+					if len(components[c].resolutions[r].precincts) > 0 {
+						cursors = append(cursors, packetStreamCursor{component: c, resolution: r, precincts: components[c].resolutions[r].precincts})
+					}
+				}
+			}
+			return walkMergedPacketCursors(ctx, cursors, volume.layerEnd, &checked, visit)
+		}
+	}
 	limits = limits.normalized()
 	var count uint64
 	for c := volume.componentStart; c < volume.componentEnd; c++ {
@@ -873,58 +991,118 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	checked := 0
-	if volume.order == LRCP {
-		for layer := 0; layer < volume.layerEnd; layer++ {
-			for _, entry := range entries {
-				if checked&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				checked++
-				if err := visitPacketLayer(entry, layer, visit); err != nil {
+	for _, entry := range entries {
+		for layer := entry.area.nextLayer; layer < volume.layerEnd; layer++ {
+			if checked&63 == 0 {
+				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-		}
-	} else if volume.order == RLCP {
-		for first := 0; first < len(entries); {
-			end := first + 1
-			for end < len(entries) && entries[end].resolution == entries[first].resolution {
-				end++
-			}
-			for layer := 0; layer < volume.layerEnd; layer++ {
-				for _, entry := range entries[first:end] {
-					if checked&63 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					checked++
-					if err := visitPacketLayer(entry, layer, visit); err != nil {
-						return err
-					}
-				}
-			}
-			first = end
-		}
-	} else {
-		for _, entry := range entries {
-			for layer := entry.area.nextLayer; layer < volume.layerEnd; layer++ {
-				if checked&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				checked++
-				if err := visitPacketLayer(entry, layer, visit); err != nil {
-					return err
-				}
+			checked++
+			if err := visitPacketLayer(entry, layer, visit); err != nil {
+				return err
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// packetCursorLess 按位置(Y,X)、分量、分辨率、区域序号比较两个多路归并游标
+// 入参: a 第一游标, b 第二游标
+// 返回: bool a是否应排在b之前
+func packetCursorLess(a, b packetStreamCursor) bool {
+	pa, pb := a.precincts[a.precinct].position, b.precincts[b.precinct].position
+	if pa.Y != pb.Y {
+		return pa.Y < pb.Y
+	}
+	if pa.X != pb.X {
+		return pa.X < pb.X
+	}
+	if a.component != b.component {
+		return a.component < b.component
+	}
+	if a.resolution != b.resolution {
+		return a.resolution < b.resolution
+	}
+	return a.precinct < b.precinct
+}
+
+// walkMergedPacketCursors 使用栈上零分配最小堆对有序区域流执行K路归并直出迭代
+// 入参: ctx 上下文, cursors 非空区域游标切片, layerEnd 质量层终点, checked 上下文检查计数指针, visit 回调
+// 返回: error 错误信息
+func walkMergedPacketCursors(ctx context.Context, cursors []packetStreamCursor, layerEnd int, checked *int, visit func(packetAddress) error) error {
+	n := len(cursors)
+	if n == 0 {
+		return ctx.Err()
+	}
+	if n == 1 {
+		cur := cursors[0]
+		for p := range cur.precincts {
+			area := &cur.precincts[p]
+			entry := packetAddress{component: cur.component, resolution: cur.resolution, precinct: p, area: area}
+			for layer := area.nextLayer; layer < layerEnd; layer++ {
+				if *checked&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				*checked++
+				if err := visitPacketLayer(entry, layer, visit); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownPacketCursors(cursors, i, n)
+	}
+	for n > 0 {
+		top := &cursors[0]
+		p := top.precinct
+		area := &top.precincts[p]
+		entry := packetAddress{component: top.component, resolution: top.resolution, precinct: p, area: area}
+		for layer := area.nextLayer; layer < layerEnd; layer++ {
+			if *checked&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			*checked++
+			if err := visitPacketLayer(entry, layer, visit); err != nil {
+				return err
+			}
+		}
+		top.precinct++
+		if top.precinct == len(top.precincts) {
+			n--
+			cursors[0] = cursors[n]
+		}
+		if n > 1 {
+			siftDownPacketCursors(cursors, 0, n)
+		}
+	}
+	return ctx.Err()
+}
+
+// siftDownPacketCursors 维护最小堆堆序性质
+// 入参: heap 游标堆切片, i 下沉起点, n 有效堆大小
+func siftDownPacketCursors(heap []packetStreamCursor, i, n int) {
+	for {
+		left := i*2 + 1
+		if left >= n {
+			return
+		}
+		smallest := left
+		if right := left + 1; right < n && packetCursorLess(heap[right], heap[left]) {
+			smallest = right
+		}
+		if !packetCursorLess(heap[smallest], heap[i]) {
+			return
+		}
+		heap[i], heap[smallest] = heap[smallest], heap[i]
+		i = smallest
+	}
 }
 
 // visitPacketLayer 访问指定质量层的数据包，跳过已访问的层
@@ -972,6 +1150,13 @@ func newRegionBlockCache(limit uint64) *regionBlockCache {
 		return nil
 	}
 	return &regionBlockCache{entries: make(map[*packetBlock]*cachedBlock), limit: limit}
+}
+
+// unref 递减缓存码块快照的并发引用计数，归零时将底层池化切片归还分桶池
+func (b *cachedBlock) unref() {
+	if b.refs.Add(-1) == 0 {
+		b.release()
+	}
 }
 
 // add 检查标记编号并保存不含编号的参数区间
@@ -1417,33 +1602,62 @@ func (t *tagTree) path(leaf int, result *[65]int) (int, error) {
 	return length, nil
 }
 
-// decode 查询标签值是否小于阈值，保留跨质量层状态
+// decode 查询标签值是否小于阈值，使用64位寄存器批量跳过连续零位并保留跨质量层状态
 // 入参: r 数据包位流, leaf 叶节点索引, threshold 查询阈值
 // 返回: bool 是否小于阈值, error 错误信息
 func (t *tagTree) decode(r *packetBits, leaf int, threshold uint32) (bool, error) {
+	_, ok, err := t.decodeValue(r, leaf, threshold)
+	return ok, err
+}
+
+// decodeValue 单趟从根到叶解析标签树节点精确值，消除重复路径遍历并通过前导零计数批量消费连续零位
+// 入参: r 数据包位流, leaf 叶节点索引, limit 查询上限阈值
+// 返回: uint32 解析出的叶节点值, bool 叶节点值是否小于上限, error 错误信息
+func (t *tagTree) decodeValue(r *packetBits, leaf int, limit uint32) (uint32, bool, error) {
 	var path [65]int
 	length, err := t.path(leaf, &path)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
+	nodes := t.nodes
 	low := uint32(0)
 	for i := length - 1; i >= 0; i-- {
-		node := &t.nodes[path[i]]
-		node.low = max(node.low, low)
-		for node.low < threshold && node.low < node.value {
-			bit, err := r.bit()
-			if err != nil {
-				return false, err
+		node := &nodes[path[i]]
+		if node.low < low {
+			node.low = low
+		}
+		for node.low < limit && node.low < node.value {
+			if r.nbits == 0 {
+				if err := r.refill(); err != nil {
+					return 0, false, err
+				}
 			}
-			if bit != 0 {
+			if int64(r.buf) < 0 {
+				r.buf <<= 1
+				r.nbits--
 				node.value = node.low
-			} else {
-				node.low++
+				break
 			}
+			need := limit - node.low
+			lz := uint32(bits.LeadingZeros64(r.buf))
+			avail := uint32(r.nbits)
+			if lz < avail && lz < need {
+				shift := lz + 1
+				r.buf <<= shift
+				r.nbits -= uint8(shift)
+				node.low += lz
+				node.value = node.low
+				break
+			}
+			take := min(avail, need)
+			r.buf <<= take
+			r.nbits -= uint8(take)
+			node.low += take
 		}
 		low = node.low
 	}
-	return t.nodes[leaf].value < threshold, nil
+	val := nodes[leaf].value
+	return val, val < limit, nil
 }
 
 // encode 编码标签值与阈值的比较结果，保留跨质量层状态
@@ -1510,21 +1724,123 @@ func (c *regionBlockCache) memory() uint64 {
 	return used
 }
 
-// clear 释放全部缓存条目的池化缓冲并清空缓存
+// pushFront 将缓存条目插入双向链表头部作为最近访问项
+// 入参: entry 缓存条目, cost 条目占用字节数
+func (l *lruList) pushFront(entry *cachedBlock, cost uint64) {
+	entry.prev = nil
+	entry.next = l.head
+	if l.head != nil {
+		l.head.prev = entry
+	} else {
+		l.tail = entry
+	}
+	l.head = entry
+	l.bytes += cost
+}
+
+// remove 将缓存条目从双向链表中O(1)摘除
+// 入参: entry 缓存条目, cost 条目占用字节数
+func (l *lruList) remove(entry *cachedBlock, cost uint64) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else {
+		l.head = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else {
+		l.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+	l.bytes -= cost
+}
+
+// moveToFront 将已存在条目O(1)移至链表头部刷新访问序
+// 入参: entry 缓存条目
+func (l *lruList) moveToFront(entry *cachedBlock) {
+	if l.head == entry {
+		return
+	}
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else {
+		l.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = l.head
+	if l.head != nil {
+		l.head.prev = entry
+	} else {
+		l.tail = entry
+	}
+	l.head = entry
+}
+
+// popTail 弹出当前分桶最久未访问的尾部条目
+// 返回: *cachedBlock 尾部条目
+func (l *lruList) popTail() *cachedBlock {
+	entry := l.tail
+	if entry == nil {
+		return nil
+	}
+	cost := entry.bytes + cachedBlockEntryOverhead
+	l.remove(entry, cost)
+	return entry
+}
+
+// evictHighestLocked 在持有锁状态下O(1)淘汰指定最小级别及以上的最高频最久未访问条目
+// 入参: minLevel 允许淘汰的最低分辨率级
+// 返回: bool 是否成功淘汰一条目
+func (c *regionBlockCache) evictHighestLocked(minLevel int) bool {
+	mask := c.nonEmptyMask & (^uint64(0) << uint(minLevel))
+	if mask == 0 {
+		return false
+	}
+	lvl := 63 - bits.LeadingZeros64(mask)
+	list := &c.levels[lvl]
+	victim := list.popTail()
+	if victim == nil {
+		return false
+	}
+	if list.head == nil {
+		c.nonEmptyMask &^= uint64(1) << uint(lvl)
+	}
+	delete(c.entries, victim.key)
+	c.used -= victim.bytes + cachedBlockEntryOverhead
+	victim.key = nil
+	victim.unref()
+	return true
+}
+
+// clear 释放全部缓存条目的池化缓冲并清空分桶链表
 func (c *regionBlockCache) clear() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	for k, v := range c.entries {
-		v.release()
-		delete(c.entries, k)
+	for mask := c.nonEmptyMask; mask != 0; {
+		lvl := bits.TrailingZeros64(mask)
+		mask &= mask - 1
+		list := &c.levels[lvl]
+		for cur := list.head; cur != nil; {
+			next := cur.next
+			cur.prev, cur.next, cur.key = nil, nil, nil
+			cur.unref()
+			cur = next
+		}
+		*list = lruList{}
 	}
+	clear(c.entries)
+	c.nonEmptyMask = 0
 	c.used = 0
 	c.mu.Unlock()
 }
 
-// setLimit 调整码块缓存的内存上限并淘汰超出预算的高频或最久未访问条目
+// setLimit 调整码块缓存的内存上限并O(1)单步淘汰超出预算的高频或最久未访问条目
 // 入参: limit 新内存上限
 func (c *regionBlockCache) setLimit(limit uint64) {
 	if c == nil {
@@ -1534,32 +1850,35 @@ func (c *regionBlockCache) setLimit(limit uint64) {
 	defer c.mu.Unlock()
 	c.limit = limit
 	if limit == 0 {
-		for k, v := range c.entries {
-			v.release()
-			delete(c.entries, k)
+		for mask := c.nonEmptyMask; mask != 0; {
+			lvl := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			list := &c.levels[lvl]
+			for cur := list.head; cur != nil; {
+				next := cur.next
+				cur.prev, cur.next, cur.key = nil, nil, nil
+				cur.unref()
+				cur = next
+			}
+			*list = lruList{}
 		}
+		clear(c.entries)
+		c.nonEmptyMask = 0
 		c.used = 0
 		return
 	}
-	for c.used > c.limit && len(c.entries) > 0 {
-		var victim *packetBlock
-		var victimEntry *cachedBlock
-		for k, v := range c.entries {
-			if victim == nil || v.level > victimEntry.level || (v.level == victimEntry.level && v.stamp < victimEntry.stamp) {
-				victim, victimEntry = k, v
-			}
+	for c.used > c.limit {
+		if !c.evictHighestLocked(0) {
+			break
 		}
-		delete(c.entries, victim)
-		c.used -= victimEntry.bytes + cachedBlockEntryOverhead
-		victimEntry.release()
 	}
 }
 
-// canAccept 在分配系数快照前预判指定级别和字节数的码块能否进入缓存
+// canAccept 在分配系数快照前O(1)预判指定级别和字节数的码块能否进入缓存
 // 入参: level 分辨率级, payloadBytes 系数切片字节数
 // 返回: bool 是否允许缓存
 func (c *regionBlockCache) canAccept(level int, payloadBytes uint64) bool {
-	if c == nil {
+	if c == nil || level < 0 || level >= len(c.levels) {
 		return false
 	}
 	cost := payloadBytes + cachedBlockEntryOverhead
@@ -1572,18 +1891,18 @@ func (c *regionBlockCache) canAccept(level int, payloadBytes uint64) bool {
 		return true
 	}
 	var reclaimable uint64
-	for _, v := range c.entries {
-		if v.level >= level {
-			reclaimable += v.bytes + cachedBlockEntryOverhead
-			if c.used-reclaimable+cost <= c.limit {
-				return true
-			}
+	for mask := c.nonEmptyMask & (^uint64(0) << uint(level)); mask != 0; {
+		lvl := bits.TrailingZeros64(mask)
+		mask &= mask - 1
+		reclaimable += c.levels[lvl].bytes
+		if c.used-reclaimable+cost <= c.limit {
+			return true
 		}
 	}
 	return false
 }
 
-// get 查询已缓存的码块快照并刷新访问序
+// get 查询已缓存的码块快照并O(1)刷新分桶LRU访问序，同时递增并发引用计数
 // 入参: block 码块键
 // 返回: *cachedBlock 码块快照, bool 是否命中
 func (c *regionBlockCache) get(block *packetBlock) (*cachedBlock, bool) {
@@ -1593,18 +1912,18 @@ func (c *regionBlockCache) get(block *packetBlock) (*cachedBlock, bool) {
 	c.mu.Lock()
 	entry, ok := c.entries[block]
 	if ok {
-		c.clock++
-		entry.stamp = c.clock
+		entry.refs.Add(1)
+		c.levels[entry.level].moveToFront(entry)
 	}
 	c.mu.Unlock()
 	return entry, ok
 }
 
-// put 写入码块快照，未接纳时返回false，预算不足时优先淘汰高频旧条目且不驱逐更低频码块
+// put 写入码块快照，未接纳时返回false，预算不足时按级别分桶O(1)淘汰高频旧条目且不驱逐更低频码块
 // 入参: block 码块键, entry 码块快照
 // 返回: bool 是否已纳入缓存
 func (c *regionBlockCache) put(block *packetBlock, entry *cachedBlock) bool {
-	if c == nil || entry == nil {
+	if c == nil || entry == nil || entry.level < 0 || entry.level >= len(c.levels) {
 		return false
 	}
 	cost := entry.bytes + cachedBlockEntryOverhead
@@ -1616,33 +1935,37 @@ func (c *regionBlockCache) put(block *packetBlock, entry *cachedBlock) bool {
 	if _, exists := c.entries[block]; exists {
 		return false
 	}
-	for c.used+cost > c.limit {
-		var victim *packetBlock
-		var victimEntry *cachedBlock
-		for k, v := range c.entries {
-			if v.level < entry.level {
-				continue
-			}
-			if victim == nil || v.level > victimEntry.level || (v.level == victimEntry.level && v.stamp < victimEntry.stamp) {
-				victim, victimEntry = k, v
+	if c.used+cost > c.limit {
+		need := c.used + cost - c.limit
+		var reclaimable uint64
+		for mask := c.nonEmptyMask & (^uint64(0) << uint(entry.level)); mask != 0; {
+			lvl := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			reclaimable += c.levels[lvl].bytes
+			if reclaimable >= need {
+				break
 			}
 		}
-		if victim == nil {
+		if reclaimable < need {
 			return false
 		}
-		delete(c.entries, victim)
-		c.used -= victimEntry.bytes + cachedBlockEntryOverhead
-		victimEntry.release()
+		for c.used+cost > c.limit {
+			if !c.evictHighestLocked(entry.level) {
+				return false
+			}
+		}
 	}
-	c.clock++
-	entry.stamp = c.clock
+	entry.key = block
+	entry.refs.Store(1)
+	c.levels[entry.level].pushFront(entry, cost)
+	c.nonEmptyMask |= uint64(1) << uint(entry.level)
 	c.entries[block] = entry
 	c.used += cost
 	return true
 }
 
-// clearTileCache 归还全部缓存瓦片的低频码块池化切片并清空缓存切片
-func (d *Decoder) clearTileCache() {
+// clearTileCacheLocked 在持有stateMu状态下归还全部缓存瓦片的低频码块池化切片并清空缓存
+func (d *Decoder) clearTileCacheLocked() {
 	for i := range d.cache {
 		if d.cache[i].tile != nil && d.cache[i].tile.blockCache != nil {
 			d.cache[i].tile.blockCache.clear()
@@ -1651,9 +1974,18 @@ func (d *Decoder) clearTileCache() {
 	d.cache = nil
 }
 
-// tileCacheMemory 统计缓存条目、瓦片索引及低频码块缓存占用
+// clearTileCache 在无其他并发解码在途时清空瓦片缓存，防止驱逐并发读调用正在使用的缓存索引
+func (d *Decoder) clearTileCache() {
+	d.stateMu.Lock()
+	if d.activeDecodes <= 1 {
+		d.clearTileCacheLocked()
+	}
+	d.stateMu.Unlock()
+}
+
+// tileCacheMemoryLocked 在持有stateMu状态下统计缓存条目、瓦片索引及低频码块缓存占用
 // 返回: uint64 缓存内存字节数
-func (d *Decoder) tileCacheMemory() uint64 {
+func (d *Decoder) tileCacheMemoryLocked() uint64 {
 	memory := uint64(cap(d.cache)) * 32
 	for _, entry := range d.cache {
 		if entry.tile != nil {
@@ -1663,10 +1995,33 @@ func (d *Decoder) tileCacheMemory() uint64 {
 	return memory
 }
 
-// cachedTile 查找已缓存的瓦片解码索引，未命中返回nil
-// 入参: index 瓦片索引
+// tileCacheMemory 统计缓存条目、瓦片索引及低频码块缓存占用
+// 返回: uint64 缓存内存字节数
+func (d *Decoder) tileCacheMemory() uint64 {
+	d.stateMu.Lock()
+	memory := d.tileCacheMemoryLocked()
+	d.stateMu.Unlock()
+	return memory
+}
+
+// hasTileCache 检查当前是否存在瓦片缓存条目
+// 返回: bool 是否有缓存
+func (d *Decoder) hasTileCache() bool {
+	d.stateMu.Lock()
+	ok := len(d.cache) != 0
+	d.stateMu.Unlock()
+	return ok
+}
+
+// cachedTile 查找指定分辨率级已缓存的瓦片解码索引，未命中或分辨率不匹配返回nil
+// 入参: index 瓦片索引, reduce 分辨率缩减级数
 // 返回: *tileDecoding 瓦片索引
-func (d *Decoder) cachedTile(index int) *tileDecoding {
+func (d *Decoder) cachedTile(index, reduce int) *tileDecoding {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if d.cacheReduce != reduce {
+		return nil
+	}
 	for i := range d.cache {
 		if d.cache[i].index == index {
 			return d.cache[i].tile
@@ -1675,29 +2030,38 @@ func (d *Decoder) cachedTile(index int) *tileDecoding {
 	return nil
 }
 
-// prepareTileCache 保留当前区域的局部瓦片索引，缓存不超过64项及可用内存的八分之一
-// 入参: ctx 上下文, result 目标图像, limits 可用资源限制
+// prepareTileCache 保留当前区域的局部瓦片索引，缓存不超过64项及可用内存的八分之一；多并发解码在途时跳过缓存改写
+// 入参: ctx 上下文, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制
 // 返回: error 取消错误
-func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, limits Limits) error {
+func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce int, limits Limits) error {
 	if result.info.Bounds == result.extent {
 		return ctx.Err()
+	}
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if d.activeDecodes > 1 {
+		return ctx.Err()
+	}
+	if d.cacheReduce != reduce {
+		d.clearTileCacheLocked()
+		d.cacheReduce = reduce
 	}
 	var next [64]tileCache
 	count := 0
 	support := result.supportBounds()
-	area := d.index.tileRange(support, d.options.Reduce)
+	area := d.index.tileRange(support, reduce)
 	for y := area.Min.Y; y < area.Max.Y; y++ {
 		for x := area.Min.X; x < area.Max.X; x++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			index := y*d.index.columns + x
-			bounds := reduceBounds(d.index.tileBounds(index), d.options.Reduce)
+			bounds := reduceBounds(d.index.tileBounds(index), reduce)
 			if bounds.In(support) || !result.needsTile(bounds) {
 				continue
 			}
 			if count == len(next) {
-				d.clearTileCache()
+				d.clearTileCacheLocked()
 				return nil
 			}
 			next[count].index = index
@@ -1714,7 +2078,7 @@ func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, limits L
 	capacity := max(count, cap(d.cache))
 	metadata := uint64(capacity) * 32
 	if count == 0 || budget <= metadata {
-		d.clearTileCache()
+		d.clearTileCacheLocked()
 		return nil
 	}
 	share := (budget - metadata) / uint64(count)
@@ -1759,38 +2123,75 @@ func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, limits L
 }
 
 // decodeCachedTile 复用局部瓦片的包索引及低频码块缓存，索引超出预算时按目标区域解码
-// 入参: ctx 上下文, index 瓦片索引, result 目标图像, limits 可用资源限制
+// 入参: ctx 上下文, index 瓦片索引, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, pool 持久化工作池
 // 返回: error 错误信息
-func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raster, limits Limits) error {
-	var cached *tileCache
-	for i := range d.cache {
-		if d.cache[i].index == index {
-			cached = &d.cache[i]
-			break
+func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raster, reduce int, limits Limits, pool *waveletPool) error {
+	var tile *tileDecoding
+	var needFill bool
+	var fillBudget uint64
+	d.stateMu.Lock()
+	if d.cacheReduce == reduce {
+		for i := range d.cache {
+			if d.cache[i].index == index {
+				totalBudget := min(uint64(8<<20), limits.MaxMemoryBytes/8)
+				metadata := uint64(cap(d.cache)) * 32
+				var budget uint64
+				if totalBudget > metadata {
+					budget = (totalBudget - metadata) / uint64(len(d.cache))
+				}
+				if d.cache[i].tile != nil {
+					tile = d.cache[i].tile
+					if d.activeDecodes <= 1 && tile.blockCache == nil && budget > tile.memory+4096 && result.info.Bounds != result.extent {
+						tile.blockCache = newRegionBlockCache(budget - tile.memory)
+					}
+				} else if d.activeDecodes <= 1 && d.cache[i].budget < budget {
+					d.cache[i].budget = budget
+					needFill = true
+					fillBudget = budget
+				}
+				break
+			}
 		}
 	}
-	if cached != nil {
-		budget := (min(uint64(8<<20), limits.MaxMemoryBytes/8) - uint64(cap(d.cache))*32) / uint64(len(d.cache))
-		if cached.tile == nil && cached.budget < budget {
-			cached.budget = budget
-			available := limits
-			available.MaxMemoryBytes = budget
-			bounds := reduceBounds(d.index.tileBounds(index), d.options.Reduce)
-			tile, err := d.prepareTile(ctx, index, bounds, available)
-			if err != nil {
-				var limitErr *LimitError
-				if !errors.As(err, &limitErr) {
-					cached.budget = 0
-					return err
+	d.stateMu.Unlock()
+	if needFill {
+		available := limits
+		available.MaxMemoryBytes = fillBudget
+		bounds := reduceBounds(d.index.tileBounds(index), reduce)
+		prepared, err := d.prepareTileReduce(ctx, index, bounds, reduce, available)
+		if err != nil {
+			var limitErr *LimitError
+			if !errors.As(err, &limitErr) {
+				d.stateMu.Lock()
+				for i := range d.cache {
+					if d.cache[i].index == index {
+						d.cache[i].budget = 0
+						break
+					}
 				}
-			} else {
-				if budget > tile.memory+4096 {
-					tile.blockCache = newRegionBlockCache(budget - tile.memory)
-				}
-				cached.tile = tile
+				d.stateMu.Unlock()
+				return err
 			}
-		} else if cached.tile != nil && cached.tile.blockCache == nil && budget > cached.tile.memory+4096 && result.info.Bounds != result.extent {
-			cached.tile.blockCache = newRegionBlockCache(budget - cached.tile.memory)
+		} else {
+			if fillBudget > prepared.memory+4096 {
+				prepared.blockCache = newRegionBlockCache(fillBudget - prepared.memory)
+			}
+			cached := false
+			d.stateMu.Lock()
+			if d.activeDecodes <= 1 && d.cacheReduce == reduce {
+				for i := range d.cache {
+					if d.cache[i].index == index && d.cache[i].tile == nil {
+						d.cache[i].tile = prepared
+						cached = true
+						break
+					}
+				}
+			}
+			d.stateMu.Unlock()
+			if !cached && prepared.blockCache != nil {
+				defer prepared.blockCache.clear()
+			}
+			tile = prepared
 		}
 	}
 	cacheMem := d.tileCacheMemory()
@@ -1798,10 +2199,10 @@ func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raste
 		return &LimitError{Resource: "tile cache memory", Limit: limits.MaxMemoryBytes, Required: cacheMem + 1}
 	}
 	limits.MaxMemoryBytes -= cacheMem
-	if cached != nil && cached.tile != nil {
-		return d.reconstructTile(ctx, cached.tile, result, limits)
+	if tile != nil {
+		return d.reconstructTileWorkersReduce(ctx, tile, result, reduce, limits, d.options.Workers, pool)
 	}
-	return d.decodeTile(ctx, index, result, limits)
+	return d.decodeTileWorkersReduce(ctx, index, result, reduce, limits, d.options.Workers, pool)
 }
 
 // alloc 从瓦片连续块切片分配指定容量，内存紧张时自动退化为精确容量

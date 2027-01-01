@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -118,10 +118,15 @@ func lift97InterleaveF64AVX2(dst, hi, loA, loB *float64, n, hiFirst int, factor 
 //go:noescape
 func deinterleaveScaleF64AVX2(evenDst, oddDst, src *float64, n int, evenScale, oddScale float64)
 
-// collectSigNegU16AVX2 使用AVX2扫描最多256个状态字并收集显著样本下标与符号位
+// deinterleaveRGBA8AVX2 使用AVX2处理16对齐像素数的8位RGBA单趟解交错
 //
 //go:noescape
-func collectSigNegU16AVX2(states *uint16, n int, out *uint16) int
+func deinterleaveRGBA8AVX2(rDst, gDst, bDst, aDst, src *byte, n int)
+
+// deinterleaveRGBA8SSE2 使用SSE2处理16对齐像素数的8位RGBA单趟解交错
+//
+//go:noescape
+func deinterleaveRGBA8SSE2(rDst, gDst, bDst, aDst, src *byte, n int)
 
 // deinterleaveF64AVX2 使用AVX2处理4对齐对数的float64交错行拆分
 //
@@ -293,7 +298,227 @@ func lift53HorizInterleaved4RowsI32AVX2(src *int32, strideBytes int, state *int3
 //go:noescape
 func lift53HorizSplit4RowsI32AVX2(dst, hi, lo *int32, strideBytes, loStrideBytes int, state *int32, count int)
 
-// simdLift53InvPredictRowI32 优先通过AVX2执行单行5/3垂直逆变换偶位预测，不足8元素部分回退纯Go
+// lift53HorizForward4RowsI32AVX2 使用AVX2对4行交错int32样本执行4对对齐的水平5/3融合正变换并分区输出
+//
+//go:noescape
+func lift53HorizForward4RowsI32AVX2(dstLo, dstHi, src *int32, srcStrideBytes, outStrideBytes int, state *int32, count int)
+
+// lift53HorizFused1RowI32AVX2 使用AVX2单趟8对对齐融合执行单行分区int32水平5/3逆变换
+//
+//go:noescape
+func lift53HorizFused1RowI32AVX2(dst, hi, lo *int32, ePrev int32, count int) int32
+
+// lift97HorizInverse1RowF64AVX2 使用AVX2单趟4对对齐融合执行单行分区float64水平9/7逆变换
+//
+//go:noescape
+func lift97HorizInverse1RowF64AVX2(dst, hi, lo, state *float64, count int)
+
+// lift97HorizForward1RowF64AVX2 使用AVX2单趟4对对齐融合执行单行交错float64水平9/7正变换并缩放分区输出
+//
+//go:noescape
+func lift97HorizForward1RowF64AVX2(dstLo, dstHi, src, state *float64, count int)
+
+// lift97HorizInverse1RowF32AVX2 使用AVX2单趟8对对齐融合执行单行分区float32水平9/7逆变换
+//
+//go:noescape
+func lift97HorizInverse1RowF32AVX2(dst, hi, lo, state *float32, count int)
+
+// lift97ColInvStepF64AVX2 使用AVX2执行4列对齐的float64 9/7垂直逆变换单步融合提升
+//
+//go:noescape
+func lift97ColInvStepF64AVX2(outEven, outOdd, loSrc, hiSrc, state *float64, cols int)
+
+// lift97ColFwdStepF64AVX2 使用AVX2执行4列对齐的float64 9/7垂直正变换单步融合提升与缩放
+//
+//go:noescape
+func lift97ColFwdStepF64AVX2(outLo, outHi, oSrc, eSrc, state *float64, cols int)
+
+// lift97ColInvStepF32AVX2 使用AVX2执行8列对齐的float32 9/7垂直逆变换单步融合提升
+//
+//go:noescape
+func lift97ColInvStepF32AVX2(outEven, outOdd, loSrc, hiSrc, state *float32, cols int)
+
+// lift97ColInvChunkF64AVX2 使用AVX2双路8列寄存器常驻状态批量执行float64 9/7垂直逆变换多步融合提升
+//
+//go:noescape
+func lift97ColInvChunkF64AVX2(outBase, loBase, hiBase, state *float64, dataStrideBytes, loStrideBytes, cols, steps int)
+
+// lift97ColFwdChunkF64AVX2 使用AVX2双路8列寄存器常驻状态批量执行float64 9/7垂直正变换多步融合提升与缩放
+//
+//go:noescape
+func lift97ColFwdChunkF64AVX2(outLoBase, outHiBase, srcBase, state *float64, dataStrideBytes, hiStrideBytes, cols, steps int)
+
+// bswapU16AVX2 使用AVX2执行16对齐元素数的uint16字节序翻转
+//
+//go:noescape
+func bswapU16AVX2(dst, src *byte, n int)
+
+// bswapU16SSE2 使用SSE2执行8对齐元素数的uint16字节序翻转
+//
+//go:noescape
+func bswapU16SSE2(dst, src *byte, n int)
+
+// packRGBU16ToRGBA64OpaqueAVX2 使用AVX2执行16对齐像素数的16位RGB字节序翻转与不透明RGBA64打包
+//
+//go:noescape
+func packRGBU16ToRGBA64OpaqueAVX2(dst, rp, gp, bp *byte, n int)
+
+// packRGBU16ToRGBA64OpaqueSSE2 使用SSE2执行8对齐像素数的16位RGB字节序翻转与不透明RGBA64打包
+//
+//go:noescape
+func packRGBU16ToRGBA64OpaqueSSE2(dst, rp, gp, bp *byte, n int)
+
+// packRGBAU16ToRGBA64AVX2 使用AVX2执行16对齐像素数的16位RGBA字节序翻转与RGBA64打包
+//
+//go:noescape
+func packRGBAU16ToRGBA64AVX2(dst, rp, gp, bp, ap *byte, n int)
+
+// packRGBAU16ToRGBA64SSE2 使用SSE2执行8对齐像素数的16位RGBA字节序翻转与RGBA64打包
+//
+//go:noescape
+func packRGBAU16ToRGBA64SSE2(dst, rp, gp, bp, ap *byte, n int)
+
+// scale12ToU16BEAVX2 使用AVX2执行16对齐元素数的12位到16位无损缩放与字节序翻转
+//
+//go:noescape
+func scale12ToU16BEAVX2(dst, src *byte, n int)
+
+// scale12ToU16BESSE2 使用SSE2执行8对齐元素数的12位到16位无损缩放与字节序翻转
+//
+//go:noescape
+func scale12ToU16BESSE2(dst, src *byte, n int)
+
+// packRGB12ToRGBA64OpaqueAVX2 使用AVX2执行16对齐像素数的12位RGB无损缩放与不透明RGBA64打包
+//
+//go:noescape
+func packRGB12ToRGBA64OpaqueAVX2(dst, rp, gp, bp *byte, n int)
+
+// packRGB12ToRGBA64OpaqueSSE2 使用SSE2执行8对齐像素数的12位RGB无损缩放与不透明RGBA64打包
+//
+//go:noescape
+func packRGB12ToRGBA64OpaqueSSE2(dst, rp, gp, bp *byte, n int)
+
+// packRGBA12ToRGBA64AVX2 使用AVX2执行16对齐像素数的12位RGBA无损缩放与RGBA64打包
+//
+//go:noescape
+func packRGBA12ToRGBA64AVX2(dst, rp, gp, bp, ap *byte, n int)
+
+// packRGBA12ToRGBA64SSE2 使用SSE2执行8对齐像素数的12位RGBA无损缩放与RGBA64打包
+//
+//go:noescape
+func packRGBA12ToRGBA64SSE2(dst, rp, gp, bp, ap *byte, n int)
+
+// iccMatrix3x3F64AVX2 使用AVX2执行4对齐长度的3x3 ICC线性矩阵float64行向量乘加
+//
+//go:noescape
+func iccMatrix3x3F64AVX2(dstR, dstG, dstB, srcR, srcG, srcB, mat *float64, n int)
+
+// iccMatrix3x3F64SSE2 使用SSE2执行2对齐长度的3x3 ICC线性矩阵float64行向量乘加
+//
+//go:noescape
+func iccMatrix3x3F64SSE2(dstR, dstG, dstB, srcR, srcG, srcB, mat *float64, n int)
+
+// lift53InvPredictI32SSE2 使用SSE2执行4对齐长度的5/3逆变换偶位预测行
+//
+//go:noescape
+func lift53InvPredictI32SSE2(dst, a, b *int32, n int)
+
+// lift53InvUpdateI32SSE2 使用SSE2执行4对齐长度的5/3逆变换奇位更新行
+//
+//go:noescape
+func lift53InvUpdateI32SSE2(dst, a, b *int32, n int)
+
+// lift53FwdUpdateI32SSE2 使用SSE2执行4对齐长度的5/3正变换偶位更新行
+//
+//go:noescape
+func lift53FwdUpdateI32SSE2(dst, a, b *int32, n int)
+
+// lift53InvPredictOutI32SSE2 使用SSE2执行4对齐长度的5/3逆变换偶位预测异地输出行
+//
+//go:noescape
+func lift53InvPredictOutI32SSE2(dst, src, a, b *int32, n int)
+
+// lift53InvUpdateOutI32SSE2 使用SSE2执行4对齐长度的5/3逆变换奇位更新异地输出行
+//
+//go:noescape
+func lift53InvUpdateOutI32SSE2(dst, src, a, b *int32, n int)
+
+// lift53FwdPredictOutI32SSE2 使用SSE2执行4对齐长度的5/3正变换奇位预测异地输出行
+//
+//go:noescape
+func lift53FwdPredictOutI32SSE2(dst, src, a, b *int32, n int)
+
+// lift53FwdUpdateOutI32SSE2 使用SSE2执行4对齐长度的5/3正变换偶位更新异地输出行
+//
+//go:noescape
+func lift53FwdUpdateOutI32SSE2(dst, src, a, b *int32, n int)
+
+// scaleCopyF32SSE2 使用SSE2执行4对齐长度的float32行缩放复制
+//
+//go:noescape
+func scaleCopyF32SSE2(dst, src *float32, n int, factor float32)
+
+// lift97F32SSE2 使用SSE2执行4对齐长度的float32 9/7垂直提升行
+//
+//go:noescape
+func lift97F32SSE2(dst, a, b *float32, n int, factor float32)
+
+// lift97OutF32SSE2 使用SSE2执行4对齐长度的float32 9/7异地输出提升行
+//
+//go:noescape
+func lift97OutF32SSE2(dst, src, a, b *float32, n int, factor float32)
+
+// scaleCopyF64SSE2 使用SSE2执行2对齐长度的float64行缩放复制
+//
+//go:noescape
+func scaleCopyF64SSE2(dst, src *float64, n int, factor float64)
+
+// lift97F64SSE2 使用SSE2执行2对齐长度的float64 9/7垂直提升行
+//
+//go:noescape
+func lift97F64SSE2(dst, a, b *float64, n int, factor float64)
+
+// lift97OutF64SSE2 使用SSE2执行2对齐长度的float64 9/7异地输出提升行
+//
+//go:noescape
+func lift97OutF64SSE2(dst, src, a, b *float64, n int, factor float64)
+
+// rctInverseI32SSE2 使用SSE2执行4对齐长度的int32 RCT逆变换
+//
+//go:noescape
+func rctInverseI32SSE2(y, cb, cr *int32, n int)
+
+// rctForwardI32SSE2 使用SSE2执行4对齐长度的int32 RCT正变换
+//
+//go:noescape
+func rctForwardI32SSE2(rp, gp, bp *int32, n int)
+
+// ictInverseF32SSE2 使用SSE2执行4对齐长度的float32 ICT逆变换
+//
+//go:noescape
+func ictInverseF32SSE2(y, cb, cr *float32, n int)
+
+// ictInverseF64SSE2 使用SSE2执行2对齐长度的float64 ICT逆变换
+//
+//go:noescape
+func ictInverseF64SSE2(y, cb, cr *float64, n int)
+
+// ictForwardF64SSE2 使用SSE2执行2对齐长度的float64 ICT正变换
+//
+//go:noescape
+func ictForwardF64SSE2(rp, gp, bp *float64, n int)
+
+// packRGBU8ToRGBAOpaqueSSE2 使用SSE2执行16对齐长度的8位RGB字节到不透明RGBA打包
+//
+//go:noescape
+func packRGBU8ToRGBAOpaqueSSE2(dst, rp, gp, bp *byte, n int)
+
+// packRGBAU8ToRGBASSE2 使用SSE2执行16对齐长度的8位RGBA字节打包
+//
+//go:noescape
+func packRGBAU8ToRGBASSE2(dst, rp, gp, bp, ap *byte, n int)
+
+// simdLift53InvPredictRowI32 优先通过AVX2与SSE2执行单行5/3垂直逆变换偶位预测
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53InvPredictRowI32(dst, a, b []int32) {
 	n := len(dst)
@@ -302,18 +527,22 @@ func simdLift53InvPredictRowI32(dst, a, b []int32) {
 	}
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53InvPredictI32AVX2(&dst[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53InvPredictRowGeneric(dst[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53InvPredictI32SSE2(&dst[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53InvPredictRowGeneric(dst, a, b)
+	if i < n {
+		lift53InvPredictRowGeneric(dst[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53InvUpdateRowI32 优先通过AVX2执行单行5/3垂直逆变换奇位更新，不足8元素部分回退纯Go
+// simdLift53InvUpdateRowI32 优先通过AVX2与SSE2执行单行5/3垂直逆变换奇位更新
 // 入参: dst 目标奇位行, a 上相邻偶位行, b 下相邻偶位行
 func simdLift53InvUpdateRowI32(dst, a, b []int32) {
 	n := len(dst)
@@ -322,18 +551,22 @@ func simdLift53InvUpdateRowI32(dst, a, b []int32) {
 	}
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53InvUpdateI32AVX2(&dst[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53InvUpdateRowGeneric(dst[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53InvUpdateI32SSE2(&dst[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53InvUpdateRowGeneric(dst, a, b)
+	if i < n {
+		lift53InvUpdateRowGeneric(dst[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53FwdUpdateRowI32 优先通过AVX2执行单行5/3垂直正变换偶位更新，不足8元素部分回退纯Go
+// simdLift53FwdUpdateRowI32 优先通过AVX2与SSE2执行单行5/3垂直正变换偶位更新
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53FwdUpdateRowI32(dst, a, b []int32) {
 	n := len(dst)
@@ -342,18 +575,22 @@ func simdLift53FwdUpdateRowI32(dst, a, b []int32) {
 	}
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53FwdUpdateI32AVX2(&dst[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53FwdUpdateRowGeneric(dst[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53FwdUpdateI32SSE2(&dst[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53FwdUpdateRowGeneric(dst, a, b)
+	if i < n {
+		lift53FwdUpdateRowGeneric(dst[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53InvPredictOutRowI32 优先通过AVX2执行单行5/3逆变换偶位预测异地写出，不足8元素部分回退纯Go
+// simdLift53InvPredictOutRowI32 优先通过AVX2与SSE2执行单行5/3逆变换偶位预测异地写出
 // 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53InvPredictOutRowI32(dst, src, a, b []int32) {
 	n := len(dst)
@@ -363,18 +600,22 @@ func simdLift53InvPredictOutRowI32(dst, src, a, b []int32) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53InvPredictOutI32AVX2(&dst[0], &src[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53InvPredictOutRowGeneric(dst[n8:], src[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53InvPredictOutI32SSE2(&dst[0], &src[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53InvPredictOutRowGeneric(dst, src, a, b)
+	if i < n {
+		lift53InvPredictOutRowGeneric(dst[i:], src[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53InvUpdateOutRowI32 优先通过AVX2执行单行5/3逆变换奇位更新异地写出，不足8元素部分回退纯Go
+// simdLift53InvUpdateOutRowI32 优先通过AVX2与SSE2执行单行5/3逆变换奇位更新异地写出
 // 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
 func simdLift53InvUpdateOutRowI32(dst, src, a, b []int32) {
 	n := len(dst)
@@ -384,18 +625,22 @@ func simdLift53InvUpdateOutRowI32(dst, src, a, b []int32) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53InvUpdateOutI32AVX2(&dst[0], &src[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53InvUpdateOutRowGeneric(dst[n8:], src[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53InvUpdateOutI32SSE2(&dst[0], &src[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53InvUpdateOutRowGeneric(dst, src, a, b)
+	if i < n {
+		lift53InvUpdateOutRowGeneric(dst[i:], src[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53FwdPredictOutRowI32 优先通过AVX2执行单行5/3正变换奇位预测异地写出，不足8元素部分回退纯Go
+// simdLift53FwdPredictOutRowI32 优先通过AVX2与SSE2执行单行5/3正变换奇位预测异地写出
 // 入参: dst 目标输出行, src 源奇位行, a 上相邻偶位行, b 下相邻偶位行
 func simdLift53FwdPredictOutRowI32(dst, src, a, b []int32) {
 	n := len(dst)
@@ -405,18 +650,22 @@ func simdLift53FwdPredictOutRowI32(dst, src, a, b []int32) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53FwdPredictOutI32AVX2(&dst[0], &src[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53FwdPredictOutRowGeneric(dst[n8:], src[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53FwdPredictOutI32SSE2(&dst[0], &src[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53FwdPredictOutRowGeneric(dst, src, a, b)
+	if i < n {
+		lift53FwdPredictOutRowGeneric(dst[i:], src[i:], a[i:], b[i:])
+	}
 }
 
-// simdLift53FwdUpdateOutRowI32 优先通过AVX2执行单行5/3正变换偶位更新异地写出，不足8元素部分回退纯Go
+// simdLift53FwdUpdateOutRowI32 优先通过AVX2与SSE2执行单行5/3正变换偶位更新异地写出
 // 入参: dst 目标输出行, src 源偶位行, a 上相邻奇位行, b 下相邻奇位行
 func simdLift53FwdUpdateOutRowI32(dst, src, a, b []int32) {
 	n := len(dst)
@@ -426,15 +675,19 @@ func simdLift53FwdUpdateOutRowI32(dst, src, a, b []int32) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift53FwdUpdateOutI32AVX2(&dst[0], &src[0], &a[0], &b[0], n8)
-		if n8 < n {
-			lift53FwdUpdateOutRowGeneric(dst[n8:], src[n8:], a[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift53FwdUpdateOutI32SSE2(&dst[0], &src[0], &a[0], &b[0], n4)
+		i = n4
 	}
-	lift53FwdUpdateOutRowGeneric(dst, src, a, b)
+	if i < n {
+		lift53FwdUpdateOutRowGeneric(dst[i:], src[i:], a[i:], b[i:])
+	}
 }
 
 // simdLift53InvUpdateInterleaveI32 优先通过AVX2执行5/3水平逆变换奇位更新并交错写回
@@ -482,7 +735,7 @@ func simdDeinterleaveI32(evenDst, oddDst, src []int32) {
 	deinterleaveI32Generic(evenDst, oddDst, src)
 }
 
-// simdScaleCopyRowF32 优先通过AVX2执行float32整行缩放复制，不足8元素部分回退纯Go
+// simdScaleCopyRowF32 优先通过AVX2与SSE2执行float32整行缩放复制
 // 入参: dst 目标行, src 源行, factor 缩放系数
 func simdScaleCopyRowF32(dst, src []float32, factor float32) {
 	n := len(dst)
@@ -490,18 +743,22 @@ func simdScaleCopyRowF32(dst, src []float32, factor float32) {
 		return
 	}
 	_ = src[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		scaleCopyF32AVX2(&dst[0], &src[0], n8, factor)
-		if n8 < n {
-			scaleCopyRowF32Generic(dst[n8:], src[n8:], factor)
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		scaleCopyF32SSE2(&dst[0], &src[0], n4, factor)
+		i = n4
 	}
-	scaleCopyRowF32Generic(dst, src, factor)
+	if i < n {
+		scaleCopyRowF32Generic(dst[i:], src[i:], factor)
+	}
 }
 
-// simdLift97RowF32 优先通过AVX2执行单行float32 9/7垂直提升，不足8元素部分回退纯Go
+// simdLift97RowF32 优先通过AVX2与SSE2执行单行float32 9/7垂直提升
 // 入参: dst 目标行, a 上相邻行, b 下相邻行, factor 提升系数
 func simdLift97RowF32(dst, a, b []float32, factor float32) {
 	n := len(dst)
@@ -510,18 +767,22 @@ func simdLift97RowF32(dst, a, b []float32, factor float32) {
 	}
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift97F32AVX2(&dst[0], &a[0], &b[0], n8, factor)
-		if n8 < n {
-			lift97RowF32Generic(dst[n8:], a[n8:], b[n8:], factor)
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift97F32SSE2(&dst[0], &a[0], &b[0], n4, factor)
+		i = n4
 	}
-	lift97RowF32Generic(dst, a, b, factor)
+	if i < n {
+		lift97RowF32Generic(dst[i:], a[i:], b[i:], factor)
+	}
 }
 
-// simdLift97OutRowF32 优先通过AVX2执行单行float32 9/7提升并异地写出，不足8元素部分回退纯Go
+// simdLift97OutRowF32 优先通过AVX2与SSE2执行单行float32 9/7提升并异地写出
 // 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
 func simdLift97OutRowF32(dst, src, a, b []float32, factor float32) {
 	n := len(dst)
@@ -531,15 +792,19 @@ func simdLift97OutRowF32(dst, src, a, b []float32, factor float32) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		lift97OutF32AVX2(&dst[0], &src[0], &a[0], &b[0], n8, factor)
-		if n8 < n {
-			lift97OutRowF32Generic(dst[n8:], src[n8:], a[n8:], b[n8:], factor)
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		lift97OutF32SSE2(&dst[0], &src[0], &a[0], &b[0], n4, factor)
+		i = n4
 	}
-	lift97OutRowF32Generic(dst, src, a, b, factor)
+	if i < n {
+		lift97OutRowF32Generic(dst[i:], src[i:], a[i:], b[i:], factor)
+	}
 }
 
 // simdLift97InterleaveF32 优先通过AVX2执行float32 9/7末步提升并交错写回
@@ -587,7 +852,7 @@ func simdDeinterleaveScaleF32(evenDst, oddDst, src []float32, evenScale, oddScal
 	deinterleaveScaleF32Generic(evenDst, oddDst, src, evenScale, oddScale)
 }
 
-// simdScaleCopyRowF64 优先通过AVX2执行float64整行缩放复制，不足4元素部分回退纯Go
+// simdScaleCopyRowF64 优先通过AVX2与SSE2执行float64整行缩放复制
 // 入参: dst 目标行, src 源行, factor 缩放系数
 func simdScaleCopyRowF64(dst, src []float64, factor float64) {
 	n := len(dst)
@@ -595,18 +860,22 @@ func simdScaleCopyRowF64(dst, src []float64, factor float64) {
 		return
 	}
 	_ = src[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 4 {
 		n4 := n &^ 3
 		scaleCopyF64AVX2(&dst[0], &src[0], n4, factor)
-		if n4 < n {
-			scaleCopyRowF64Generic(dst[n4:], src[n4:], factor)
-		}
-		return
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		scaleCopyF64SSE2(&dst[0], &src[0], n2, factor)
+		i = n2
 	}
-	scaleCopyRowF64Generic(dst, src, factor)
+	if i < n {
+		scaleCopyRowF64Generic(dst[i:], src[i:], factor)
+	}
 }
 
-// simdLift97RowF64 优先通过AVX2执行单行float64 9/7垂直提升，不足4元素部分回退纯Go
+// simdLift97RowF64 优先通过AVX2与SSE2执行单行float64 9/7垂直提升
 // 入参: dst 目标行, a 上相邻行, b 下相邻行, factor 提升系数
 func simdLift97RowF64(dst, a, b []float64, factor float64) {
 	n := len(dst)
@@ -615,18 +884,22 @@ func simdLift97RowF64(dst, a, b []float64, factor float64) {
 	}
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 4 {
 		n4 := n &^ 3
 		lift97F64AVX2(&dst[0], &a[0], &b[0], n4, factor)
-		if n4 < n {
-			lift97RowF64Generic(dst[n4:], a[n4:], b[n4:], factor)
-		}
-		return
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		lift97F64SSE2(&dst[0], &a[0], &b[0], n2, factor)
+		i = n2
 	}
-	lift97RowF64Generic(dst, a, b, factor)
+	if i < n {
+		lift97RowF64Generic(dst[i:], a[i:], b[i:], factor)
+	}
 }
 
-// simdLift97OutRowF64 优先通过AVX2执行单行float64 9/7提升并异地写出，不足4元素部分回退纯Go
+// simdLift97OutRowF64 优先通过AVX2与SSE2执行单行float64 9/7提升并异地写出
 // 入参: dst 目标输出行, src 源行, a 上相邻行, b 下相邻行, factor 提升系数
 func simdLift97OutRowF64(dst, src, a, b []float64, factor float64) {
 	n := len(dst)
@@ -636,15 +909,19 @@ func simdLift97OutRowF64(dst, src, a, b []float64, factor float64) {
 	_ = src[n-1]
 	_ = a[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 4 {
 		n4 := n &^ 3
 		lift97OutF64AVX2(&dst[0], &src[0], &a[0], &b[0], n4, factor)
-		if n4 < n {
-			lift97OutRowF64Generic(dst[n4:], src[n4:], a[n4:], b[n4:], factor)
-		}
-		return
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		lift97OutF64SSE2(&dst[0], &src[0], &a[0], &b[0], n2, factor)
+		i = n2
 	}
-	lift97OutRowF64Generic(dst, src, a, b, factor)
+	if i < n {
+		lift97OutRowF64Generic(dst[i:], src[i:], a[i:], b[i:], factor)
+	}
 }
 
 // simdLift97InterleaveF64 优先通过AVX2执行float64 9/7末步提升并交错写回
@@ -712,7 +989,7 @@ func simdDeinterleaveF64(evenDst, oddDst, src []float64) {
 	deinterleaveF64Generic(evenDst, oddDst, src)
 }
 
-// simdRCTInverseI32 优先通过AVX2执行int32可逆分量逆变换，不足8元素部分回退纯Go
+// simdRCTInverseI32 优先通过AVX2与SSE2执行int32可逆分量逆变换
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdRCTInverseI32(y, cb, cr []int32) {
 	n := len(y)
@@ -721,18 +998,22 @@ func simdRCTInverseI32(y, cb, cr []int32) {
 	}
 	_ = cb[n-1]
 	_ = cr[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		rctInverseI32AVX2(&y[0], &cb[0], &cr[0], n8)
-		if n8 < n {
-			rctInverseI32Generic(y[n8:], cb[n8:], cr[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		rctInverseI32SSE2(&y[0], &cb[0], &cr[0], n4)
+		i = n4
 	}
-	rctInverseI32Generic(y, cb, cr)
+	if i < n {
+		rctInverseI32Generic(y[i:], cb[i:], cr[i:])
+	}
 }
 
-// simdRCTForwardI32 优先通过AVX2执行int32可逆分量正变换，不足8元素部分回退纯Go
+// simdRCTForwardI32 优先通过AVX2与SSE2执行int32可逆分量正变换
 // 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
 func simdRCTForwardI32(r, g, b []int32) {
 	n := len(r)
@@ -741,15 +1022,19 @@ func simdRCTForwardI32(r, g, b []int32) {
 	}
 	_ = g[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		rctForwardI32AVX2(&r[0], &g[0], &b[0], n8)
-		if n8 < n {
-			rctForwardI32Generic(r[n8:], g[n8:], b[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		rctForwardI32SSE2(&r[0], &g[0], &b[0], n4)
+		i = n4
 	}
-	rctForwardI32Generic(r, g, b)
+	if i < n {
+		rctForwardI32Generic(r[i:], g[i:], b[i:])
+	}
 }
 
 // simdStoreComponentI32ToU8 优先通过AVX2将int32样本裁剪偏移写入8位分量行
@@ -828,7 +1113,7 @@ func simdStoreComponentF32ToU16(dst []byte, src []float32, fLo, fHi, fOff, fBias
 	storeComponentF32ToU16Generic(dst, src, fLo, fHi, fOff, fBias, bias32)
 }
 
-// simdICTInverseF32 优先通过AVX2执行float32不可逆分量逆变换，不足8元素部分回退纯Go
+// simdICTInverseF32 优先通过AVX2与SSE2执行float32不可逆分量逆变换
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdICTInverseF32(y, cb, cr []float32) {
 	n := len(y)
@@ -837,15 +1122,19 @@ func simdICTInverseF32(y, cb, cr []float32) {
 	}
 	_ = cb[n-1]
 	_ = cr[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 8 {
 		n8 := n &^ 7
 		ictInverseF32AVX2(&y[0], &cb[0], &cr[0], n8)
-		if n8 < n {
-			ictInverseF32Generic(y[n8:], cb[n8:], cr[n8:])
-		}
-		return
+		i = n8
+	} else if n >= 4 {
+		n4 := n &^ 3
+		ictInverseF32SSE2(&y[0], &cb[0], &cr[0], n4)
+		i = n4
 	}
-	ictInverseF32Generic(y, cb, cr)
+	if i < n {
+		ictInverseF32Generic(y[i:], cb[i:], cr[i:])
+	}
 }
 
 // simdSYCC444ToRGBAOpaque 优先通过AVX2执行8位4:4:4不透明sYCC行转换，不足8像素部分回退纯Go
@@ -1171,7 +1460,7 @@ func simdICTStoreU8(dst0, dst1, dst2 []byte, y, cb, cr []float32, fLo, fHi, fOff
 	ictStoreU8Generic(dst0, dst1, dst2, y, cb, cr, fLo, fHi, fOff, fBias, bias32)
 }
 
-// simdPackRGBU8ToRGBAOpaque 优先通过AVX2将8位三分量字节行打包写入不透明RGBA行
+// simdPackRGBU8ToRGBAOpaque 优先通过AVX2与SSE2将8位三分量字节行打包写入不透明RGBA行
 // 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行
 func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
 	n := len(r)
@@ -1181,9 +1470,13 @@ func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
 	_ = dst[n*4-1]
 	_ = g[n-1]
 	_ = b[n-1]
-	if simdHasAVX2 && n >= 16 {
+	if n >= 16 {
 		n16 := n &^ 15
-		packRGBU8ToRGBAOpaqueAVX2(&dst[0], &r[0], &g[0], &b[0], n16)
+		if simdHasAVX2 {
+			packRGBU8ToRGBAOpaqueAVX2(&dst[0], &r[0], &g[0], &b[0], n16)
+		} else {
+			packRGBU8ToRGBAOpaqueSSE2(&dst[0], &r[0], &g[0], &b[0], n16)
+		}
 		if n16 < n {
 			packRGBU8ToRGBAOpaqueGeneric(dst[n16*4:], r[n16:], g[n16:], b[n16:])
 		}
@@ -1192,7 +1485,7 @@ func simdPackRGBU8ToRGBAOpaque(dst, r, g, b []byte) {
 	packRGBU8ToRGBAOpaqueGeneric(dst, r, g, b)
 }
 
-// simdPackRGBAU8ToRGBA 优先通过AVX2将8位四分量字节行打包写入RGBA行
+// simdPackRGBAU8ToRGBA 优先通过AVX2与SSE2将8位四分量字节行打包写入RGBA行
 // 入参: dst 目标RGBA行字节, r 红通道行, g 绿通道行, b 蓝通道行, a 透明通道行
 func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 	n := len(r)
@@ -1203,9 +1496,13 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 	_ = g[n-1]
 	_ = b[n-1]
 	_ = a[n-1]
-	if simdHasAVX2 && n >= 16 {
+	if n >= 16 {
 		n16 := n &^ 15
-		packRGBAU8ToRGBAAVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		if simdHasAVX2 {
+			packRGBAU8ToRGBAAVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		} else {
+			packRGBAU8ToRGBASSE2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		}
 		if n16 < n {
 			packRGBAU8ToRGBAGeneric(dst[n16*4:], r[n16:], g[n16:], b[n16:], a[n16:])
 		}
@@ -1214,22 +1511,33 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
 }
 
-// simdCollectSigNegU16 优先通过AVX2扫描最多256个状态字并收集显著样本下标与符号位
-// 入参: states 条带状态字切片, out 目标打包输出切片
-// 返回: int 收集到的显著样本数
-func simdCollectSigNegU16(states, out []uint16) int {
-	n := len(states)
+// simdDeinterleaveRGBA8 优先通过AVX2或SSE2单趟解交错8位RGBA像素行到4个通道平面
+// 入参: rDst 红通道目标行, gDst 绿通道目标行, bDst 蓝通道目标行, aDst 透明通道目标行, src 交错RGBA源行
+func simdDeinterleaveRGBA8(rDst, gDst, bDst, aDst, src []byte) {
+	n := len(rDst)
 	if n == 0 {
-		return 0
+		return
 	}
-	_ = out[n-1]
-	if simdHasAVX2 && n >= 16 {
-		return collectSigNegU16AVX2(&states[0], n, &out[0])
+	_ = gDst[n-1]
+	_ = bDst[n-1]
+	_ = aDst[n-1]
+	_ = src[n*4-1]
+	if n >= 16 {
+		n16 := n &^ 15
+		if simdHasAVX2 {
+			deinterleaveRGBA8AVX2(&rDst[0], &gDst[0], &bDst[0], &aDst[0], &src[0], n16)
+		} else {
+			deinterleaveRGBA8SSE2(&rDst[0], &gDst[0], &bDst[0], &aDst[0], &src[0], n16)
+		}
+		if n16 < n {
+			deinterleaveRGBA8Generic(rDst[n16:], gDst[n16:], bDst[n16:], aDst[n16:], src[n16*4:])
+		}
+		return
 	}
-	return collectSigNegU16Generic(states, out)
+	deinterleaveRGBA8Generic(rDst, gDst, bDst, aDst, src)
 }
 
-// simdICTInverseF64 优先通过AVX2执行float64不可逆分量逆变换，不足4元素部分回退纯Go
+// simdICTInverseF64 优先通过AVX2与SSE2执行float64不可逆分量逆变换
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 func simdICTInverseF64(y, cb, cr []float64) {
 	n := len(y)
@@ -1238,18 +1546,22 @@ func simdICTInverseF64(y, cb, cr []float64) {
 	}
 	_ = cb[n-1]
 	_ = cr[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 4 {
 		n4 := n &^ 3
 		ictInverseF64AVX2(&y[0], &cb[0], &cr[0], n4)
-		if n4 < n {
-			ictInverseF64Generic(y[n4:], cb[n4:], cr[n4:])
-		}
-		return
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		ictInverseF64SSE2(&y[0], &cb[0], &cr[0], n2)
+		i = n2
 	}
-	ictInverseF64Generic(y, cb, cr)
+	if i < n {
+		ictInverseF64Generic(y[i:], cb[i:], cr[i:])
+	}
 }
 
-// simdICTForwardF64 优先通过AVX2执行float64不可逆分量正变换，不足4元素部分回退纯Go
+// simdICTForwardF64 优先通过AVX2与SSE2执行float64不可逆分量正变换
 // 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
 func simdICTForwardF64(r, g, b []float64) {
 	n := len(r)
@@ -1258,15 +1570,19 @@ func simdICTForwardF64(r, g, b []float64) {
 	}
 	_ = g[n-1]
 	_ = b[n-1]
+	i := 0
 	if simdHasAVX2 && n >= 4 {
 		n4 := n &^ 3
 		ictForwardF64AVX2(&r[0], &g[0], &b[0], n4)
-		if n4 < n {
-			ictForwardF64Generic(r[n4:], g[n4:], b[n4:])
-		}
-		return
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		ictForwardF64SSE2(&r[0], &g[0], &b[0], n2)
+		i = n2
 	}
-	ictForwardF64Generic(r, g, b)
+	if i < n {
+		ictForwardF64Generic(r[i:], g[i:], b[i:])
+	}
 }
 
 // simdRCTInverseI64 优先通过AVX2执行int64可逆分量逆变换并校验算术范围，不足4元素部分回退纯Go
@@ -1424,7 +1740,7 @@ func simdWaveletRows53InverseInterleaved4I32(data []int32, stride, w, originX in
 	waveletRows53InverseInterleaved4TailI32(data, stride, w, even, srcOff, mainPairs, vecPairs, &state)
 }
 
-// simdWaveletRows53Inverse4I32 优先通过AVX2四行转置核原地执行分区int32水平5/3逆小波变换
+// simdWaveletRows53Inverse4I32 优先通过AVX2对小宽4行转置、大宽8对融合核原地执行分区int32水平5/3逆小波变换
 // 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, loBuf 长度不小于4*lowCount的低频临时缓冲
 func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []int32) {
 	if !simdHasAVX2 || w < 10 {
@@ -1434,6 +1750,56 @@ func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []
 	even := originX & 1
 	lowCount := (w + 1 - even) / 2
 	highCount := w - lowCount
+	if w > 128 {
+		loScratch := loBuf[:lowCount]
+		var mainPairs, dstOff, hiOff int
+		if even == 0 {
+			mainPairs = highCount - 1
+			dstOff = 0
+			hiOff = lowCount + 1
+		} else {
+			mainPairs = highCount - 2
+			dstOff = 1
+			hiOff = lowCount + 2
+		}
+		vecPairs := mainPairs &^ 7
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			copy(loScratch, row[:lowCount])
+			var hPrev, ePrev int32
+			if even == 0 {
+				hPrev = row[lowCount]
+				ePrev = loScratch[0] - ((hPrev + hPrev + 2) >> 2)
+			} else {
+				h0, h1 := row[lowCount], row[lowCount+1]
+				ePrev = loScratch[0] - ((h0 + h1 + 2) >> 2)
+				row[0] = h0 + ((ePrev + ePrev) >> 1)
+				hPrev = h1
+			}
+			if vecPairs > 0 {
+				ePrev = lift53HorizFused1RowI32AVX2(&row[dstOff], &row[hiOff], &loScratch[1], ePrev, vecPairs)
+				hPrev = row[hiOff+vecPairs-1]
+			}
+			for t := vecPairs; t < mainPairs; t++ {
+				l, h := loScratch[t+1], row[hiOff+t]
+				e := l - ((hPrev + h + 2) >> 2)
+				d := dstOff + t*2
+				row[d] = ePrev
+				row[d+1] = hPrev + ((ePrev + e) >> 1)
+				hPrev, ePrev = h, e
+			}
+			if w&1 == even {
+				row[w-2] = ePrev
+				row[w-1] = hPrev + ((ePrev + ePrev) >> 1)
+				continue
+			}
+			eLast := loScratch[lowCount-1] - ((hPrev + hPrev + 2) >> 2)
+			row[w-3] = ePrev
+			row[w-2] = hPrev + ((ePrev + eLast) >> 1)
+			row[w-1] = eLast
+		}
+		return
+	}
 	for r := range 4 {
 		copy(loBuf[r*lowCount:(r+1)*lowCount], data[r*stride:r*stride+lowCount])
 	}
@@ -1469,4 +1835,585 @@ func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []
 		lift53HorizSplit4RowsI32AVX2(&data[dstOff], &data[hiOff], &loBuf[1], stride*4, lowCount*4, &state[0], vecPairs)
 	}
 	waveletRows53Inverse4TailI32(data, stride, w, even, lowCount, dstOff, hiOff, mainPairs, vecPairs, loBuf, &state)
+}
+
+// simdWaveletRows53Forward4I32 优先通过AVX2按128列分块四行转置核原地执行交错int32水平5/3正小波变换并分区写回
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, hiBuf 长度不小于4*highCount的高频临时缓冲
+func simdWaveletRows53Forward4I32(data []int32, stride, w, originX int, hiBuf []int32) {
+	if !simdHasAVX2 || w < 10 {
+		waveletRows53Forward4Generic(data, stride, w, originX, hiBuf)
+		return
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	var state [8]int32
+	var mainPairs, srcOff, dstLoOff, dstHiOff int
+	if even == 0 {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			s0, d0, s1 := row[0], row[1], row[2]
+			d0Out := d0 - ((s0 + s1) >> 1)
+			hiBuf[r*highCount] = d0Out
+			row[0] = s0 + ((d0Out + d0Out + 2) >> 2)
+			state[r] = s1
+			state[4+r] = d0Out
+		}
+		mainPairs = lowCount - 2
+		srcOff = 3
+		dstLoOff = 1
+		dstHiOff = 1
+	} else {
+		for r := range 4 {
+			row := data[r*stride : r*stride+w]
+			d0, s0 := row[0], row[1]
+			d0Out := d0 - ((s0 + s0) >> 1)
+			hiBuf[r*highCount] = d0Out
+			state[r] = s0
+			state[4+r] = d0Out
+		}
+		mainPairs = lowCount - 1
+		srcOff = 2
+		dstLoOff = 0
+		dstHiOff = 1
+	}
+	vecPairs := mainPairs &^ 3
+	if vecPairs > 0 {
+		_ = data[3*stride+w-1]
+		_ = hiBuf[4*highCount-1]
+		var chunkSrc [4 * 128]int32
+		var chunkLo [4 * 64]int32
+		var chunkHi [4 * 64]int32
+		for p0 := 0; p0 < vecPairs; p0 += 64 {
+			cnt := min(64, vecPairs-p0)
+			for r := range 4 {
+				copy(chunkSrc[r*128:r*128+cnt*2], data[r*stride+srcOff+p0*2:r*stride+srcOff+(p0+cnt)*2])
+			}
+			lift53HorizForward4RowsI32AVX2(&chunkLo[0], &chunkHi[0], &chunkSrc[0], 128*4, 64*4, &state[0], cnt)
+			for r := range 4 {
+				copy(data[r*stride+dstLoOff+p0:r*stride+dstLoOff+p0+cnt], chunkLo[r*64:r*64+cnt])
+				copy(hiBuf[r*highCount+dstHiOff+p0:r*highCount+dstHiOff+p0+cnt], chunkHi[r*64:r*64+cnt])
+			}
+		}
+	}
+	waveletRows53Forward4TailI32(data, stride, w, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, vecPairs, hiBuf, &state)
+}
+
+// simdWaveletRow97InverseF64 优先通过AVX2单趟4对融合核原地执行分区float64水平9/7逆小波变换
+// 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97InverseF64(row, scratch []float64, originX int) bool {
+	w := len(row)
+	if !simdHasAVX2 || w < 12 {
+		return false
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	loScratch := scratch[:lowCount]
+	copy(loScratch, row[:lowCount])
+	var state [4]float64
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		l0 := loScratch[0] * liftScale
+		h0 := row[lowCount] * invLiftScale
+		l1 := loScratch[1] * liftScale
+		h1 := row[lowCount+1] * invLiftScale
+		e10 := l0 + float64((-liftDelta)*(h0+h0))
+		e11 := l1 + float64((-liftDelta)*(h0+h1))
+		o10 := h0 + float64((-liftGamma)*(e10+e11))
+		e20 := e10 + float64((-liftBeta)*(o10+o10))
+		state = [4]float64{h1, e11, o10, e20}
+		mainPairs = highCount - 2
+		dstOff = 0
+		hiOff = lowCount + 2
+	} else {
+		h0 := row[lowCount] * invLiftScale
+		l0 := loScratch[0] * liftScale
+		h1 := row[lowCount+1] * invLiftScale
+		l1 := loScratch[1] * liftScale
+		h2 := row[lowCount+2] * invLiftScale
+		e10 := l0 + float64((-liftDelta)*(h0+h1))
+		e11 := l1 + float64((-liftDelta)*(h1+h2))
+		o10 := h0 + float64((-liftGamma)*(e10+e10))
+		o11 := h1 + float64((-liftGamma)*(e10+e11))
+		e20 := e10 + float64((-liftBeta)*(o10+o11))
+		row[0] = o10 + float64((-liftAlpha)*(e20+e20))
+		state = [4]float64{h2, e11, o11, e20}
+		mainPairs = min(lowCount-2, highCount-3)
+		dstOff = 1
+		hiOff = lowCount + 3
+	}
+	vecPairs := mainPairs &^ 3
+	if vecPairs > 0 {
+		lift97HorizInverse1RowF64AVX2(&row[dstOff], &row[hiOff], &loScratch[2], &state[0], vecPairs)
+	}
+	waveletRow97InverseF64Tail(row, loScratch, even, lowCount, highCount, dstOff, hiOff, mainPairs, vecPairs, &state)
+	return true
+}
+
+// simdWaveletRow97ForwardF64 优先通过AVX2单趟4对融合核原地执行交错float64水平9/7正小波变换并分区写回
+// 入参: row 交错行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97ForwardF64(row, scratch []float64, originX int) bool {
+	w := len(row)
+	if !simdHasAVX2 || w < 12 {
+		return false
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	hiScratch := scratch[:highCount]
+	var state [4]float64
+	var mainPairs, srcOff, dstLoOff, dstHiOff int
+	if even == 0 {
+		e0, o0, e1, o1, e2 := row[0], row[1], row[2], row[3], row[4]
+		o10 := o0 + float64(liftAlpha*(e0+e1))
+		o11 := o1 + float64(liftAlpha*(e1+e2))
+		e10 := e0 + float64(liftBeta*(o10+o10))
+		e11 := e1 + float64(liftBeta*(o10+o11))
+		o20 := o10 + float64(liftGamma*(e10+e11))
+		e20 := e10 + float64(liftDelta*(o20+o20))
+		row[0] = e20 * invLiftScale
+		state = [4]float64{e2, o11, e11, o20}
+		mainPairs = lowCount - 3
+		srcOff = 5
+		dstLoOff = 1
+		dstHiOff = 0
+	} else {
+		o0, e0, o1, e1 := row[0], row[1], row[2], row[3]
+		o10 := o0 + float64(liftAlpha*(e0+e0))
+		o11 := o1 + float64(liftAlpha*(e0+e1))
+		e10 := e0 + float64(liftBeta*(o10+o11))
+		o20 := o10 + float64(liftGamma*(e10+e10))
+		state = [4]float64{e1, o11, e10, o20}
+		mainPairs = lowCount - 2
+		srcOff = 4
+		dstLoOff = 0
+		dstHiOff = 0
+	}
+	vecPairs := mainPairs &^ 3
+	if vecPairs > 0 {
+		lift97HorizForward1RowF64AVX2(&row[dstLoOff], &hiScratch[dstHiOff], &row[srcOff], &state[0], vecPairs)
+	}
+	waveletRow97ForwardF64Tail(row, hiScratch, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, vecPairs, &state)
+	return true
+}
+
+// simdWaveletRow97InverseF32 优先通过AVX2单趟8对融合核原地执行分区float32水平9/7逆小波变换
+// 入参: row 分区行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97InverseF32(row, scratch []float32, originX int) bool {
+	w := len(row)
+	if !simdHasAVX2 || w < 20 {
+		return false
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	loScratch := scratch[:lowCount]
+	copy(loScratch, row[:lowCount])
+	var state [4]float32
+	var mainPairs, dstOff, hiOff int
+	if even == 0 {
+		l0 := loScratch[0] * liftScale32
+		h0 := row[lowCount] * invLiftScale32
+		l1 := loScratch[1] * liftScale32
+		h1 := row[lowCount+1] * invLiftScale32
+		e10 := l0 + float32((-liftDelta32)*(h0+h0))
+		e11 := l1 + float32((-liftDelta32)*(h0+h1))
+		o10 := h0 + float32((-liftGamma32)*(e10+e11))
+		e20 := e10 + float32((-liftBeta32)*(o10+o10))
+		state = [4]float32{h1, e11, o10, e20}
+		mainPairs = highCount - 2
+		dstOff = 0
+		hiOff = lowCount + 2
+	} else {
+		h0 := row[lowCount] * invLiftScale32
+		l0 := loScratch[0] * liftScale32
+		h1 := row[lowCount+1] * invLiftScale32
+		l1 := loScratch[1] * liftScale32
+		h2 := row[lowCount+2] * invLiftScale32
+		e10 := l0 + float32((-liftDelta32)*(h0+h1))
+		e11 := l1 + float32((-liftDelta32)*(h1+h2))
+		o10 := h0 + float32((-liftGamma32)*(e10+e10))
+		o11 := h1 + float32((-liftGamma32)*(e10+e11))
+		e20 := e10 + float32((-liftBeta32)*(o10+o11))
+		row[0] = o10 + float32((-liftAlpha32)*(e20+e20))
+		state = [4]float32{h2, e11, o11, e20}
+		mainPairs = min(lowCount-2, highCount-3)
+		dstOff = 1
+		hiOff = lowCount + 3
+	}
+	vecPairs := mainPairs &^ 7
+	if vecPairs > 0 {
+		lift97HorizInverse1RowF32AVX2(&row[dstOff], &row[hiOff], &loScratch[2], &state[0], vecPairs)
+	}
+	waveletRow97InverseF32Tail(row, loScratch, even, lowCount, highCount, dstOff, hiOff, mainPairs, vecPairs, &state)
+	return true
+}
+
+// simdLift97ColInvStepF64 优先通过AVX2执行float64 9/7垂直逆变换单步融合提升
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func simdLift97ColInvStepF64(outEven, outOdd, loSrc, hiSrc []float64, state *[4 * 64]float64) {
+	n := len(outEven)
+	if n == 0 {
+		return
+	}
+	_ = outOdd[n-1]
+	_ = loSrc[n-1]
+	_ = hiSrc[n-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		lift97ColInvStepF64AVX2(&outEven[0], &outOdd[0], &loSrc[0], &hiSrc[0], &state[0], n4)
+		for i := n4; i < n; i++ {
+			l0 := loSrc[i] * liftScale
+			h0 := hiSrc[i] * invLiftScale
+			prevH0, prevE1, prevO1, prevE2 := state[i], state[64+i], state[128+i], state[192+i]
+			e1 := l0 + float64((-liftDelta)*(prevH0+h0))
+			o1 := prevH0 + float64((-liftGamma)*(prevE1+e1))
+			e2 := prevE1 + float64((-liftBeta)*(prevO1+o1))
+			o2 := prevO1 + float64((-liftAlpha)*(prevE2+e2))
+			outEven[i] = prevE2
+			outOdd[i] = o2
+			state[i], state[64+i], state[128+i], state[192+i] = h0, e1, o1, e2
+		}
+		return
+	}
+	lift97ColInvStepF64Generic(outEven, outOdd, loSrc, hiSrc, state)
+}
+
+// simdLift97ColFwdStepF64 优先通过AVX2执行float64 9/7垂直正变换单步融合提升与缩放
+// 入参: outLo 低频输出行, outHi 高频输出行, oSrc 奇源行, eSrc 偶源行, state 4行状态缓冲
+func simdLift97ColFwdStepF64(outLo, outHi, oSrc, eSrc []float64, state *[4 * 64]float64) {
+	n := len(outLo)
+	if n == 0 {
+		return
+	}
+	_ = outHi[n-1]
+	_ = oSrc[n-1]
+	_ = eSrc[n-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		lift97ColFwdStepF64AVX2(&outLo[0], &outHi[0], &oSrc[0], &eSrc[0], &state[0], n4)
+		for i := n4; i < n; i++ {
+			prevE0, prevO1, prevE1, prevO2 := state[i], state[64+i], state[128+i], state[192+i]
+			eIn := eSrc[i]
+			o1 := oSrc[i] + float64(liftAlpha*(prevE0+eIn))
+			e1 := prevE0 + float64(liftBeta*(prevO1+o1))
+			o2 := prevO1 + float64(liftGamma*(prevE1+e1))
+			e2 := prevE1 + float64(liftDelta*(prevO2+o2))
+			outLo[i] = e2 * invLiftScale
+			outHi[i] = prevO2 * liftScale
+			state[i], state[64+i], state[128+i], state[192+i] = eIn, o1, e1, o2
+		}
+		return
+	}
+	lift97ColFwdStepF64Generic(outLo, outHi, oSrc, eSrc, state)
+}
+
+// simdLift97ColInvStepF32 优先通过AVX2执行float32 9/7垂直逆变换单步融合提升
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func simdLift97ColInvStepF32(outEven, outOdd, loSrc, hiSrc []float32, state *[4 * 64]float32) {
+	n := len(outEven)
+	if n == 0 {
+		return
+	}
+	_ = outOdd[n-1]
+	_ = loSrc[n-1]
+	_ = hiSrc[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		lift97ColInvStepF32AVX2(&outEven[0], &outOdd[0], &loSrc[0], &hiSrc[0], &state[0], n8)
+		for i := n8; i < n; i++ {
+			l0 := loSrc[i] * liftScale32
+			h0 := hiSrc[i] * invLiftScale32
+			prevH0, prevE1, prevO1, prevE2 := state[i], state[64+i], state[128+i], state[192+i]
+			e1 := l0 + float32((-liftDelta32)*(prevH0+h0))
+			o1 := prevH0 + float32((-liftGamma32)*(prevE1+e1))
+			e2 := prevE1 + float32((-liftBeta32)*(prevO1+o1))
+			o2 := prevO1 + float32((-liftAlpha32)*(prevE2+e2))
+			outEven[i] = prevE2
+			outOdd[i] = o2
+			state[i], state[64+i], state[128+i], state[192+i] = h0, e1, o1, e2
+		}
+		return
+	}
+	lift97ColInvStepF32Generic(outEven, outOdd, loSrc, hiSrc, state)
+}
+
+// simdLift97ColInvChunkF64 优先通过AVX2双路8列寄存器常驻核按16对行分块执行float64 9/7垂直逆变换
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 低频半缓冲, state 4行状态缓冲, dstOff 起始输出行, hiOff 起始高频行, cols 列数, steps 总步数
+func simdLift97ColInvChunkF64(data []float64, stride int, block []float64, state *[4 * 64]float64, dstOff, hiOff, cols, steps int) {
+	if steps <= 0 || cols <= 0 {
+		return
+	}
+	if simdHasAVX2 && cols >= 4 {
+		cols4 := cols &^ 3
+		for t0 := 0; t0 < steps; t0 += 16 {
+			cnt := min(16, steps-t0)
+			dRow := dstOff + t0*2
+			lift97ColInvChunkF64AVX2(&data[dRow*stride], &block[(2+t0)*cols], &data[(hiOff+t0)*stride], &state[0], stride*8, cols*8, cols4, cnt)
+			if cols4 < cols {
+				for k := range cnt {
+					r := dRow + k*2
+					outEven := data[r*stride : r*stride+cols]
+					outOdd := data[(r+1)*stride : (r+1)*stride+cols]
+					loRow := block[(2+t0+k)*cols : (3+t0+k)*cols]
+					hiRow := data[(hiOff+t0+k)*stride : (hiOff+t0+k)*stride+cols]
+					for i := cols4; i < cols; i++ {
+						l0 := loRow[i] * liftScale
+						h0 := hiRow[i] * invLiftScale
+						prevH0, prevE1, prevO1, prevE2 := state[i], state[64+i], state[128+i], state[192+i]
+						e1 := l0 + float64((-liftDelta)*(prevH0+h0))
+						o1 := prevH0 + float64((-liftGamma)*(prevE1+e1))
+						e2 := prevE1 + float64((-liftBeta)*(prevO1+o1))
+						o2 := prevO1 + float64((-liftAlpha)*(prevE2+e2))
+						outEven[i] = prevE2
+						outOdd[i] = o2
+						state[i], state[64+i], state[128+i], state[192+i] = h0, e1, o1, e2
+					}
+				}
+			}
+		}
+		return
+	}
+	for t := range steps {
+		dRow := dstOff + t*2
+		simdLift97ColInvStepF64(
+			data[dRow*stride:dRow*stride+cols],
+			data[(dRow+1)*stride:(dRow+1)*stride+cols],
+			block[(2+t)*cols:(3+t)*cols],
+			data[(hiOff+t)*stride:(hiOff+t)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdLift97ColFwdChunkF64 优先通过AVX2双路8列寄存器常驻核按16对行分块执行float64 9/7垂直正变换
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 高频半缓冲, state 4行状态缓冲, srcOff 起始源行, dstLoOff 起始低频输出行, dstHiOff 起始高频输出行, cols 列数, steps 总步数
+func simdLift97ColFwdChunkF64(data []float64, stride int, block []float64, state *[4 * 64]float64, srcOff, dstLoOff, dstHiOff, cols, steps int) {
+	if steps <= 0 || cols <= 0 {
+		return
+	}
+	if simdHasAVX2 && cols >= 4 {
+		cols4 := cols &^ 3
+		for t0 := 0; t0 < steps; t0 += 16 {
+			cnt := min(16, steps-t0)
+			sRow := srcOff + t0*2
+			lift97ColFwdChunkF64AVX2(&data[(dstLoOff+t0)*stride], &block[(dstHiOff+t0)*cols], &data[sRow*stride], &state[0], stride*8, cols*8, cols4, cnt)
+			if cols4 < cols {
+				for k := range cnt {
+					sr := sRow + k*2
+					outLo := data[(dstLoOff+t0+k)*stride : (dstLoOff+t0+k)*stride+cols]
+					outHi := block[(dstHiOff+t0+k)*cols : (dstHiOff+t0+k+1)*cols]
+					oRow := data[sr*stride : sr*stride+cols]
+					eRow := data[(sr+1)*stride : (sr+1)*stride+cols]
+					for i := cols4; i < cols; i++ {
+						prevE0, prevO1, prevE1, prevO2 := state[i], state[64+i], state[128+i], state[192+i]
+						eIn := eRow[i]
+						o1 := oRow[i] + float64(liftAlpha*(prevE0+eIn))
+						e1 := prevE0 + float64(liftBeta*(prevO1+o1))
+						o2 := prevO1 + float64(liftGamma*(prevE1+e1))
+						e2 := prevE1 + float64(liftDelta*(prevO2+o2))
+						outLo[i] = e2 * invLiftScale
+						outHi[i] = prevO2 * liftScale
+						state[i], state[64+i], state[128+i], state[192+i] = eIn, o1, e1, o2
+					}
+				}
+			}
+		}
+		return
+	}
+	for t := range steps {
+		sRow := srcOff + t*2
+		simdLift97ColFwdStepF64(
+			data[(dstLoOff+t)*stride:(dstLoOff+t)*stride+cols],
+			block[(dstHiOff+t)*cols:(dstHiOff+t+1)*cols],
+			data[sRow*stride:sRow*stride+cols],
+			data[(sRow+1)*stride:(sRow+1)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdBswapU16 优先通过AVX2与SSE2执行uint16小端到大端字节序翻转
+// 入参: dst 大端输出行, src 小端输入行
+func simdBswapU16(dst, src []byte) {
+	n := len(src) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = src[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		bswapU16AVX2(&dst[0], &src[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		bswapU16SSE2(&dst[0], &src[0], n8)
+		i = n8
+	}
+	if i < n {
+		bswapU16Generic(dst[i*2:n*2], src[i*2:n*2])
+	}
+}
+
+// simdPackRGBU16ToRGBA64Opaque 优先通过AVX2与SSE2执行16位RGB字节序翻转与不透明RGBA64打包
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func simdPackRGBU16ToRGBA64Opaque(dst, r, g, b []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGBU16ToRGBA64OpaqueAVX2(&dst[0], &r[0], &g[0], &b[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		packRGBU16ToRGBA64OpaqueSSE2(&dst[0], &r[0], &g[0], &b[0], n8)
+		i = n8
+	}
+	if i < n {
+		packRGBU16ToRGBA64OpaqueGeneric(dst[i*8:n*8], r[i*2:n*2], g[i*2:n*2], b[i*2:n*2])
+	}
+}
+
+// simdPackRGBAU16ToRGBA64 优先通过AVX2与SSE2执行16位RGBA字节序翻转与RGBA64打包
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func simdPackRGBAU16ToRGBA64(dst, r, g, b, a []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	_ = a[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGBAU16ToRGBA64AVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		packRGBAU16ToRGBA64SSE2(&dst[0], &r[0], &g[0], &b[0], &a[0], n8)
+		i = n8
+	}
+	if i < n {
+		packRGBAU16ToRGBA64Generic(dst[i*8:n*8], r[i*2:n*2], g[i*2:n*2], b[i*2:n*2], a[i*2:n*2])
+	}
+}
+
+// simdScale12ToU16BE 优先通过AVX2与SSE2执行12位样本无损缩放为大端16位字节行
+// 入参: dst 大端16位输出行, src 小端12位输入行
+func simdScale12ToU16BE(dst, src []byte) {
+	n := len(src) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*2-1]
+	_ = src[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		scale12ToU16BEAVX2(&dst[0], &src[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		scale12ToU16BESSE2(&dst[0], &src[0], n8)
+		i = n8
+	}
+	if i < n {
+		scale12ToU16BEGeneric(dst[i*2:n*2], src[i*2:n*2])
+	}
+}
+
+// simdPackRGB12ToRGBA64Opaque 优先通过AVX2与SSE2执行12位RGB无损缩放与不透明RGBA64打包
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func simdPackRGB12ToRGBA64Opaque(dst, r, g, b []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGB12ToRGBA64OpaqueAVX2(&dst[0], &r[0], &g[0], &b[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		packRGB12ToRGBA64OpaqueSSE2(&dst[0], &r[0], &g[0], &b[0], n8)
+		i = n8
+	}
+	if i < n {
+		packRGB12ToRGBA64OpaqueGeneric(dst[i*8:n*8], r[i*2:n*2], g[i*2:n*2], b[i*2:n*2])
+	}
+}
+
+// simdPackRGBA12ToRGBA64 优先通过AVX2与SSE2执行12位RGBA无损缩放与RGBA64打包
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func simdPackRGBA12ToRGBA64(dst, r, g, b, a []byte) {
+	n := len(r) >> 1
+	if n == 0 {
+		return
+	}
+	_ = dst[n*8-1]
+	_ = r[n*2-1]
+	_ = g[n*2-1]
+	_ = b[n*2-1]
+	_ = a[n*2-1]
+	i := 0
+	if simdHasAVX2 && n >= 16 {
+		n16 := n &^ 15
+		packRGBA12ToRGBA64AVX2(&dst[0], &r[0], &g[0], &b[0], &a[0], n16)
+		i = n16
+	} else if n >= 8 {
+		n8 := n &^ 7
+		packRGBA12ToRGBA64SSE2(&dst[0], &r[0], &g[0], &b[0], &a[0], n8)
+		i = n8
+	}
+	if i < n {
+		packRGBA12ToRGBA64Generic(dst[i*8:n*8], r[i*2:n*2], g[i*2:n*2], b[i*2:n*2], a[i*2:n*2])
+	}
+}
+
+// simdICCMatrix3x3F64 优先通过AVX2与SSE2执行3x3 ICC线性矩阵float64行向量乘加
+// 入参: dstR R输出, dstG G输出, dstB B输出, srcR R输入, srcG G输入, srcB B输入, mat 行优先3x3矩阵
+func simdICCMatrix3x3F64(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[9]float64) {
+	n := len(srcR)
+	if n == 0 {
+		return
+	}
+	_ = dstR[n-1]
+	_ = dstG[n-1]
+	_ = dstB[n-1]
+	_ = srcG[n-1]
+	_ = srcB[n-1]
+	i := 0
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		iccMatrix3x3F64AVX2(&dstR[0], &dstG[0], &dstB[0], &srcR[0], &srcG[0], &srcB[0], &mat[0], n4)
+		i = n4
+	} else if n >= 2 {
+		n2 := n &^ 1
+		iccMatrix3x3F64SSE2(&dstR[0], &dstG[0], &dstB[0], &srcR[0], &srcG[0], &srcB[0], &mat[0], n2)
+		i = n2
+	}
+	if i < n {
+		iccMatrix3x3F64Generic(dstR[i:], dstG[i:], dstB[i:], srcR[i:], srcG[i:], srcB[i:], mat)
+	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,14 +46,20 @@ var mqProbabilities = [...]mqProbability{
 	{0x0005, 45, 42, false}, {0x0001, 45, 43, false}, {0x5601, 46, 46, false},
 }
 
-// mqTransitions 合并概率状态与MPS位的预计算转移表
-var mqTransitions = makeMQTransitions()
-
 // mqPackedStates 按合并状态预计算的64位打包解码状态表
 var mqPackedStates = makeMQPackedStates()
 
+// mqEncPackedStates 按合并状态预计算的64位打包编码状态表
+var mqEncPackedStates = makeMQEncPackedStates()
+
+// mqQeInv 47项概率估计值的定点倒数表，用于无除法计算floor(diff/qe)
+var mqQeInv = makeMQQeInv()
+
 // mqInitDecStates 码块19个上下文的初始64位打包解码状态
 var mqInitDecStates = makeInitialMQDecStates()
+
+// mqInitEncStates 码块19个上下文的初始64位打包编码状态
+var mqInitEncStates = makeInitialMQEncStates()
 
 // mqProbability T.800表C.2的概率估计状态
 type mqProbability struct {
@@ -63,21 +69,13 @@ type mqProbability struct {
 	switchMPS bool
 }
 
-// mqTransition 概率估计值、左移值和后继合并状态
-type mqTransition struct {
-	qe      uint32
-	nmps    uint8
-	nlps    uint8
-	qeShift uint8
-}
-
-// mqEncoder MQ算术编码寄存器及上下文
+// mqEncoder MQ算术编码寄存器及64位打包上下文
 type mqEncoder struct {
 	a, c    uint32
 	ct      uint8
 	ctInit  uint8
 	bitsOut int
-	states  [19]uint8
+	states  [19]uint64
 	data    []byte
 }
 
@@ -102,22 +100,6 @@ type rawBits struct {
 	remaining uint8
 }
 
-// makeMQTransitions 预计算合并状态索引的转移表
-// 返回: [256]mqTransition 预计算转移表
-func makeMQTransitions() [256]mqTransition {
-	var table [256]mqTransition
-	for i, p := range mqProbabilities {
-		for mps := uint8(0); mps < 2; mps++ {
-			nlps := p.lps<<1 | mps
-			if p.switchMPS {
-				nlps ^= 1
-			}
-			table[uint8(i)<<1|mps] = mqTransition{qe: p.qe, nmps: p.mps<<1 | mps, nlps: nlps, qeShift: uint8(16 - bits.Len32(p.qe))}
-		}
-	}
-	return table
-}
-
 // makeMQPackedStates 预计算64位打包MQ解码状态表，单次访存提供Qe、移位量、MPS与后继状态
 // 返回: [256]uint64 打包解码状态表
 func makeMQPackedStates() [256]uint64 {
@@ -137,6 +119,22 @@ func makeMQPackedStates() [256]uint64 {
 	return table
 }
 
+// makeMQEncPackedStates 预计算64位打包MQ编码状态表，单次访存提供Qe、移位量、MPS、概率索引与后继状态
+// 返回: [256]uint64 打包编码状态表
+func makeMQEncPackedStates() [256]uint64 {
+	return makeMQPackedStates()
+}
+
+// makeMQQeInv 预计算47项概率估计值的Q31向上取整倒数，覆盖diff∈[0,32767]且逐位等价于硬件除法
+// 返回: [47]uint32 定点倒数表
+func makeMQQeInv() [47]uint32 {
+	var table [47]uint32
+	for i, p := range mqProbabilities {
+		table[i] = uint32(((uint64(1) << 31) + uint64(p.qe) - 1) / uint64(p.qe))
+	}
+	return table
+}
+
 // makeInitialMQDecStates 预计算码块19个上下文的初始64位打包解码状态
 // 返回: [19]uint64 初始打包解码状态
 func makeInitialMQDecStates() [19]uint64 {
@@ -151,13 +149,17 @@ func makeInitialMQDecStates() [19]uint64 {
 	return states
 }
 
-// initialMQStates 初始化码块的19个上下文
-// 返回: [19]uint8 上下文状态
-func initialMQStates() [19]uint8 {
-	var states [19]uint8
-	states[0] = 4 << 1
-	states[17] = 3 << 1
-	states[18] = 46 << 1
+// makeInitialMQEncStates 预计算码块19个上下文的初始64位打包编码状态
+// 返回: [19]uint64 初始打包编码状态
+func makeInitialMQEncStates() [19]uint64 {
+	s0 := mqEncPackedStates[0]
+	var states [19]uint64
+	for i := range states {
+		states[i] = s0
+	}
+	states[0] = mqEncPackedStates[4<<1]
+	states[17] = mqEncPackedStates[3<<1]
+	states[18] = mqEncPackedStates[46<<1]
 	return states
 }
 
@@ -165,7 +167,7 @@ func initialMQStates() [19]uint8 {
 // 返回: mqEncoder 算术编码器
 func newMQEncoder() mqEncoder {
 	buf := make([]byte, 1, 256)
-	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: buf}
+	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: mqInitEncStates, data: buf}
 }
 
 // newMQEncoderWithBuf 复用预分配字节缓冲初始化MQ编码器，消除倍增扩容开销
@@ -178,7 +180,7 @@ func newMQEncoderWithBuf(buf []byte) mqEncoder {
 		buf = buf[:1]
 		buf[0] = 0
 	}
-	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: initialMQStates(), data: buf}
+	return mqEncoder{a: 0x8000, ct: 12, ctInit: 12, states: mqInitEncStates, data: buf}
 }
 
 // newMQDecoder 初始化只读反相c与单比较cLimit架构MQ解码器，不覆盖输入末尾字节
@@ -242,55 +244,57 @@ func newMQDecoder(data []byte) (mqDecoder, error) {
 	return d, nil
 }
 
-// encode 在指定上下文中编码一个二值符号，前置无归一化MPS快速路径
+// encode 在指定上下文中编码一个二值符号，使用64位打包状态前置无归一化MPS快速路径
 // 入参: context 上下文索引, value 二值符号
 func (e *mqEncoder) encode(context int, value uint8) {
 	st := e.states[context]
-	t := &mqTransitions[st]
-	a := e.a - t.qe
-	if value == st&1 && a >= 0x8000 {
+	qe := uint32(st >> 48)
+	a := e.a - qe
+	if value == uint8(st&1) && a >= 0x8000 {
 		e.a = a
-		e.c += t.qe
+		e.c += qe
 		return
 	}
-	e.a, e.c = e.encodeSlowReg(context, value, st, t, a, e.c)
+	e.a, e.c = e.encodeSlowReg(context, value, st, a, e.c)
 }
 
 // encodeSlowReg 通过寄存器参数和返回值处理状态转移与批量归一化，减少内存写回
-// 入参: context 上下文索引, value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器
+// 入参: context 上下文索引, value 二值符号, st 当前64位打包状态, a 扣除Qe后的区间长度, c 当前码寄存器
 // 返回: uint32 更新后的区间长度, uint32 更新后的码寄存器
-func (e *mqEncoder) encodeSlowReg(context int, value, st uint8, t *mqTransition, a, c uint32) (uint32, uint32) {
-	nextSt, na, nc, nct := e.encodeSlowStateReg(value, st, t, a, c, uint32(e.ct))
+func (e *mqEncoder) encodeSlowReg(context int, value uint8, st uint64, a, c uint32) (uint32, uint32) {
+	nextSt, na, nc, nct := e.encodeSlowStateReg(value, st, a, c, uint32(e.ct))
 	e.states[context] = nextSt
 	e.ct = uint8(nct)
 	return na, nc
 }
 
-// encodeSlowStateReg 无上下文访存处理MQ编码慢路径状态转移与批量归一化，返回更新后的合并状态与寄存器
-// 入参: value 二值符号, st 当前状态, t 转移表项, a 扣除Qe后的区间长度, c 当前码寄存器, ct 剩余有效位数
-// 返回: uint8 更新后的合并状态, uint32 更新后的区间长度, uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
-func (e *mqEncoder) encodeSlowStateReg(value, st uint8, t *mqTransition, a, c, ct uint32) (uint8, uint32, uint32, uint32) {
-	var nextSt uint8
+// encodeSlowStateReg 无上下文访存处理MQ编码慢路径状态转移与批量归一化，返回更新后的64位打包状态与寄存器
+// 入参: value 二值符号, st 当前64位打包状态, a 扣除Qe后的区间长度, c 当前码寄存器, ct 剩余有效位数
+// 返回: uint64 更新后的64位打包状态, uint32 更新后的区间长度, uint32 更新后的码寄存器, uint32 更新后的剩余有效位数
+func (e *mqEncoder) encodeSlowStateReg(value uint8, st uint64, a, c, ct uint32) (uint64, uint32, uint32, uint32) {
+	qe := uint32(st >> 48)
+	var nextIdx uint8
 	var n uint32
-	if value == st&1 {
-		if a < t.qe {
-			a = t.qe
-			n = uint32(t.qeShift) & 15
+	if value == uint8(st&1) {
+		if a < qe {
+			a = qe
+			n = uint32(st>>24) & 15
 		} else {
-			c += t.qe
+			c += qe
 			n = (2 - (a >> 14)) & 3
 		}
-		nextSt = t.nmps
+		nextIdx = uint8(st >> 8)
 	} else {
-		if a < t.qe {
-			c += t.qe
+		if a < qe {
+			c += qe
 			n = (2 - (a >> 14)) & 3
 		} else {
-			a = t.qe
-			n = uint32(t.qeShift) & 15
+			a = qe
+			n = uint32(st>>24) & 15
 		}
-		nextSt = t.nlps
+		nextIdx = uint8(st >> 16)
 	}
+	nextSt := mqEncPackedStates[nextIdx]
 	if n < ct {
 		return nextSt, a << (n & 15), c << (n & 15), ct - n
 	}
@@ -330,18 +334,19 @@ func (e *mqEncoder) encodeUniformMQReg(value uint8, a, c, ct uint32) (uint32, ui
 	return e.renormEncReg(a, c, ct, n)
 }
 
-// encodeZeroAggBatch 批量编码cx=17的连续全零聚合符号，与逐列标准编码逐比特等价
-// 入参: count 连续零列数量, st17 上下文17状态, t17 上下文17转移表项, a 当前区间长度, c 当前码寄存器, ct 剩余有效位数
-// 返回: uint8 更新后状态, *mqTransition 更新后转移表项, uint32 区间长度, uint32 码寄存器, uint32 剩余有效位数
-func (e *mqEncoder) encodeZeroAggBatch(count int, st17 uint8, t17 *mqTransition, a, c, ct uint32) (uint8, *mqTransition, uint32, uint32, uint32) {
+// encodeZeroAggBatch 使用47项定点倒数表无除法批量编码cx=17的连续全零聚合符号，与逐列标准编码逐比特等价
+// 入参: count 连续零列数量, st17 上下文17的64位打包状态, a 当前区间长度, c 当前码寄存器, ct 剩余有效位数
+// 返回: uint64 更新后的64位打包状态, uint32 区间长度, uint32 码寄存器, uint32 剩余有效位数
+func (e *mqEncoder) encodeZeroAggBatch(count int, st17 uint64, a, c, ct uint32) (uint64, uint32, uint32, uint32) {
 	for count > 0 {
-		qe := t17.qe
+		qe := uint32(st17 >> 48)
 		if st17&1 == 0 {
 			diff := a - 0x8000
 			if diff >= qe {
 				step := 1
 				if qe < 0x1000 {
-					step = min(count, int(diff/qe))
+					inv := mqQeInv[(st17>>1)&63]
+					step = min(count, int((uint64(diff)*uint64(inv))>>31))
 				}
 				delta := uint32(step) * qe
 				a -= delta
@@ -350,11 +355,10 @@ func (e *mqEncoder) encodeZeroAggBatch(count int, st17 uint8, t17 *mqTransition,
 				continue
 			}
 		}
-		st17, a, c, ct = e.encodeSlowStateReg(0, st17, t17, a-qe, c, ct)
-		t17 = &mqTransitions[st17]
+		st17, a, c, ct = e.encodeSlowStateReg(0, st17, a-qe, c, ct)
 		count--
 	}
-	return st17, t17, a, c, ct
+	return st17, a, c, ct
 }
 
 // renormEncReg 以全寄存器参数处理跨字节边界的批量编码归一化与字节输出

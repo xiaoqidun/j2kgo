@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -104,14 +104,16 @@ type tileDecoding struct {
 	blockCache *regionBlockCache
 }
 
-// packetBits 读取数据包头，处理0xFF后的位填充
+// packetBits 使用64位寄存器位缓冲与SWAR探测读取数据包头并处理0xFF位填充
 type packetBits struct {
-	data      []byte
-	stream    *packetByteReader
-	source    io.ByteReader
-	position  int
-	current   byte
-	remaining uint8
+	data     []byte
+	stream   *packetByteReader
+	packed   *packedHeaders
+	source   io.ByteReader
+	position int
+	buf      uint64
+	nbits    uint8
+	lastFF   bool
 }
 
 // packetWriter 按高位优先顺序写入数据包头
@@ -136,12 +138,13 @@ type codestreamWriter struct {
 	markerBuffer  [16]byte
 }
 
-// blockScratch 保存单个工作Goroutine复用的码块缓冲、码字切片与MQ编码输出缓冲
+// blockScratch 保存单个工作Goroutine复用的码块缓冲、码字切片、MQ编码与率失真点缓冲
 type blockScratch struct {
 	block       *codeBlock
 	codewordBuf []byte
 	segmentsBuf []blockSegment
 	mqBuf       []byte
+	ptsBuf      []ratePoint
 }
 
 // blockTask 保存单个待解码码块的平坦任务参数，避免每码块分配闭包
@@ -703,6 +706,11 @@ func releaseBlockScratch(s *blockScratch) {
 	} else {
 		s.mqBuf = s.mqBuf[:0]
 	}
+	if cap(s.ptsBuf) > 1024 {
+		s.ptsBuf = nil
+	} else {
+		s.ptsBuf = s.ptsBuf[:0]
+	}
 	if s.block != nil {
 		if cap(s.block.mag32) != 4096 {
 			s.block = nil
@@ -937,7 +945,7 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 	if bounds.Empty() {
 		return nil
 	}
-	limits, err := d.decodeLimits()
+	limits, err := d.decodeLimits(d.options.Limits)
 	if err != nil {
 		return err
 	}
@@ -951,9 +959,13 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 	if rem := limits.MaxMemoryBytes - tile.memory; rem > 32768 {
 		tile.blockCache = newRegionBlockCache(min(uint64(4<<20), rem/8))
 	}
-	d.heldMemory += tile.memory
+	d.stateMu.Lock()
+	d.inFlightMem += tile.memory
+	d.stateMu.Unlock()
 	defer func() {
-		d.heldMemory -= tile.memory
+		d.stateMu.Lock()
+		d.inFlightMem -= tile.memory
+		d.stateMu.Unlock()
 		if tile.blockCache != nil {
 			tile.blockCache.clear()
 			tile.blockCache = nil
@@ -963,7 +975,7 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 		bottom := y + min(size.Y, bounds.Max.Y-y)
 		for x := bounds.Min.X; x < bounds.Max.X; {
 			right := x + min(size.X, bounds.Max.X-x)
-			available, err := d.decodeLimits()
+			available, err := d.decodeLimits(d.options.Limits)
 			if err != nil {
 				return err
 			}
@@ -979,7 +991,7 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if d.closed {
+			if d.closed || d.decoderMeta == nil {
 				return fmt.Errorf("decoder is closed")
 			}
 			x = right
@@ -1020,10 +1032,12 @@ func (d *Decoder) decodeBlock(ctx context.Context, index int, tile *tileDecoding
 			tile.blockCache.setLimit(0)
 		}
 	}
-	if err := d.reconstructTile(ctx, tile, result, limits); err != nil {
+	pool := d.borrowWaveletPool(d.options.Workers)
+	defer d.returnWaveletPool(pool)
+	if err := d.reconstructTileWorkersReduce(ctx, tile, result, d.options.Reduce, limits, d.options.Workers, pool); err != nil {
 		return nil, err
 	}
-	if err := d.decodeSupportingTiles(ctx, result, limits, index); err != nil {
+	if err := d.decodeSupportingTiles(ctx, result, d.options.Reduce, limits, index, pool); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -1041,35 +1055,65 @@ func (d *Decoder) visitBlock(block *Raster, visit func(*Raster) error) error {
 // bit 读取一个有效数据位
 // 返回: uint8 数据位, error 错误信息
 func (r *packetBits) bit() (uint8, error) {
-	if r.remaining == 0 {
-		stuffed := r.position > 0 && r.current == 255
-		var err error
-		r.current, err = r.readByte()
-		if err != nil {
+	if r.nbits == 0 {
+		if err := r.refill(); err != nil {
 			return 0, err
 		}
-		r.remaining = 8
-		if stuffed {
-			if r.current&128 != 0 {
-				return 0, FormatError("packet header stuffed bit")
-			}
-			r.remaining = 7
-		}
 	}
-	r.remaining--
-	return (r.current >> r.remaining) & 1, nil
+	b := uint8(r.buf >> 63)
+	r.buf <<= 1
+	r.nbits--
+	return b, nil
 }
 
-// readByte 读取下一个包头字节并更新已读长度
+// advance 推进底层连续读取源的游标位置
+// 入参: n 前进字节数
+func (r *packetBits) advance(n int) {
+	if r.stream != nil {
+		r.stream.start += n
+		r.stream.position += int64(n)
+		return
+	}
+	if r.packed != nil {
+		r.packed.current.start += n
+		r.packed.current.position += int64(n)
+		r.packed.remaining -= int64(n)
+		return
+	}
+	r.position += n
+}
+
+// rewind 将未消费的预读整字节精确退回底层读取源
+// 入参: n 退回字节数
+func (r *packetBits) rewind(n int) {
+	if r.stream != nil {
+		r.stream.start -= n
+		r.stream.position -= int64(n)
+		return
+	}
+	if r.packed != nil {
+		r.packed.current.start -= n
+		r.packed.current.position -= int64(n)
+		r.packed.remaining += int64(n)
+		return
+	}
+	r.position -= n
+}
+
+// readByteRaw 从底层源直接读取单个字节
 // 返回: byte 数据字节, error 错误信息
-func (r *packetBits) readByte() (byte, error) {
+func (r *packetBits) readByteRaw() (byte, error) {
 	if r.stream != nil {
 		value, err := r.stream.ReadByte()
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
-		if err == nil {
-			r.position++
+		return value, err
+	}
+	if r.packed != nil {
+		value, err := r.packed.ReadByte()
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
 		}
 		return value, err
 	}
@@ -1077,9 +1121,6 @@ func (r *packetBits) readByte() (byte, error) {
 		value, err := r.source.ReadByte()
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
-		}
-		if err == nil {
-			r.position++
 		}
 		return value, err
 	}
@@ -1091,6 +1132,99 @@ func (r *packetBits) readByte() (byte, error) {
 	return value, nil
 }
 
+// refill 使用64位寄存器与SWAR探测批量装填最多56位，遇0xFF在位填充边界精确停靠
+// 返回: error 错误信息
+func (r *packetBits) refill() error {
+	if r.lastFF {
+		value, err := r.readByteRaw()
+		if err != nil {
+			return err
+		}
+		if value&128 != 0 {
+			return FormatError("packet header stuffed bit")
+		}
+		r.buf |= uint64(value) << (57 - r.nbits)
+		r.nbits += 7
+		r.lastFF = false
+		return nil
+	}
+	var slice []byte
+	if r.stream != nil {
+		if r.stream.start == r.stream.count {
+			if err := r.stream.fill(); err != nil {
+				if err == io.EOF {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+		}
+		slice = r.stream.data[r.stream.start:r.stream.count]
+	} else if r.packed != nil {
+		if r.packed.current.position == r.packed.current.end {
+			return io.ErrUnexpectedEOF
+		}
+		if r.packed.current.start == r.packed.current.count {
+			if err := r.packed.current.fill(); err != nil {
+				if err == io.EOF {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+		}
+		slice = r.packed.current.data[r.packed.current.start:r.packed.current.count]
+	} else if r.source != nil {
+		value, err := r.source.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		r.buf |= uint64(value) << (56 - r.nbits)
+		r.nbits += 8
+		r.lastFF = value == 255
+		return nil
+	} else {
+		if r.position >= len(r.data) {
+			return io.ErrUnexpectedEOF
+		}
+		slice = r.data[r.position:]
+	}
+	if len(slice) >= 8 && r.nbits <= 8 {
+		w := binary.BigEndian.Uint64(slice)
+		inv7 := ^w | 0xff
+		zMask := ^(((inv7 & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f) | inv7 | 0x7f7f7f7f7f7f7f7f)
+		if zMask == 0 {
+			r.buf |= (w &^ 0xff) >> r.nbits
+			r.nbits += 56
+			r.advance(7)
+			return nil
+		}
+		k := (bits.LeadingZeros64(zMask) >> 3) + 1
+		bitsAdd := uint8(k << 3)
+		keepMask := ^uint64(0) << (64 - bitsAdd)
+		r.buf |= (w & keepMask) >> r.nbits
+		r.nbits += bitsAdd
+		r.lastFF = true
+		r.advance(k)
+		return nil
+	}
+	limit := min(len(slice), int((64-r.nbits)>>3))
+	loaded := 0
+	for loaded < limit {
+		v := slice[loaded]
+		r.buf |= uint64(v) << (56 - r.nbits)
+		r.nbits += 8
+		loaded++
+		if v == 255 {
+			r.lastFF = true
+			break
+		}
+	}
+	r.advance(loaded)
+	return nil
+}
+
 // bits 按指定位数读取无符号整数
 // 入参: count 位数
 // 返回: uint64 数值, error 错误信息
@@ -1098,31 +1232,91 @@ func (r *packetBits) bits(count int) (uint64, error) {
 	if count < 0 || count > 64 {
 		return 0, FormatError("packet field width")
 	}
+	if count == 0 {
+		return 0, nil
+	}
+	if count <= int(r.nbits) {
+		v := r.buf >> (64 - uint(count))
+		r.buf <<= uint(count)
+		r.nbits -= uint8(count)
+		return v, nil
+	}
 	var value uint64
-	for range count {
-		bit, err := r.bit()
-		if err != nil {
-			return 0, err
+	rem := count
+	for rem > 0 {
+		if r.nbits == 0 {
+			if err := r.refill(); err != nil {
+				return 0, err
+			}
 		}
-		value = value<<1 | uint64(bit)
+		take := min(rem, int(r.nbits))
+		value = (value << uint(take)) | (r.buf >> (64 - uint(take)))
+		r.buf <<= uint(take)
+		r.nbits -= uint8(take)
+		rem -= take
 	}
 	return value, nil
 }
 
-// align 跳过数据包头的剩余填充位，并读取末尾0xFF后的填充字节
+// readUnaryOnes 读取连续1位直至遇到0位，返回1位个数
+// 入参: ctx 上下文, limit 上限
+// 返回: int 连续1位个数, error 错误信息
+func (r *packetBits) readUnaryOnes(ctx context.Context, limit int) (int, error) {
+	total := 0
+	for {
+		if total&63 == 63 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		if r.nbits == 0 {
+			if err := r.refill(); err != nil {
+				return 0, err
+			}
+		}
+		ones := bits.LeadingZeros64(^r.buf)
+		if ones < int(r.nbits) {
+			if ones > limit-total {
+				return 0, FormatError("packet codeword length overflow")
+			}
+			shift := uint(ones + 1)
+			r.buf <<= shift
+			r.nbits -= uint8(shift)
+			return total + ones, nil
+		}
+		avail := int(r.nbits)
+		if avail > limit-total {
+			return 0, FormatError("packet codeword length overflow")
+		}
+		total += avail
+		r.buf = 0
+		r.nbits = 0
+	}
+}
+
+// align 跳过数据包头的剩余填充位，精确退回未消费整字节并处理末尾0xFF填充字节
 // 返回: error 错误信息
 func (r *packetBits) align() error {
-	if r.position > 0 && r.current == 255 {
-		value, err := r.readByte()
+	unread := int(r.nbits >> 3)
+	if unread > 0 {
+		r.rewind(unread)
+		r.buf = 0
+		r.nbits = 0
+		r.lastFF = false
+		return nil
+	}
+	r.buf = 0
+	r.nbits = 0
+	if r.lastFF {
+		r.lastFF = false
+		value, err := r.readByteRaw()
 		if err != nil {
 			return err
 		}
 		if value&128 != 0 {
 			return FormatError("packet header terminal stuffed bit")
 		}
-		r.current = value
 	}
-	r.remaining = 0
 	return nil
 }
 
@@ -1178,15 +1372,30 @@ func (w *packetWriter) align() {
 // readPassCount 读取当前数据包中码块新增的编码遍数
 // 返回: int 编码遍数, error 错误信息
 func (r *packetBits) readPassCount() (int, error) {
-	for i := 0; i < 2; i++ {
-		value, err := r.bit()
-		if err != nil {
+	if r.nbits == 0 {
+		if err := r.refill(); err != nil {
 			return 0, err
 		}
-		if value == 0 {
-			return i + 1, nil
+	}
+	if int64(r.buf) >= 0 {
+		r.buf <<= 1
+		r.nbits--
+		return 1, nil
+	}
+	r.buf <<= 1
+	r.nbits--
+	if r.nbits == 0 {
+		if err := r.refill(); err != nil {
+			return 0, err
 		}
 	}
+	if int64(r.buf) >= 0 {
+		r.buf <<= 1
+		r.nbits--
+		return 2, nil
+	}
+	r.buf <<= 1
+	r.nbits--
 	value, err := r.bits(2)
 	if err != nil {
 		return 0, err

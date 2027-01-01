@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -280,11 +280,10 @@ func simdPackRGBAU8ToRGBA(dst, r, g, b, a []byte) {
 	packRGBAU8ToRGBAGeneric(dst, r, g, b, a)
 }
 
-// simdCollectSigNegU16 在非SIMD平台回退至纯Go实现
-// 入参: states 条带状态字切片, out 目标打包输出切片
-// 返回: int 收集到的显著样本数
-func simdCollectSigNegU16(states, out []uint16) int {
-	return collectSigNegU16Generic(states, out)
+// simdDeinterleaveRGBA8 在非SIMD平台回退至纯Go实现
+// 入参: rDst 红通道目标行, gDst 绿通道目标行, bDst 蓝通道目标行, aDst 透明通道目标行, src 交错RGBA源行
+func simdDeinterleaveRGBA8(rDst, gDst, bDst, aDst, src []byte) {
+	deinterleaveRGBA8Generic(rDst, gDst, bDst, aDst, src)
 }
 
 // simdICTInverseF64 在非SIMD平台回退至纯Go实现
@@ -341,4 +340,121 @@ func simdWaveletRows53InverseInterleaved4I32(data []int32, stride, w, originX in
 // 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, loBuf 长度不小于4*lowCount的低频临时缓冲
 func simdWaveletRows53Inverse4I32(data []int32, stride, w, originX int, loBuf []int32) {
 	waveletRows53Inverse4Generic(data, stride, w, originX, loBuf)
+}
+
+// simdWaveletRows53Forward4I32 在非SIMD平台回退至纯Go实现
+// 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点, hiBuf 长度不小于4*highCount的高频临时缓冲
+func simdWaveletRows53Forward4I32(data []int32, stride, w, originX int, hiBuf []int32) {
+	waveletRows53Forward4Generic(data, stride, w, originX, hiBuf)
+}
+
+// simdWaveletRow97InverseF64 在非SIMD平台返回false交由标量路径执行
+// 入参: row 分区行切片, scratch 临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97InverseF64(row, scratch []float64, originX int) bool {
+	return false
+}
+
+// simdWaveletRow97ForwardF64 在非SIMD平台返回false交由标量路径执行
+// 入参: row 交错行切片, scratch 临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97ForwardF64(row, scratch []float64, originX int) bool {
+	return false
+}
+
+// simdWaveletRow97InverseF32 在非SIMD平台返回false交由标量路径执行
+// 入参: row 分区行切片, scratch 临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97InverseF32(row, scratch []float32, originX int) bool {
+	return false
+}
+
+// simdLift97ColInvStepF64 在非SIMD平台回退至纯Go实现
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func simdLift97ColInvStepF64(outEven, outOdd, loSrc, hiSrc []float64, state *[4 * 64]float64) {
+	lift97ColInvStepF64Generic(outEven, outOdd, loSrc, hiSrc, state)
+}
+
+// simdLift97ColFwdStepF64 在非SIMD平台回退至纯Go实现
+// 入参: outLo 低频输出行, outHi 高频输出行, oSrc 奇源行, eSrc 偶源行, state 4行状态缓冲
+func simdLift97ColFwdStepF64(outLo, outHi, oSrc, eSrc []float64, state *[4 * 64]float64) {
+	lift97ColFwdStepF64Generic(outLo, outHi, oSrc, eSrc, state)
+}
+
+// simdLift97ColInvStepF32 在非SIMD平台回退至纯Go实现
+// 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
+func simdLift97ColInvStepF32(outEven, outOdd, loSrc, hiSrc []float32, state *[4 * 64]float32) {
+	lift97ColInvStepF32Generic(outEven, outOdd, loSrc, hiSrc, state)
+}
+
+// simdLift97ColInvChunkF64 在非SIMD平台回退至纯Go步进实现
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 低频半缓冲, state 4行状态缓冲, dstOff 起始输出行, hiOff 起始高频行, cols 列数, steps 总步数
+func simdLift97ColInvChunkF64(data []float64, stride int, block []float64, state *[4 * 64]float64, dstOff, hiOff, cols, steps int) {
+	for t := range steps {
+		dRow := dstOff + t*2
+		lift97ColInvStepF64Generic(
+			data[dRow*stride:dRow*stride+cols],
+			data[(dRow+1)*stride:(dRow+1)*stride+cols],
+			block[(2+t)*cols:(3+t)*cols],
+			data[(hiOff+t)*stride:(hiOff+t)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdLift97ColFwdChunkF64 在非SIMD平台回退至纯Go步进实现
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 高频半缓冲, state 4行状态缓冲, srcOff 起始源行, dstLoOff 起始低频输出行, dstHiOff 起始高频输出行, cols 列数, steps 总步数
+func simdLift97ColFwdChunkF64(data []float64, stride int, block []float64, state *[4 * 64]float64, srcOff, dstLoOff, dstHiOff, cols, steps int) {
+	for t := range steps {
+		sRow := srcOff + t*2
+		lift97ColFwdStepF64Generic(
+			data[(dstLoOff+t)*stride:(dstLoOff+t)*stride+cols],
+			block[(dstHiOff+t)*cols:(dstHiOff+t+1)*cols],
+			data[sRow*stride:sRow*stride+cols],
+			data[(sRow+1)*stride:(sRow+1)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdBswapU16 在非SIMD平台回退至纯Go实现
+// 入参: dst 大端输出行, src 小端输入行
+func simdBswapU16(dst, src []byte) {
+	bswapU16Generic(dst, src)
+}
+
+// simdPackRGBU16ToRGBA64Opaque 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func simdPackRGBU16ToRGBA64Opaque(dst, r, g, b []byte) {
+	packRGBU16ToRGBA64OpaqueGeneric(dst, r, g, b)
+}
+
+// simdPackRGBAU16ToRGBA64 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func simdPackRGBAU16ToRGBA64(dst, r, g, b, a []byte) {
+	packRGBAU16ToRGBA64Generic(dst, r, g, b, a)
+}
+
+// simdScale12ToU16BE 在非SIMD平台回退至纯Go实现
+// 入参: dst 大端16位输出行, src 小端12位输入行
+func simdScale12ToU16BE(dst, src []byte) {
+	scale12ToU16BEGeneric(dst, src)
+}
+
+// simdPackRGB12ToRGBA64Opaque 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行
+func simdPackRGB12ToRGBA64Opaque(dst, r, g, b []byte) {
+	packRGB12ToRGBA64OpaqueGeneric(dst, r, g, b)
+}
+
+// simdPackRGBA12ToRGBA64 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA64行字节, r 红通道小端行, g 绿通道小端行, b 蓝通道小端行, a 透明通道小端行
+func simdPackRGBA12ToRGBA64(dst, r, g, b, a []byte) {
+	packRGBA12ToRGBA64Generic(dst, r, g, b, a)
+}
+
+// simdICCMatrix3x3F64 在非SIMD平台回退至纯Go实现
+// 入参: dstR R输出, dstG G输出, dstB B输出, srcR R输入, srcG G输入, srcB B输入, mat 行优先3x3矩阵
+func simdICCMatrix3x3F64(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[9]float64) {
+	iccMatrix3x3F64Generic(dstR, dstG, dstB, srcR, srcG, srcB, mat)
 }
