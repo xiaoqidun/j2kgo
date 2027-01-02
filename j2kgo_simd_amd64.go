@@ -288,6 +288,21 @@ func storeStripeI32U32ColAVX2(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *int32
 //go:noescape
 func dequantStripeF64U32ColAVX2(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float64, n int, commonHalf, scale float64)
 
+// dequantStripeF32U32ColSPPAVX2 使用AVX2按colVisMask双中点选择反量化SPP截断条带并转置写入4行float32
+//
+//go:noescape
+func dequantStripeF32U32ColSPPAVX2(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float32, n int, visHalf, unvisHalf, scale float64)
+
+// storeStripeI32U32ColSPPAVX2 使用AVX2按colVisMask双中点选择将SPP截断条带无损幅度转置写入4行int32
+//
+//go:noescape
+func storeStripeI32U32ColSPPAVX2(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *int32, n int, visMid, unvisMid uint32)
+
+// dequantStripeF64U32ColSPPAVX2 使用AVX2按colVisMask双中点选择反量化SPP截断条带并转置写入4行float64
+//
+//go:noescape
+func dequantStripeF64U32ColSPPAVX2(cols, mag32 *uint32, dst0, dst1, dst2, dst3 *float64, n int, visHalf, unvisHalf, scale float64)
+
 // lift53HorizInterleaved4RowsI32AVX2 使用AVX2对4行交错int32样本执行4对对齐的水平5/3融合逆变换
 //
 //go:noescape
@@ -342,6 +357,51 @@ func lift97ColInvStepF32AVX2(outEven, outOdd, loSrc, hiSrc, state *float32, cols
 //
 //go:noescape
 func lift97ColInvChunkF64AVX2(outBase, loBase, hiBase, state *float64, dataStrideBytes, loStrideBytes, cols, steps int)
+
+// lift97ColInvChunkF32AVX2 使用AVX2双路16列寄存器常驻状态批量执行float32 9/7垂直逆变换多步融合提升
+//
+//go:noescape
+func lift97ColInvChunkF32AVX2(outBase, loBase, hiBase, state *float32, dataStrideBytes, loStrideBytes, cols, steps int)
+
+// ictForwardF32AVX2 使用AVX2处理8对齐长度的float32不可逆分量正变换
+//
+//go:noescape
+func ictForwardF32AVX2(rp, gp, bp *float32, n int)
+
+// lift97HorizForward1RowF32AVX2 使用AVX2单趟8对对齐融合执行单行交错float32水平9/7正变换并缩放分区输出
+//
+//go:noescape
+func lift97HorizForward1RowF32AVX2(dstLo, dstHi, src, state *float32, count int)
+
+// lift97ColFwdChunkF32AVX2 使用AVX2双路16列寄存器常驻状态批量执行float32 9/7垂直正变换多步融合提升
+//
+//go:noescape
+func lift97ColFwdChunkF32AVX2(outLoBase, outHiBase, srcBase, state *float32, dataStrideBytes, hiStrideBytes, cols, steps int)
+
+// loadEncodeStripeI32AVX2 使用AVX2将4列对齐的4行int32无损系数转置写入条带列优先幅度与符号列状态
+//
+//go:noescape
+func loadEncodeStripeI32AVX2(r0, r1, r2, r3 *int32, sCols, mStripe *uint32, n int, limit32 int32, needRates int, res *loadStripeResult) bool
+
+// loadEncodeStripeF32AVX2 使用AVX2将4列对齐的4行float32子带系数量化并转置写入条带列优先幅度与符号列状态
+//
+//go:noescape
+func loadEncodeStripeF32AVX2(r0, r1, r2, r3 *float32, sCols, mStripe *uint32, n int, invScale, limitF float32, needRates int, res *loadStripeResult) bool
+
+// loadEncodeStripeF64AVX2 使用AVX2将4列对齐的4行float64子带系数精确除法量化并转置写入条带列优先幅度与符号列状态
+//
+//go:noescape
+func loadEncodeStripeF64AVX2(r0, r1, r2, r3 *float64, sCols, mStripe *uint32, n int, scale, limitF float64, needRates int, res *loadStripeResult) bool
+
+// quantizeSRGBChunk255AVX2 使用AVX2无分支执行4像素对齐的8位不透明sRGB零误差批量量化
+//
+//go:noescape
+func quantizeSRGBChunk255AVX2(dst *byte, rp, gp, bp *float64, base *uint8, edge *float64, n int)
+
+// lift97ColInvChunkF32RollingAVX2 使用AVX2双路16列寄存器常驻状态批量执行滚动窗口float32 9/7垂直逆变换
+//
+//go:noescape
+func lift97ColInvChunkF32RollingAVX2(outBase, loBase, hiBase, state *float32, outStrideBytes, waveStrideBytes, cols, steps int)
 
 // lift97ColFwdChunkF64AVX2 使用AVX2双路8列寄存器常驻状态批量执行float64 9/7垂直正变换多步融合提升与缩放
 //
@@ -1585,6 +1645,26 @@ func simdICTForwardF64(r, g, b []float64) {
 	}
 }
 
+// simdICTForwardF32 优先通过AVX2执行float32不可逆分量正变换，不足8元素部分回退纯Go
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdICTForwardF32(r, g, b []float32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	if simdHasAVX2 && n >= 8 {
+		n8 := n &^ 7
+		ictForwardF32AVX2(&r[0], &g[0], &b[0], n8)
+		if n8 < n {
+			ictForwardF32Generic(r[n8:], g[n8:], b[n8:])
+		}
+		return
+	}
+	ictForwardF32Generic(r, g, b)
+}
+
 // simdRCTInverseI64 优先通过AVX2执行int64可逆分量逆变换并校验算术范围，不足4元素部分回退纯Go
 // 入参: y 亮度/红输出平面, cb 蓝差/绿输出平面, cr 红差/蓝输出平面
 // 返回: bool 输入是否全部在合法算术范围内
@@ -1698,6 +1778,75 @@ func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []f
 		return
 	}
 	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
+}
+
+// simdDequantStripeF32U32ColSPP 优先通过AVX2按colVisMask双中点选择反量化SPP截断条带写回float32
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func simdDequantStripeF32U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, visHalf, unvisHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		dequantStripeF32U32ColSPPAVX2(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n4, visHalf, unvisHalf, scale)
+		if n4 < n {
+			dequantStripeF32U32ColSPPGeneric(cols[n4:], mag32[n4*4:], dst0[n4:], dst1[n4:], dst2[n4:], dst3[n4:], visHalf, unvisHalf, scale)
+		}
+		return
+	}
+	dequantStripeF32U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visHalf, unvisHalf, scale)
+}
+
+// simdStoreStripeI32U32ColSPP 优先通过AVX2按colVisMask双中点选择将SPP截断条带无损幅度写回int32
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visMid 末遍已访问中点位掩码, unvisMid 末遍未访问中点位掩码
+func simdStoreStripeI32U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, visMid, unvisMid uint32) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		storeStripeI32U32ColSPPAVX2(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n4, visMid, unvisMid)
+		if n4 < n {
+			storeStripeI32U32ColSPPGeneric(cols[n4:], mag32[n4*4:], dst0[n4:], dst1[n4:], dst2[n4:], dst3[n4:], visMid, unvisMid)
+		}
+		return
+	}
+	storeStripeI32U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visMid, unvisMid)
+}
+
+// simdDequantStripeF64U32ColSPP 优先通过AVX2按colVisMask双中点选择反量化SPP截断条带写回float64
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func simdDequantStripeF64U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, visHalf, unvisHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	if simdHasAVX2 && n >= 2 {
+		n2 := n &^ 1
+		dequantStripeF64U32ColSPPAVX2(&cols[0], &mag32[0], &dst0[0], &dst1[0], &dst2[0], &dst3[0], n2, visHalf, unvisHalf, scale)
+		if n2 < n {
+			dequantStripeF64U32ColSPPGeneric(cols[n2:], mag32[n2*4:], dst0[n2:], dst1[n2:], dst2[n2:], dst3[n2:], visHalf, unvisHalf, scale)
+		}
+		return
+	}
+	dequantStripeF64U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visHalf, unvisHalf, scale)
 }
 
 // simdWaveletRows53InverseInterleaved4I32 优先通过AVX2四行转置核原地执行交错int32水平5/3逆小波变换
@@ -2142,6 +2291,50 @@ func simdLift97ColInvStepF32(outEven, outOdd, loSrc, hiSrc []float32, state *[4 
 	lift97ColInvStepF32Generic(outEven, outOdd, loSrc, hiSrc, state)
 }
 
+// simdLift97ColInvChunkF32 优先通过AVX2双路16列寄存器常驻核单次调用执行整条带float32 9/7垂直逆变换
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 低频半缓冲, state 4行状态缓冲, dstOff 起始输出行, hiOff 起始高频行, cols 列数, steps 总步数
+func simdLift97ColInvChunkF32(data []float32, stride int, block []float32, state *[4 * 64]float32, dstOff, hiOff, cols, steps int) {
+	if steps <= 0 || cols <= 0 {
+		return
+	}
+	if simdHasAVX2 && cols >= 8 {
+		cols8 := cols &^ 7
+		lift97ColInvChunkF32AVX2(&data[dstOff*stride], &block[2*cols], &data[hiOff*stride], &state[0], stride*4, cols*4, cols8, steps)
+		if cols8 < cols {
+			for t := range steps {
+				r := dstOff + t*2
+				outEven := data[r*stride : r*stride+cols]
+				outOdd := data[(r+1)*stride : (r+1)*stride+cols]
+				loRow := block[(2+t)*cols : (3+t)*cols]
+				hiRow := data[(hiOff+t)*stride : (hiOff+t)*stride+cols]
+				for i := cols8; i < cols; i++ {
+					l0 := loRow[i] * liftScale32
+					h0 := hiRow[i] * invLiftScale32
+					prevH0, prevE1, prevO1, prevE2 := state[i], state[64+i], state[128+i], state[192+i]
+					e1 := l0 + float32((-liftDelta32)*(prevH0+h0))
+					o1 := prevH0 + float32((-liftGamma32)*(prevE1+e1))
+					e2 := prevE1 + float32((-liftBeta32)*(prevO1+o1))
+					o2 := prevO1 + float32((-liftAlpha32)*(prevE2+e2))
+					outEven[i] = prevE2
+					outOdd[i] = o2
+					state[i], state[64+i], state[128+i], state[192+i] = h0, e1, o1, e2
+				}
+			}
+		}
+		return
+	}
+	for t := range steps {
+		dRow := dstOff + t*2
+		simdLift97ColInvStepF32(
+			data[dRow*stride:dRow*stride+cols],
+			data[(dRow+1)*stride:(dRow+1)*stride+cols],
+			block[(2+t)*cols:(3+t)*cols],
+			data[(hiOff+t)*stride:(hiOff+t)*stride+cols],
+			state,
+		)
+	}
+}
+
 // simdLift97ColInvChunkF64 优先通过AVX2双路8列寄存器常驻核按16对行分块执行float64 9/7垂直逆变换
 // 入参: data 主平面列条带起点, stride 主平面行跨度, block 低频半缓冲, state 4行状态缓冲, dstOff 起始输出行, hiOff 起始高频行, cols 列数, steps 总步数
 func simdLift97ColInvChunkF64(data []float64, stride int, block []float64, state *[4 * 64]float64, dstOff, hiOff, cols, steps int) {
@@ -2415,5 +2608,278 @@ func simdICCMatrix3x3F64(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[9]f
 	}
 	if i < n {
 		iccMatrix3x3F64Generic(dstR[i:], dstG[i:], dstB[i:], srcR[i:], srcG[i:], srcB[i:], mat)
+	}
+}
+
+// simdWaveletRow97ForwardF32 优先通过AVX2单趟8对融合核原地执行交错float32水平9/7正小波变换并分区写回
+// 入参: row 交错行切片, scratch 长度不小于len(row)的临时缓冲, originX 横轴起点
+// 返回: bool 是否已由SIMD融合核处理
+func simdWaveletRow97ForwardF32(row, scratch []float32, originX int) bool {
+	w := len(row)
+	if !simdHasAVX2 || w < 20 {
+		return false
+	}
+	even := originX & 1
+	lowCount := (w + 1 - even) / 2
+	highCount := w - lowCount
+	hiScratch := scratch[:highCount]
+	var state [4]float32
+	var mainPairs, srcOff, dstLoOff, dstHiOff int
+	if even == 0 {
+		e0, o0, e1, o1, e2 := row[0], row[1], row[2], row[3], row[4]
+		o10 := o0 + float32(liftAlpha32*(e0+e1))
+		o11 := o1 + float32(liftAlpha32*(e1+e2))
+		e10 := e0 + float32(liftBeta32*(o10+o10))
+		e11 := e1 + float32(liftBeta32*(o10+o11))
+		o20 := o10 + float32(liftGamma32*(e10+e11))
+		e20 := e10 + float32(liftDelta32*(o20+o20))
+		row[0] = e20 * invLiftScale32
+		state = [4]float32{e2, o11, e11, o20}
+		mainPairs = lowCount - 3
+		srcOff = 5
+		dstLoOff = 1
+		dstHiOff = 0
+	} else {
+		o0, e0, o1, e1 := row[0], row[1], row[2], row[3]
+		o10 := o0 + float32(liftAlpha32*(e0+e0))
+		o11 := o1 + float32(liftAlpha32*(e0+e1))
+		e10 := e0 + float32(liftBeta32*(o10+o11))
+		o20 := o10 + float32(liftGamma32*(e10+e10))
+		state = [4]float32{e1, o11, e10, o20}
+		mainPairs = lowCount - 2
+		srcOff = 4
+		dstLoOff = 0
+		dstHiOff = 0
+	}
+	vecPairs := mainPairs &^ 7
+	if vecPairs > 0 {
+		lift97HorizForward1RowF32AVX2(&row[dstLoOff], &hiScratch[dstHiOff], &row[srcOff], &state[0], vecPairs)
+	}
+	waveletRow97ForwardF32Tail(row, hiScratch, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, vecPairs, &state)
+	return true
+}
+
+// simdLift97ColFwdChunkF32 优先通过AVX2双路16列寄存器常驻核单次调用执行整条带float32 9/7垂直正变换
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 高频半缓冲, state 4行状态缓冲, srcOff 起始源行, dstLoOff 起始低频输出行, dstHiOff 起始高频输出行, cols 列数, steps 总步数
+func simdLift97ColFwdChunkF32(data []float32, stride int, block []float32, state *[4 * 64]float32, srcOff, dstLoOff, dstHiOff, cols, steps int) {
+	if steps <= 0 || cols <= 0 {
+		return
+	}
+	if simdHasAVX2 && cols >= 8 {
+		cols8 := cols &^ 7
+		lift97ColFwdChunkF32AVX2(&data[dstLoOff*stride], &block[dstHiOff*cols], &data[srcOff*stride], &state[0], stride*4, cols*4, cols8, steps)
+		if cols8 < cols {
+			for t := range steps {
+				sr := srcOff + t*2
+				outLo := data[(dstLoOff+t)*stride : (dstLoOff+t)*stride+cols]
+				outHi := block[(dstHiOff+t)*cols : (dstHiOff+t+1)*cols]
+				oRow := data[sr*stride : sr*stride+cols]
+				eRow := data[(sr+1)*stride : (sr+1)*stride+cols]
+				for i := cols8; i < cols; i++ {
+					prevE0, prevO1, prevE1, prevO2 := state[i], state[64+i], state[128+i], state[192+i]
+					eIn := eRow[i]
+					o1 := oRow[i] + float32(liftAlpha32*(prevE0+eIn))
+					e1 := prevE0 + float32(liftBeta32*(prevO1+o1))
+					o2 := prevO1 + float32(liftGamma32*(prevE1+e1))
+					e2 := prevE1 + float32(liftDelta32*(prevO2+o2))
+					outLo[i] = e2 * invLiftScale32
+					outHi[i] = prevO2 * liftScale32
+					state[i], state[64+i], state[128+i], state[192+i] = eIn, o1, e1, o2
+				}
+			}
+		}
+		return
+	}
+	for t := range steps {
+		sRow := srcOff + t*2
+		lift97ColFwdStepF32Generic(
+			data[(dstLoOff+t)*stride:(dstLoOff+t)*stride+cols],
+			block[(dstHiOff+t)*cols:(dstHiOff+t+1)*cols],
+			data[sRow*stride:sRow*stride+cols],
+			data[(sRow+1)*stride:(sRow+1)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdLoadEncodeStripeI32 优先通过AVX2将4行int32无损系数转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, limit32 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeI32(r0, r1, r2, r3 []int32, sCols, mStripe []uint32, limit32 int32, needRates bool) (uint32, float64, bool, bool) {
+	n := len(sCols)
+	if n == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	_ = r3[n-1]
+	_ = mStripe[(n<<2)-1]
+	if simdHasAVX2 && n >= 4 && limit32 > 0 {
+		n4 := n &^ 3
+		nr := 0
+		if needRates {
+			nr = 1
+		}
+		var res loadStripeResult
+		if !loadEncodeStripeI32AVX2(&r0[0], &r1[0], &r2[0], &r3[0], &sCols[0], &mStripe[0], n4, limit32, nr, &res) {
+			return 0, 0, false, false
+		}
+		orMag, initBase, wroteNeg := res.orMag, res.initBase, res.negOr != 0
+		if n4 < n {
+			tOr, tInit, tNeg, ok := loadEncodeStripeI32Generic(r0[n4:], r1[n4:], r2[n4:], r3[n4:], sCols[n4:], mStripe[n4<<2:], limit32, needRates)
+			if !ok {
+				return 0, 0, false, false
+			}
+			orMag |= tOr
+			initBase += tInit
+			wroteNeg = wroteNeg || tNeg
+		}
+		return orMag, initBase, wroteNeg, true
+	}
+	return loadEncodeStripeI32Generic(r0, r1, r2, r3, sCols, mStripe, limit32, needRates)
+}
+
+// simdLoadEncodeStripeF32 优先通过AVX2将4行float32子带系数量化并转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, invScale 量化步长倒数, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeF32(r0, r1, r2, r3 []float32, sCols, mStripe []uint32, invScale, limitF float32, needRates bool) (uint32, float64, bool, bool) {
+	n := len(sCols)
+	if n == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	_ = r3[n-1]
+	_ = mStripe[(n<<2)-1]
+	if simdHasAVX2 && n >= 4 && limitF > 0 {
+		n4 := n &^ 3
+		nr := 0
+		if needRates {
+			nr = 1
+		}
+		var res loadStripeResult
+		if !loadEncodeStripeF32AVX2(&r0[0], &r1[0], &r2[0], &r3[0], &sCols[0], &mStripe[0], n4, invScale, limitF, nr, &res) {
+			return 0, 0, false, false
+		}
+		orMag, initBase, wroteNeg := res.orMag, res.initBase, res.negOr != 0
+		if n4 < n {
+			tOr, tInit, tNeg, ok := loadEncodeStripeF32Generic(r0[n4:], r1[n4:], r2[n4:], r3[n4:], sCols[n4:], mStripe[n4<<2:], invScale, limitF, needRates)
+			if !ok {
+				return 0, 0, false, false
+			}
+			orMag |= tOr
+			initBase += tInit
+			wroteNeg = wroteNeg || tNeg
+		}
+		return orMag, initBase, wroteNeg, true
+	}
+	return loadEncodeStripeF32Generic(r0, r1, r2, r3, sCols, mStripe, invScale, limitF, needRates)
+}
+
+// simdLoadEncodeStripeF64 优先通过AVX2将4行float64子带系数精确除法量化并转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, scale 量化步长, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeF64(r0, r1, r2, r3 []float64, sCols, mStripe []uint32, scale, limitF float64, needRates bool) (uint32, float64, bool, bool) {
+	n := len(sCols)
+	if n == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	_ = r3[n-1]
+	_ = mStripe[(n<<2)-1]
+	if simdHasAVX2 && n >= 4 && scale > 0 && limitF > 0 {
+		n4 := n &^ 3
+		nr := 0
+		if needRates {
+			nr = 1
+		}
+		var res loadStripeResult
+		if !loadEncodeStripeF64AVX2(&r0[0], &r1[0], &r2[0], &r3[0], &sCols[0], &mStripe[0], n4, scale, limitF, nr, &res) {
+			return 0, 0, false, false
+		}
+		orMag, initBase, wroteNeg := res.orMag, res.initBase, res.negOr != 0
+		if n4 < n {
+			tOr, tInit, tNeg, ok := loadEncodeStripeF64Generic(r0[n4:], r1[n4:], r2[n4:], r3[n4:], sCols[n4:], mStripe[n4<<2:], scale, limitF, needRates)
+			if !ok {
+				return 0, 0, false, false
+			}
+			orMag |= tOr
+			initBase += tInit
+			wroteNeg = wroteNeg || tNeg
+		}
+		return orMag, initBase, wroteNeg, true
+	}
+	return loadEncodeStripeF64Generic(r0, r1, r2, r3, sCols, mStripe, scale, limitF, needRates)
+}
+
+// simdQuantizeSRGBChunk255 优先通过AVX2零分支核将线性sRGB浮点块批量精确量化为不透明RGBA像素
+// 入参: dst 目标RGBA行字节, r R线性强度块, g G线性强度块, b B线性强度块
+func simdQuantizeSRGBChunk255(dst []byte, r, g, b []float64) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	if simdHasAVX2 && n >= 4 {
+		n4 := n &^ 3
+		quantizeSRGBChunk255AVX2(&dst[0], &r[0], &g[0], &b[0], &srgb8Tables.base[0], &srgb8Tables.edge[0], n4)
+		if n4 < n {
+			quantizeSRGBChunk255Generic(dst[n4*4:], r[n4:], g[n4:], b[n4:])
+		}
+		return
+	}
+	quantizeSRGBChunk255Generic(dst, r, g, b)
+}
+
+// simdLift97ColInvChunkF32Rolling 优先通过AVX2双路16列寄存器常驻核单次调用执行滚动窗口float32 9/7垂直逆变换
+// 入参: out 连续L1输出块, outStride 输出行跨度, loBase 低频波次输入起点, hiBase 高频波次输入起点, waveStride 波次输入行跨度, state 4行状态缓冲, cols 列数（不大于64）, steps 总步数
+func simdLift97ColInvChunkF32Rolling(out []float32, outStride int, loBase, hiBase []float32, waveStride int, state *[4 * 64]float32, cols, steps int) {
+	if steps <= 0 || cols <= 0 {
+		return
+	}
+	_ = out[(steps*2-1)*outStride+cols-1]
+	_ = loBase[(steps-1)*waveStride+cols-1]
+	_ = hiBase[(steps-1)*waveStride+cols-1]
+	if simdHasAVX2 && cols >= 8 {
+		cols8 := cols &^ 7
+		lift97ColInvChunkF32RollingAVX2(&out[0], &loBase[0], &hiBase[0], &state[0], outStride*4, waveStride*4, cols8, steps)
+		if cols8 < cols {
+			for t := range steps {
+				r := t * 2
+				outEven := out[r*outStride : r*outStride+cols]
+				outOdd := out[(r+1)*outStride : (r+1)*outStride+cols]
+				loRow := loBase[t*waveStride : t*waveStride+cols]
+				hiRow := hiBase[t*waveStride : t*waveStride+cols]
+				for i := cols8; i < cols; i++ {
+					l0 := loRow[i] * liftScale32
+					h0 := hiRow[i] * invLiftScale32
+					prevH0, prevE1, prevO1, prevE2 := state[i], state[64+i], state[128+i], state[192+i]
+					e1 := l0 + float32((-liftDelta32)*(prevH0+h0))
+					o1 := prevH0 + float32((-liftGamma32)*(prevE1+e1))
+					e2 := prevE1 + float32((-liftBeta32)*(prevO1+o1))
+					o2 := prevO1 + float32((-liftAlpha32)*(prevE2+e2))
+					outEven[i] = prevE2
+					outOdd[i] = o2
+					state[i], state[64+i], state[128+i], state[192+i] = h0, e1, o1, e2
+				}
+			}
+		}
+		return
+	}
+	for t := range steps {
+		r := t * 2
+		lift97ColInvStepF32Generic(
+			out[r*outStride:r*outStride+cols],
+			out[(r+1)*outStride:(r+1)*outStride+cols],
+			loBase[t*waveStride:t*waveStride+cols],
+			hiBase[t*waveStride:t*waveStride+cols],
+			state,
+		)
 	}
 }

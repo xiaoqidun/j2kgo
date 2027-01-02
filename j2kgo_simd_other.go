@@ -330,6 +330,24 @@ func simdDequantStripeF64U32Col(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []f
 	dequantStripeF64U32ColGeneric(cols, mag32, dst0, dst1, dst2, dst3, commonHalf, scale)
 }
 
+// simdDequantStripeF32U32ColSPP 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func simdDequantStripeF32U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, visHalf, unvisHalf, scale float64) {
+	dequantStripeF32U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visHalf, unvisHalf, scale)
+}
+
+// simdStoreStripeI32U32ColSPP 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visMid 末遍已访问中点位掩码, unvisMid 末遍未访问中点位掩码
+func simdStoreStripeI32U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, visMid, unvisMid uint32) {
+	storeStripeI32U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visMid, unvisMid)
+}
+
+// simdDequantStripeF64U32ColSPP 在非SIMD平台回退至纯Go实现
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func simdDequantStripeF64U32ColSPP(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, visHalf, unvisHalf, scale float64) {
+	dequantStripeF64U32ColSPPGeneric(cols, mag32, dst0, dst1, dst2, dst3, visHalf, unvisHalf, scale)
+}
+
 // simdWaveletRows53InverseInterleaved4I32 在非SIMD平台回退至纯Go实现
 // 入参: data 连续4行起点, stride 行跨度, w 有效宽度, originX 横轴起点
 func simdWaveletRows53InverseInterleaved4I32(data []int32, stride, w, originX int) {
@@ -385,6 +403,21 @@ func simdLift97ColFwdStepF64(outLo, outHi, oSrc, eSrc []float64, state *[4 * 64]
 // 入参: outEven 偶输出行, outOdd 奇输出行, loSrc 未缩放低频源行, hiSrc 未缩放高频源行, state 4行状态缓冲
 func simdLift97ColInvStepF32(outEven, outOdd, loSrc, hiSrc []float32, state *[4 * 64]float32) {
 	lift97ColInvStepF32Generic(outEven, outOdd, loSrc, hiSrc, state)
+}
+
+// simdLift97ColInvChunkF32 在非SIMD平台回退至纯Go步进实现
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 低频半缓冲, state 4行状态缓冲, dstOff 起始输出行, hiOff 起始高频行, cols 列数, steps 总步数
+func simdLift97ColInvChunkF32(data []float32, stride int, block []float32, state *[4 * 64]float32, dstOff, hiOff, cols, steps int) {
+	for t := range steps {
+		dRow := dstOff + t*2
+		lift97ColInvStepF32Generic(
+			data[dRow*stride:dRow*stride+cols],
+			data[(dRow+1)*stride:(dRow+1)*stride+cols],
+			block[(2+t)*cols:(3+t)*cols],
+			data[(hiOff+t)*stride:(hiOff+t)*stride+cols],
+			state,
+		)
+	}
 }
 
 // simdLift97ColInvChunkF64 在非SIMD平台回退至纯Go步进实现
@@ -457,4 +490,74 @@ func simdPackRGBA12ToRGBA64(dst, r, g, b, a []byte) {
 // 入参: dstR R输出, dstG G输出, dstB B输出, srcR R输入, srcG G输入, srcB B输入, mat 行优先3x3矩阵
 func simdICCMatrix3x3F64(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[9]float64) {
 	iccMatrix3x3F64Generic(dstR, dstG, dstB, srcR, srcG, srcB, mat)
+}
+
+// simdICTForwardF32 在非SIMD平台回退至纯Go实现
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func simdICTForwardF32(r, g, b []float32) {
+	ictForwardF32Generic(r, g, b)
+}
+
+// simdWaveletRow97ForwardF32 在非SIMD平台直接返回false以走纯Go路径
+// 入参: row 交错行切片, scratch 临时缓冲, originX 横轴起点
+// 返回: bool 恒为false
+func simdWaveletRow97ForwardF32(row, scratch []float32, originX int) bool {
+	return false
+}
+
+// simdLift97ColFwdChunkF32 在非SIMD平台回退至纯Go步进实现
+// 入参: data 主平面列条带起点, stride 主平面行跨度, block 高频半缓冲, state 4行状态缓冲, srcOff 起始源行, dstLoOff 起始低频输出行, dstHiOff 起始高频输出行, cols 列数, steps 总步数
+func simdLift97ColFwdChunkF32(data []float32, stride int, block []float32, state *[4 * 64]float32, srcOff, dstLoOff, dstHiOff, cols, steps int) {
+	for t := range steps {
+		sRow := srcOff + t*2
+		lift97ColFwdStepF32Generic(
+			data[(dstLoOff+t)*stride:(dstLoOff+t)*stride+cols],
+			block[(dstHiOff+t)*cols:(dstHiOff+t+1)*cols],
+			data[sRow*stride:sRow*stride+cols],
+			data[(sRow+1)*stride:(sRow+1)*stride+cols],
+			state,
+		)
+	}
+}
+
+// simdLoadEncodeStripeI32 在非SIMD平台回退至纯Go实现
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, limit32 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeI32(r0, r1, r2, r3 []int32, sCols, mStripe []uint32, limit32 int32, needRates bool) (uint32, float64, bool, bool) {
+	return loadEncodeStripeI32Generic(r0, r1, r2, r3, sCols, mStripe, limit32, needRates)
+}
+
+// simdLoadEncodeStripeF32 在非SIMD平台回退至纯Go实现
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, invScale 量化步长倒数, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeF32(r0, r1, r2, r3 []float32, sCols, mStripe []uint32, invScale, limitF float32, needRates bool) (uint32, float64, bool, bool) {
+	return loadEncodeStripeF32Generic(r0, r1, r2, r3, sCols, mStripe, invScale, limitF, needRates)
+}
+
+// simdLoadEncodeStripeF64 在非SIMD平台回退至纯Go实现
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, scale 量化步长, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func simdLoadEncodeStripeF64(r0, r1, r2, r3 []float64, sCols, mStripe []uint32, scale, limitF float64, needRates bool) (uint32, float64, bool, bool) {
+	return loadEncodeStripeF64Generic(r0, r1, r2, r3, sCols, mStripe, scale, limitF, needRates)
+}
+
+// simdQuantizeSRGBChunk255 在非SIMD平台回退至纯Go实现
+// 入参: dst 目标RGBA行字节, r R线性强度块, g G线性强度块, b B线性强度块
+func simdQuantizeSRGBChunk255(dst []byte, r, g, b []float64) {
+	quantizeSRGBChunk255Generic(dst, r, g, b)
+}
+
+// simdLift97ColInvChunkF32Rolling 在非SIMD平台回退至纯Go步进实现
+// 入参: out 连续L1输出块, outStride 输出行跨度, loBase 低频波次输入起点, hiBase 高频波次输入起点, waveStride 波次输入行跨度, state 4行状态缓冲, cols 列数, steps 总步数
+func simdLift97ColInvChunkF32Rolling(out []float32, outStride int, loBase, hiBase []float32, waveStride int, state *[4 * 64]float32, cols, steps int) {
+	for t := range steps {
+		r := t * 2
+		lift97ColInvStepF32Generic(
+			out[r*outStride:r*outStride+cols],
+			out[(r+1)*outStride:(r+1)*outStride+cols],
+			loBase[t*waveStride:t*waveStride+cols],
+			hiBase[t*waveStride:t*waveStride+cols],
+			state,
+		)
+	}
 }

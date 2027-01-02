@@ -31,7 +31,6 @@ type windowBlockTask struct {
 	comp         uint16
 	precision    int
 	scale        float64
-	memory       uint64
 	cacheable    bool
 }
 
@@ -71,14 +70,14 @@ func selectRegionBlocks(layout *componentLayout, region image.Rectangle, reduce 
 }
 
 // reconstructRegion 只重建目标区域及小波提升所需的邻域，复用分桶池、小波工作池与低频码块缓存
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 精度, use32 是否使用32位样本缓冲, region 区域, limits 资源限制, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 精度, use32 是否使用32位样本缓冲, region 区域, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
 // 返回: tileSamples 区域样本, error 错误信息
-func reconstructRegion(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, use32 bool, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) (tileSamples, error) {
+func reconstructRegion(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, use32 bool, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) (tileSamples, error) {
 	if err := ctx.Err(); err != nil {
 		return tileSamples{}, err
 	}
 	result := tileSamples{bounds: region.Intersect(layout.bounds)}
-	if precision < 1 || precision > 38 || (layout.coding.reversible && quant.kind != 0) {
+	if precision < 1 || precision > 62 || (layout.coding.reversible && quant.kind != 0) {
 		return tileSamples{}, FormatError("component precision or quantization")
 	}
 	if result.bounds.Empty() {
@@ -87,14 +86,14 @@ func reconstructRegion(ctx context.Context, source *inputSource, layout *compone
 	var err error
 	if layout.coding.reversible {
 		if use32 {
-			result.int32s, err = reconstructWindow53[int32](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, pool, blockCache)
+			result.int32s, err = reconstructWindow53[int32](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, workers, pool, blockCache)
 		} else {
-			result.integers, err = reconstructWindow53[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, pool, blockCache)
+			result.integers, err = reconstructWindow53[int64](ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, workers, pool, blockCache)
 		}
 	} else if use32 {
-		result.float32s, err = reconstructWindow97F32(ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, pool, blockCache)
+		result.float32s, err = reconstructWindow97F32(ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, workers, pool, blockCache)
 	} else {
-		result.floats, err = reconstructWindow97(ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, limits.normalized(), workers, pool, blockCache)
+		result.floats, err = reconstructWindow97(ctx, source, layout, quant, precision, layout.coding.levels, result.bounds, workers, pool, blockCache)
 	}
 	if err != nil {
 		return tileSamples{}, err
@@ -104,9 +103,9 @@ func reconstructRegion(ctx context.Context, source *inputSource, layout *compone
 }
 
 // reconstructRegionsMulti 合并同构多分量区域窗口重建，统一同级码块解码与小波逆变换并发队列
-// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 是否使用32位样本缓冲, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 是否使用32位样本缓冲, region 目标区域, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
 // 返回: [4]tileSamples 各分量区域样本, error 错误信息
-func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 bool, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4]tileSamples, error) {
+func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 bool, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4]tileSamples, error) {
 	var results [4]tileSamples
 	if err := ctx.Err(); err != nil {
 		return results, err
@@ -117,7 +116,7 @@ func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts [
 	}
 	bounds := region.Intersect(layouts[0].bounds)
 	for c := range numComps {
-		if precisions[c] < 1 || precisions[c] > 38 || (layouts[c].coding.reversible && quants[c].kind != 0) {
+		if precisions[c] < 1 || precisions[c] > 62 || (layouts[c].coding.reversible && quants[c].kind != 0) {
 			return results, FormatError("component precision or quantization")
 		}
 		results[c].bounds = bounds
@@ -125,11 +124,10 @@ func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts [
 	if bounds.Empty() {
 		return results, nil
 	}
-	limits = limits.normalized()
 	level := layouts[0].coding.levels
 	if layouts[0].coding.reversible {
 		if use32 {
-			planes, err := reconstructWindow53Multi[int32](ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+			planes, err := reconstructWindow53Multi[int32](ctx, source, layouts, quants, precisions, level, bounds, workers, pool, blockCache)
 			if err != nil {
 				return results, err
 			}
@@ -139,7 +137,7 @@ func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts [
 			}
 			return results, nil
 		}
-		planes, err := reconstructWindow53Multi[int64](ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+		planes, err := reconstructWindow53Multi[int64](ctx, source, layouts, quants, precisions, level, bounds, workers, pool, blockCache)
 		if err != nil {
 			return results, err
 		}
@@ -150,7 +148,7 @@ func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts [
 		return results, nil
 	}
 	if use32 {
-		planes, err := reconstructWindow97F32Multi(ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+		planes, err := reconstructWindow97F32Multi(ctx, source, layouts, quants, precisions, level, bounds, workers, pool, blockCache)
 		if err != nil {
 			return results, err
 		}
@@ -160,7 +158,7 @@ func reconstructRegionsMulti(ctx context.Context, source *inputSource, layouts [
 		}
 		return results, nil
 	}
-	planes, err := reconstructWindow97Multi(ctx, source, layouts, quants, precisions, level, bounds, limits, workers, pool, blockCache)
+	planes, err := reconstructWindow97Multi(ctx, source, layouts, quants, precisions, level, bounds, workers, pool, blockCache)
 	if err != nil {
 		return results, err
 	}
@@ -245,9 +243,9 @@ func cropWindowArea[T waveletSample](ctx context.Context, work []T, window, area
 }
 
 // reconstructWindow53Multi 合并同构多分量逐级执行行主序原地5/3可逆窗口重建
-// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
 // 返回: [4][]T 各分量区域样本, error 错误信息
-func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]T, error) {
+func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]T, error) {
 	var planes [4][]T
 	if err := ctx.Err(); err != nil {
 		return planes, err
@@ -259,6 +257,7 @@ func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inpu
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
 	elemBytes := sampleElemBytes[T]()
+	maxSamples := uint64(^uint(0)>>1) / elemBytes
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -267,25 +266,13 @@ func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inpu
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return planes, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	oneMem, err := checkedProduct("region wavelet memory", count, elemBytes, limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	if dataMem >= limits.MaxMemoryBytes {
-		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
 		nWorkers = resolveWorkers(workers)
@@ -345,7 +332,7 @@ func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inpu
 				}
 			}
 		}
-		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], workers, pool, blockCache); err != nil {
 			return planes, err
 		}
 		if current > 0 {
@@ -403,9 +390,9 @@ func reconstructWindow53Multi[T int32 | int64](ctx context.Context, source *inpu
 }
 
 // reconstructWindow97F32Multi 合并同构多分量逐级执行行主序原地float32 9/7不可逆窗口重建
-// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
 // 返回: [4][]float32 各分量区域样本, error 错误信息
-func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float32, error) {
+func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float32, error) {
 	var planes [4][]float32
 	if err := ctx.Err(); err != nil {
 		return planes, err
@@ -416,6 +403,7 @@ func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layou
 	numComps := len(layouts)
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
+	maxSamples := uint64(^uint(0)>>1) / 4
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -424,25 +412,13 @@ func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layou
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/4))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return planes, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	oneMem, err := checkedProduct("region wavelet memory", count, 4, limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	if dataMem >= limits.MaxMemoryBytes {
-		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
 		nWorkers = resolveWorkers(workers)
@@ -502,7 +478,7 @@ func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layou
 				}
 			}
 		}
-		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], workers, pool, blockCache); err != nil {
 			return planes, err
 		}
 		if current > 0 {
@@ -560,9 +536,9 @@ func reconstructWindow97F32Multi(ctx context.Context, source *inputSource, layou
 }
 
 // reconstructWindow97Multi 合并同构多分量逐级执行行主序原地float64 9/7不可逆窗口重建
-// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layouts 同构分量分区切片, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用工作池, blockCache 可选低频码块缓存
 // 返回: [4][]float64 各分量区域样本, error 错误信息
-func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float64, error) {
+func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([4][]float64, error) {
 	var planes [4][]float64
 	if err := ctx.Err(); err != nil {
 		return planes, err
@@ -573,6 +549,7 @@ func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts 
 	numComps := len(layouts)
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
+	maxSamples := uint64(^uint(0)>>1) / 8
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -581,25 +558,13 @@ func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts 
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/8))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return planes, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	oneMem, err := checkedProduct("region wavelet memory", count, 8, limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	dataMem, err := checkedProduct("region wavelet memory", oneMem, uint64(numComps), limits.MaxMemoryBytes)
-	if err != nil {
-		return planes, err
-	}
-	if dataMem >= limits.MaxMemoryBytes {
-		return planes, &LimitError{Resource: "region wavelet memory", Limit: limits.MaxMemoryBytes, Required: dataMem + 1}
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(numComps)*uint64(maxW)*uint64(maxH) >= 4096 {
 		nWorkers = resolveWorkers(workers)
@@ -659,7 +624,7 @@ func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts 
 				}
 			}
 		}
-		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBandsMulti(ctx, source, layouts, quants, precisions, current, window, works[:numComps], workers, pool, blockCache); err != nil {
 			return planes, err
 		}
 		if current > 0 {
@@ -717,9 +682,9 @@ func reconstructWindow97Multi(ctx context.Context, source *inputSource, layouts 
 }
 
 // loadWindowBandsMulti 将多分量当前分辨率级与窗口相交的码块合并为单一并发任务队列解码写回
-// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, window 重建窗口, works 各分量样本缓冲, memory 码块内存预算, workers 并发上限, pool 持久化工作池，可为nil, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, level 分辨率级, window 重建窗口, works 各分量样本缓冲, workers 并发上限, pool 持久化工作池，可为nil, blockCache 可选低频码块缓存
 // 返回: error 错误信息
-func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, window image.Rectangle, works [][]T, memory uint64, workers int, pool *waveletPool, blockCache *regionBlockCache) error {
+func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, level int, window image.Rectangle, works [][]T, workers int, pool *waveletPool, blockCache *regionBlockCache) error {
 	var work decodeWork
 	var taskBuf [96]windowBlockTask
 	tasks := taskBuf[:0]
@@ -762,8 +727,7 @@ func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSou
 							continue
 						}
 					}
-					need, err := work.add(source, block, memory)
-					if err != nil {
+					if err := work.add(source, block); err != nil {
 						return err
 					}
 					blockBytes := uint64(block.bounds.Dx()*block.bounds.Dy()) * elemBytes
@@ -775,7 +739,6 @@ func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSou
 						comp:         uint16(c),
 						precision:    bandPrec,
 						scale:        scale,
-						memory:       need,
 						cacheable:    cacheable,
 					})
 				}
@@ -785,11 +748,11 @@ func loadWindowBandsMulti[T waveletSample](ctx context.Context, source *inputSou
 	if len(tasks) == 0 {
 		return ctx.Err()
 	}
-	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	return work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		c := int(task.comp)
 		layout := &layouts[c]
-		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, layout.coding.style, layout.roi, task.precision, task.memory, scratch, reuseBlock)
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, layout.coding.style, layout.roi, task.precision, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
@@ -819,9 +782,9 @@ func waveletWindow(region, bounds image.Rectangle, reversible bool) image.Rectan
 }
 
 // reconstructWindow53 复用分桶池与持久化工作池逐级执行行主序原地5/3可逆窗口重建
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
 // 返回: []T 区域样本, error 错误信息
-func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]T, error) {
+func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -831,6 +794,7 @@ func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSour
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
 	elemBytes := sampleElemBytes[T]()
+	maxSamples := uint64(^uint(0)>>1) / elemBytes
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -839,18 +803,13 @@ func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSour
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return nil, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	dataMem, err := checkedProduct("region wavelet memory", count, elemBytes, limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, err
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(maxW)*uint64(maxH) >= waveletParallelSamples {
 		nWorkers = resolveWorkers(workers)
@@ -894,7 +853,7 @@ func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSour
 				work[to] = value
 			}
 		}
-		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, workers, pool, blockCache); err != nil {
 			return nil, err
 		}
 		if current > 0 {
@@ -922,9 +881,9 @@ func reconstructWindow53[T int32 | int64](ctx context.Context, source *inputSour
 }
 
 // reconstructWindow97F32 复用分桶池与持久化工作池逐级执行行主序原地float32 9/7不可逆窗口重建
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
 // 返回: []float32 区域样本, error 错误信息
-func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]float32, error) {
+func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -933,6 +892,7 @@ func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *co
 	}
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
+	maxSamples := uint64(^uint(0)>>1) / 4
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -941,18 +901,13 @@ func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *co
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/4))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return nil, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	dataMem, err := checkedProduct("region wavelet memory", count, 4, limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, err
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(maxW)*uint64(maxH) >= waveletParallelSamples {
 		nWorkers = resolveWorkers(workers)
@@ -996,7 +951,7 @@ func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *co
 				work[to] = value
 			}
 		}
-		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, workers, pool, blockCache); err != nil {
 			return nil, err
 		}
 		if current > 0 {
@@ -1024,9 +979,9 @@ func reconstructWindow97F32(ctx context.Context, source *inputSource, layout *co
 }
 
 // reconstructWindow97 复用分桶池与持久化工作池逐级执行行主序原地float64 9/7不可逆窗口重建
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, limits 资源限制, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, region 目标区域, workers 并发上限, pool 可复用小波工作池, blockCache 可选低频码块缓存
 // 返回: []float64 区域样本, error 错误信息
-func reconstructWindow97(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, limits Limits, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]float64, error) {
+func reconstructWindow97(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, region image.Rectangle, workers int, pool *waveletPool, blockCache *regionBlockCache) ([]float64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1035,6 +990,7 @@ func reconstructWindow97(ctx context.Context, source *inputSource, layout *compo
 	}
 	var regions [33]image.Rectangle
 	count, maxW, maxH := uint64(0), 0, 0
+	maxSamples := uint64(^uint(0)>>1) / 8
 	for current, area := level, region; current >= 0 && !area.Empty(); current-- {
 		regions[current] = area
 		window := area
@@ -1043,18 +999,13 @@ func reconstructWindow97(ctx context.Context, source *inputSource, layout *compo
 			maxW = max(maxW, window.Dx())
 			maxH = max(maxH, window.Dy())
 		}
-		samples, err := checkedProduct("region samples", uint64(window.Dx()), uint64(window.Dy()), min(limits.MaxSamples, uint64(^uint(0)>>1)/8))
+		samples, err := checkedMul(uint64(window.Dx()), uint64(window.Dy()), maxSamples)
 		if err != nil {
 			return nil, err
 		}
 		count = max(count, samples)
 		area = reduceBounds(window, 1)
 	}
-	dataMem, err := checkedProduct("region wavelet memory", count, 8, limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, err
-	}
-	bandBudget := limits.MaxMemoryBytes - dataMem
 	nWorkers := 1
 	if workers > 1 && uint64(maxW)*uint64(maxH) >= waveletParallelSamples {
 		nWorkers = resolveWorkers(workers)
@@ -1098,7 +1049,7 @@ func reconstructWindow97(ctx context.Context, source *inputSource, layout *compo
 				work[to] = value
 			}
 		}
-		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, bandBudget, workers, pool, blockCache); err != nil {
+		if err := loadWindowBands(ctx, source, layout, quant, precision, current, window, work, workers, pool, blockCache); err != nil {
 			return nil, err
 		}
 		if current > 0 {
@@ -1126,9 +1077,9 @@ func reconstructWindow97(ctx context.Context, source *inputSource, layout *compo
 }
 
 // loadWindowBands 只解码与当前小波窗口相交的码块，命中低频缓存直接复用并复用持久化工作池跳过零系数
-// 入参: ctx Context, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, window 重建窗口, data 样本缓冲, memory 码块内存预算, workers 并发上限, pool 持久化工作池，可为nil, blockCache 可选低频码块缓存
+// 入参: ctx Context, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, level 分辨率级, window 重建窗口, data 样本缓冲, workers 并发上限, pool 持久化工作池，可为nil, blockCache 可选低频码块缓存
 // 返回: error 错误信息
-func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, window image.Rectangle, data []T, memory uint64, workers int, pool *waveletPool, blockCache *regionBlockCache) error {
+func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, level int, window image.Rectangle, data []T, workers int, pool *waveletPool, blockCache *regionBlockCache) error {
 	var work decodeWork
 	var tasks []windowBlockTask
 	topLevel := layout.coding.levels
@@ -1165,8 +1116,7 @@ func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, 
 						continue
 					}
 				}
-				need, err := work.add(source, block, memory)
-				if err != nil {
+				if err := work.add(source, block); err != nil {
 					return err
 				}
 				blockBytes := uint64(block.bounds.Dx()*block.bounds.Dy()) * elemBytes
@@ -1177,7 +1127,6 @@ func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, 
 					orientation:  band.orientation,
 					precision:    bandPrec,
 					scale:        scale,
-					memory:       need,
 					cacheable:    cacheable,
 				})
 			}
@@ -1189,9 +1138,9 @@ func loadWindowBands[T waveletSample](ctx context.Context, source *inputSource, 
 	reversible := layout.coding.reversible
 	style := layout.coding.style
 	roi := layout.roi
-	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	return work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
-		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
@@ -1267,11 +1216,17 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	sppEnd := uniformLow && decoded.sppEnd
+	var midBit64, unvisMid64 uint64
+	if uniformLow {
+		if decoded.commonLow > 0 {
+			midBit64 = uint64(1) << (decoded.commonLow - 1)
+		}
+		if sppEnd {
+			unvisMid64 = uint64(1) << decoded.commonLow
+		}
 	}
-	midBit32 := uint32(midBit64)
+	midBit32, unvisMid32 := uint32(midBit64), uint32(unvisMid64)
 	nonZero := false
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1300,12 +1255,17 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 							continue
 						}
 						negBits := col >> 9
+						visBits := col >> 16
 						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
 							if v := mag32[mCol+r]; v != 0 {
-								val := int32(v | midBit32)
+								mid := midBit32
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									mid = unvisMid32
+								}
+								val := int32(v | mid)
 								neg := -int32((negBits >> uint(r)) & 1)
 								dst[dOff[r]+cx] = (val ^ neg) - neg
 								nonZero = true
@@ -1345,6 +1305,7 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1352,7 +1313,11 @@ func fillCachedBlockI32Col(decoded *codeBlock, bw, bh int, dst []int32) bool {
 					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
-							v |= midBit64
+							if sppEnd && (visBits>>uint(r))&1 == 0 {
+								v |= unvisMid64
+							} else {
+								v |= midBit64
+							}
 						} else if low := lowest[mi]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
@@ -1375,9 +1340,15 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	sppEnd := uniformLow && decoded.sppEnd
+	var midBit64, unvisMid64 uint64
+	if uniformLow {
+		if decoded.commonLow > 0 {
+			midBit64 = uint64(1) << (decoded.commonLow - 1)
+		}
+		if sppEnd {
+			unvisMid64 = uint64(1) << decoded.commonLow
+		}
 	}
 	nonZero := false
 	rowWords := (bh + 63) >> 6
@@ -1406,6 +1377,7 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 						continue
 					}
 					negBits := col >> 9
+					visBits := col >> 16
 					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
@@ -1413,7 +1385,11 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 						mi := mCol + r
 						if v := uint64(mag32[mi]); v != 0 {
 							if uniformLow {
-								v |= midBit64
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									v |= unvisMid64
+								} else {
+									v |= midBit64
+								}
 							} else if low := lowest[mi]; low > 0 {
 								v |= uint64(1) << (low - 1)
 							}
@@ -1433,6 +1409,7 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1440,7 +1417,11 @@ func fillCachedBlockI64Col(decoded *codeBlock, bw, bh int, dst []int64) bool {
 					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
-							v |= midBit64
+							if sppEnd && (visBits>>uint(r))&1 == 0 {
+								v |= unvisMid64
+							} else {
+								v |= midBit64
+							}
 						} else if low := lowest[mi]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
@@ -1463,7 +1444,12 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonHalf := halfExpTable[decoded.commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[decoded.commonLow+1]
+	}
 	nonZero := false
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1492,12 +1478,17 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 							continue
 						}
 						negBits := col >> 9
+						visBits := col >> 16
 						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
 							if v := mag32[mCol+r]; v != 0 {
-								val := float32((float64(v) + commonHalf) * scale)
+								half := commonHalf
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									half = unvisHalf
+								}
+								val := float32((float64(v) + half) * scale)
 								dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
 								nonZero = true
 							}
@@ -1532,6 +1523,7 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1541,6 +1533,8 @@ func fillCachedBlockF32Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
+						} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+							half = unvisHalf
 						}
 						val := float32((float64(v) + half) * scale)
 						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
@@ -1560,7 +1554,12 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonHalf := halfExpTable[decoded.commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[decoded.commonLow+1]
+	}
 	nonZero := false
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1589,12 +1588,17 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 							continue
 						}
 						negBits := col >> 9
+						visBits := col >> 16
 						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
 							if v := mag32[mCol+r]; v != 0 {
-								val := (float64(v) + commonHalf) * scale
+								half := commonHalf
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									half = unvisHalf
+								}
+								val := (float64(v) + half) * scale
 								dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
 								nonZero = true
 							}
@@ -1629,6 +1633,7 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1638,6 +1643,8 @@ func fillCachedBlockF64Col(decoded *codeBlock, bw, bh int, scale float64, dst []
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
+						} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+							half = unvisHalf
 						}
 						val := (float64(v) + half) * scale
 						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
@@ -1801,6 +1808,7 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonLow := decoded.commonLow
 	ox := int(orientation & 1)
 	oy := int(orientation >> 1)
@@ -1814,11 +1822,16 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 	}
 	firstWord, lastWord := yStart>>6, (yEnd-1)>>6
 	if reversible {
-		var midBit64 uint64
-		if uniformLow && commonLow > 0 {
-			midBit64 = uint64(1) << (commonLow - 1)
+		var midBit64, unvisMid64 uint64
+		if uniformLow {
+			if commonLow > 0 {
+				midBit64 = uint64(1) << (commonLow - 1)
+			}
+			if sppEnd {
+				unvisMid64 = uint64(1) << commonLow
+			}
 		}
-		midBit32 := uint32(midBit64)
+		midBit32, unvisMid32 := uint32(midBit64), uint32(unvisMid64)
 		for word := firstWord; word <= lastWord; word++ {
 			wMask := decoded.rowSig[word]
 			for wMask != 0 {
@@ -1854,12 +1867,17 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 								continue
 							}
 							negBits := col >> 9
+							visBits := col >> 16
 							mCol := mStripe0 + (cx << 2)
 							for sig != 0 {
 								r := bits.TrailingZeros32(sig)
 								sig &= sig - 1
 								if v := mag32[mCol+r]; v != 0 {
-									val := int64(v | midBit32)
+									mid := midBit32
+									if sppEnd && (visBits>>uint(r))&1 == 0 {
+										mid = unvisMid32
+									}
+									val := int64(v | mid)
 									neg := -int64((negBits >> uint(r)) & 1)
 									data[dOff[r]+cx<<stepShift] = T((val ^ neg) - neg)
 								}
@@ -1897,6 +1915,7 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 						continue
 					}
 					negBits := col >> 9
+					visBits := col >> 16
 					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
@@ -1904,7 +1923,11 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 						mi := mCol + r
 						if v := mag64[mi]; v != 0 {
 							if uniformLow {
-								v |= midBit64
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									v |= unvisMid64
+								} else {
+									v |= midBit64
+								}
 							} else if low := lowest[mi]; low > 0 {
 								v |= uint64(1) << (low - 1)
 							}
@@ -1919,6 +1942,10 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 		return
 	}
 	commonHalf := halfExpTable[commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[commonLow+1]
+	}
 	for word := firstWord; word <= lastWord; word++ {
 		wMask := decoded.rowSig[word]
 		for wMask != 0 {
@@ -1954,12 +1981,17 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 							continue
 						}
 						negBits := col >> 9
+						visBits := col >> 16
 						mCol := mStripe0 + (cx << 2)
 						for sig != 0 {
 							r := bits.TrailingZeros32(sig)
 							sig &= sig - 1
 							if v := mag32[mCol+r]; v != 0 {
-								val := (float64(v) + commonHalf) * scale
+								half := commonHalf
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									half = unvisHalf
+								}
+								val := (float64(v) + half) * scale
 								data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
 							}
 						}
@@ -1992,6 +2024,7 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -2001,6 +2034,8 @@ func storeWindowBlockCoefficientsCol[T waveletSample](decoded *codeBlock, blockB
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
+						} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+							half = unvisHalf
 						}
 						val := (float64(v) + half) * scale
 						data[dOff[r]+cx<<stepShift] = T(math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63)))
@@ -2997,6 +3032,65 @@ func (c *Component) readRowFloat64(dst []float64, x, y int, offset int64) error 
 		for i := range dst {
 			v := binary.LittleEndian.Uint64(data[8*i:])
 			dst[i] = float64(int64(v<<shift)>>shift - offset)
+		}
+	}
+	return nil
+}
+
+// readRowFloat32 整行读取样本并应用直流偏移到float32目标切片
+// 入参: dst 目标切片, x 起始横坐标, y 行坐标, offset 直流偏移量
+// 返回: error 错误信息
+func (c *Component) readRowFloat32(dst []float32, x, y int, offset int64) error {
+	data, err := c.sampleSpan(x, y, len(dst))
+	if err != nil {
+		return err
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	_ = dst[len(dst)-1]
+	if !c.info.Signed {
+		fOff := float32(offset)
+		switch c.width {
+		case 1:
+			for i, b := range data {
+				dst[i] = float32(b) - fOff
+			}
+		case 2:
+			for i := range dst {
+				dst[i] = float32(binary.LittleEndian.Uint16(data[2*i:])) - fOff
+			}
+		case 4:
+			for i := range dst {
+				dst[i] = float32(int64(binary.LittleEndian.Uint32(data[4*i:])) - offset)
+			}
+		default:
+			for i := range dst {
+				dst[i] = float32(int64(binary.LittleEndian.Uint64(data[8*i:])) - offset)
+			}
+		}
+		return nil
+	}
+	shift := 64 - c.info.Precision
+	switch c.width {
+	case 1:
+		for i, b := range data {
+			dst[i] = float32(int64(uint64(b)<<shift)>>shift - offset)
+		}
+	case 2:
+		for i := range dst {
+			v := uint64(binary.LittleEndian.Uint16(data[2*i:]))
+			dst[i] = float32(int64(v<<shift)>>shift - offset)
+		}
+	case 4:
+		for i := range dst {
+			v := uint64(binary.LittleEndian.Uint32(data[4*i:]))
+			dst[i] = float32(int64(v<<shift)>>shift - offset)
+		}
+	default:
+		for i := range dst {
+			v := binary.LittleEndian.Uint64(data[8*i:])
+			dst[i] = float32(int64(v<<shift)>>shift - offset)
 		}
 	}
 	return nil

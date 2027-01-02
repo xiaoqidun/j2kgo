@@ -24,9 +24,6 @@ import (
 	"math"
 )
 
-// componentHeaderMemory 读取头部时为每个分量及其SIZ字段预留的字节数
-const componentHeaderMemory uint64 = 32
-
 // JPEG2000码流标记值
 const (
 	markerSOC = 0xff4f
@@ -63,7 +60,6 @@ type streamIndex struct {
 	rows          int
 	tiles         []tileIndex
 	parts         []*tilePart
-	memory        uint64
 	minLevels     int
 	registration  bool
 	tileLengths   map[byte][]tileLength
@@ -99,14 +95,12 @@ type tileParameters struct {
 	volumes  []progressionVolume
 }
 
-// headerReader 在资源限制内读取图像头部，不关闭输入流
+// headerReader 读取图像头部，不关闭输入流
 type headerReader struct {
 	ctx        context.Context
 	r          io.Reader
 	data       []byte
-	limits     Limits
 	read       uint64
-	memory     uint64
 	configOnly bool
 }
 
@@ -140,7 +134,6 @@ type markerReader struct {
 	source   *inputSource
 	position int64
 	end      int64
-	limits   Limits
 }
 
 // markerSegment 保存标记类型、起点及参数
@@ -192,10 +185,10 @@ type quantStep struct {
 	mantissa uint16
 }
 
-// tileLength 保存TLM瓦片编号及分段长度，内部以65535表示省略编号
+// tileLength 保存TLM瓦片编号及分段长度，内部以-1表示省略编号
 type tileLength struct {
 	length uint32
-	tile   uint16
+	tile   int32
 }
 
 // DecodeConfig 读取图像尺寸与显示颜色模型，不解码图像样本
@@ -214,7 +207,7 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if err != nil {
 		return image.Config{}, err
 	}
-	info, err := readHeader(ctx, r, options.Limits, true)
+	info, err := readHeader(ctx, r, true)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -231,14 +224,14 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 }
 
 // parseSIZPayload 解析SIZ标记段载荷，校验图像和瓦片网格并返回图像信息及瓦片网格参数
-// 入参: data SIZ标记参数数据（不含标记与长度字段）, limits 资源限制
+// 入参: data SIZ标记参数数据（不含标记与长度字段）
 // 返回: Info 图像信息, uint16 能力标志Rsiz, [2]uint32 瓦片尺寸, image.Point 瓦片起点, error 错误信息
-func parseSIZPayload(data []byte, limits Limits) (Info, uint16, [2]uint32, image.Point, error) {
+func parseSIZPayload(data []byte) (Info, uint16, [2]uint32, image.Point, error) {
 	if len(data) < 36 {
 		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("SIZ length or component count")
 	}
 	count := int(binary.BigEndian.Uint16(data[34:36]))
-	if count < 1 || count > 16384 || len(data) != 36+3*count {
+	if count < 1 || len(data) != 36+3*count {
 		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("SIZ length or component count")
 	}
 	var grid [8]uint64
@@ -250,15 +243,12 @@ func parseSIZPayload(data []byte, limits Limits) (Info, uint16, [2]uint32, image
 	if x <= x0 || y <= y0 || tw == 0 || th == 0 || tx > x0 || ty > y0 || tx+tw <= x0 || ty+th <= y0 {
 		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("reference or tile grid")
 	}
-	if _, err := checkedProduct("tiles", (x-tx+tw-1)/tw, (y-ty+th-1)/th, 65535); err != nil {
-		return Info{}, 0, [2]uint32{}, image.Point{}, err
+	if _, err := checkedMul((x-tx+tw-1)/tw, (y-ty+th-1)/th, 65536); err != nil {
+		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("tile count exceeds SOT index range")
 	}
 	maxInt := uint64(^uint(0) >> 1)
 	if x > maxInt || y > maxInt {
-		return Info{}, 0, [2]uint32{}, image.Point{}, &LimitError{Resource: "coordinates", Limit: maxInt, Required: max(x, y)}
-	}
-	if _, err := checkedProduct("header memory", uint64(count), componentHeaderMemory, limits.MaxMemoryBytes); err != nil {
-		return Info{}, 0, [2]uint32{}, image.Point{}, err
+		return Info{}, 0, [2]uint32{}, image.Point{}, FormatError("coordinates exceed int range")
 	}
 	compData := data[36:]
 	info := Info{Bounds: image.Rect(int(x0), int(y0), int(x), int(y)), Components: make([]ComponentInfo, count)}
@@ -280,30 +270,30 @@ func parseSIZPayload(data []byte, limits Limits) (Info, uint16, [2]uint32, image
 }
 
 // readCodestreamMainHeader 单遍扫描码流主头直至首个SOT标记，消除主头二次扫描
-// 入参: ctx 上下文, reader 标记读取器, limits 资源限制
-// 返回: *streamIndex 已解析主头状态的索引, markerSegment 首个SOT标记, layoutBudget 剩余元数据预算, error 错误信息
-func readCodestreamMainHeader(ctx context.Context, reader *markerReader, limits Limits) (*streamIndex, markerSegment, layoutBudget, error) {
+// 入参: ctx 上下文, reader 标记读取器
+// 返回: *streamIndex 已解析主头状态的索引, markerSegment 首个SOT标记, error 错误信息
+func readCodestreamMainHeader(ctx context.Context, reader *markerReader) (*streamIndex, markerSegment, error) {
 	marker, err := reader.next(ctx)
 	if err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
+		return nil, markerSegment{}, err
 	}
 	if marker.code != markerSOC {
-		return nil, markerSegment{}, layoutBudget{}, FormatError("missing SOC")
+		return nil, markerSegment{}, FormatError("missing SOC")
 	}
 	marker, err = reader.next(ctx)
 	if err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
+		return nil, markerSegment{}, err
 	}
 	if marker.code != markerSIZ {
-		return nil, markerSegment{}, layoutBudget{}, FormatError("SIZ must follow SOC")
+		return nil, markerSegment{}, FormatError("SIZ must follow SOC")
 	}
-	info, rsiz, tileSize, tileOrigin, err := parseSIZPayload(marker.data, limits)
+	info, rsiz, tileSize, tileOrigin, err := parseSIZPayload(marker.data)
 	if err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
+		return nil, markerSegment{}, err
 	}
 	capabilities := capabilityHeader{rsiz: rsiz}
 	if capabilities.rsiz&0xb000 != 0 {
-		return nil, markerSegment{}, layoutBudget{}, UnsupportedError("JPEG2000 Part 2 or reserved capabilities")
+		return nil, markerSegment{}, UnsupportedError("JPEG2000 Part 2 or reserved capabilities")
 	}
 	result := &streamIndex{
 		info:       info,
@@ -313,59 +303,47 @@ func readCodestreamMainHeader(ctx context.Context, reader *markerReader, limits 
 		columns:    int(ceilSigned(int64(info.Bounds.Max.X-tileOrigin.X), int64(tileSize[0]))),
 		rows:       int(ceilSigned(int64(info.Bounds.Max.Y-tileOrigin.Y), int64(tileSize[1]))),
 	}
-	budget := layoutBudget{limit: limits.MaxMemoryBytes}
-	if err := budget.add(uint64(result.columns*result.rows), 192); err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
-	}
-	if err := budget.add(uint64(len(info.Components)), componentHeaderMemory); err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
-	}
 	result.tiles = make([]tileIndex, result.columns*result.rows)
 	for {
 		marker, err = reader.next(ctx)
 		if err != nil {
-			return nil, markerSegment{}, layoutBudget{}, err
+			return nil, markerSegment{}, err
 		}
 		if marker.code == markerSOT {
 			break
 		}
 		if handled, err := capabilities.parse(marker); err != nil {
-			return nil, markerSegment{}, layoutBudget{}, err
+			return nil, markerSegment{}, err
 		} else if handled {
 			continue
 		}
-		if err := result.readMainMarker(marker, &budget); err != nil {
-			return nil, markerSegment{}, layoutBudget{}, err
+		if err := result.readMainMarker(marker); err != nil {
+			return nil, markerSegment{}, err
 		}
 	}
 	if err := capabilities.complete(); err != nil {
-		return nil, markerSegment{}, layoutBudget{}, err
+		return nil, markerSegment{}, err
 	}
 	if result.main.defaults == nil || result.main.quantization == nil {
-		return nil, markerSegment{}, layoutBudget{}, FormatError("missing COD or QCD")
+		return nil, markerSegment{}, FormatError("missing COD or QCD")
 	}
-	return result, marker, budget, nil
+	return result, marker, nil
 }
 
 // readCodestream 建立码流索引，不读取码字数据
-// 入参: ctx 上下文, source 输入源, extent 码流范围, limits 资源限制, warning 分段声明恢复回调，nil时严格校验
+// 入参: ctx 上下文, source 输入源, extent 码流范围, warning 分段声明恢复回调，nil时严格校验
 // 返回: *streamIndex 码流索引, error 错误信息
-func readCodestream(ctx context.Context, source *inputSource, extent inputRange, limits Limits, warning func(error)) (*streamIndex, error) {
-	limits = limits.normalized()
+func readCodestream(ctx context.Context, source *inputSource, extent inputRange, warning func(error)) (*streamIndex, error) {
 	if extent.offset < 0 || extent.length < 2 || extent.offset > source.size || extent.length > source.size-extent.offset {
 		return nil, FormatError("codestream extent")
 	}
-	if uint64(extent.length) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(extent.length)}
-	}
-	reader := markerReader{source: source, position: extent.offset, end: extent.offset + extent.length, limits: limits}
-	result, marker, budget, err := readCodestreamMainHeader(ctx, &reader, limits)
+	reader := markerReader{source: source, position: extent.offset, end: extent.offset + extent.length}
+	result, marker, err := readCodestreamMainHeader(ctx, &reader)
 	if err != nil {
 		return nil, err
 	}
-	info := result.info
 	for marker.code == markerSOT {
-		if err := result.readTilePart(ctx, &reader, marker, &budget, warning != nil); err != nil {
+		if err := result.readTilePart(ctx, &reader, marker, warning != nil); err != nil {
 			return nil, err
 		}
 		marker, err = reader.next(ctx)
@@ -376,16 +354,12 @@ func readCodestream(ctx context.Context, source *inputSource, extent inputRange,
 	if marker.code != markerEOC || reader.position != reader.end {
 		return nil, FormatError("missing or misplaced EOC")
 	}
-	tileLengthError := result.validateTileLengths(ctx, &budget)
+	tileLengthError := result.validateTileLengths(ctx)
 	if tileLengthError != nil {
 		if _, invalid := tileLengthError.(FormatError); warning == nil || !invalid {
 			return nil, tileLengthError
 		}
-		result.releaseTileLengths(&budget)
-	}
-	parameterMemory := uint64(len(info.Components))*128 + 48
-	if err := budget.add(1, parameterMemory); err != nil {
-		return nil, err
+		result.tileLengths = nil
 	}
 	reversible := true
 	for i := range result.tiles {
@@ -393,9 +367,7 @@ func readCodestream(ctx context.Context, source *inputSource, extent inputRange,
 		if len(tile.parts) == 0 || tile.total > len(tile.parts) || (warning == nil && tile.total != 0 && tile.total != len(tile.parts)) {
 			return nil, FormatError("missing tile or tile-part")
 		}
-		if err := tile.indexProgressions(&budget); err != nil {
-			return nil, err
-		}
+		tile.indexProgressions()
 		params, err := result.parameters(i)
 		if err != nil {
 			return nil, err
@@ -408,14 +380,12 @@ func readCodestream(ctx context.Context, source *inputSource, extent inputRange,
 		}
 	}
 	result.info.Reversible = reversible
-	budget.used -= parameterMemory
-	if err := result.indexPackedHeaders(ctx, source, &budget); err != nil {
+	if err := result.indexPackedHeaders(ctx, source); err != nil {
 		return nil, err
 	}
-	if err := result.indexPacketLengths(ctx, source, &budget); err != nil {
+	if err := result.indexPacketLengths(ctx, source); err != nil {
 		return nil, err
 	}
-	result.memory = budget.used
 	if warning != nil {
 		if tileLengthError != nil {
 			warning(fmt.Errorf("%w; inconsistent TLM index ignored, validated SOT tile-parts used", tileLengthError))
@@ -441,13 +411,13 @@ func colorBoxBetter(prec int8, approx byte, curPrec int8, curApprox byte) bool {
 }
 
 // readHeader 识别J2K码流或JP2容器并检查图像尺寸，支持*bytes.Reader与*bytes.Buffer零拷贝及轻量ICC配置模式
-// 入参: ctx 上下文, r 输入流, limits 资源限制, configOnly 是否仅解析配置所需的轻量ICC色彩空间签名
+// 入参: ctx 上下文, r 输入流, configOnly 是否仅解析配置所需的轻量ICC色彩空间签名
 // 返回: Info 图像信息, error 错误信息
-func readHeader(ctx context.Context, r io.Reader, limits Limits, configOnly bool) (Info, error) {
+func readHeader(ctx context.Context, r io.Reader, configOnly bool) (Info, error) {
 	if r == nil {
 		return Info{}, fmt.Errorf("nil reader")
 	}
-	h := &headerReader{ctx: ctx, r: r, limits: limits.normalized(), configOnly: configOnly}
+	h := &headerReader{ctx: ctx, r: r, configOnly: configOnly}
 	switch src := r.(type) {
 	case *bytes.Reader:
 		if src == nil {
@@ -493,7 +463,7 @@ func markerComponent(data []byte, count int) (int, []byte, error) {
 	if count >= 257 {
 		width = 2
 	}
-	if count < 1 || count > 16384 || len(data) < width {
+	if count < 1 || len(data) < width {
 		return 0, nil, FormatError("component marker length")
 	}
 	index := int(data[0])
@@ -529,7 +499,7 @@ func readProgressions(data []byte, count int) ([]progressionVolume, error) {
 			componentEnd = 256
 		}
 		v := progressionVolume{componentStart: componentStart, componentEnd: componentEnd, resolutionStart: int(p[0]), resolutionEnd: int(p[width+3]), layerEnd: int(binary.BigEndian.Uint16(p[width+1:])), order: Progression(p[size-1])}
-		if v.componentStart >= v.componentEnd || v.componentEnd > 16384 || v.resolutionStart >= v.resolutionEnd || v.resolutionEnd > 33 || v.layerEnd == 0 || v.order > CPRL {
+		if v.componentStart >= v.componentEnd || v.resolutionStart >= v.resolutionEnd || v.resolutionEnd > 33 || v.layerEnd == 0 || v.order > CPRL {
 			return nil, FormatError("POC bounds")
 		}
 		result[i] = v
@@ -602,19 +572,19 @@ func readQuantization(data []byte) (quantization, error) {
 }
 
 // readMainMarker 读取主头中的编码参数及辅助标记
-// 入参: segment 标记段, budget 元数据预算
+// 入参: segment 标记段
 // 返回: error 错误信息
-func (s *streamIndex) readMainMarker(segment markerSegment, budget *layoutBudget) error {
-	if handled, err := s.main.parseCodingMarker(segment, len(s.info.Components), budget); handled || err != nil {
+func (s *streamIndex) readMainMarker(segment markerSegment) error {
+	if handled, err := s.main.parseCodingMarker(segment, len(s.info.Components)); handled || err != nil {
 		return err
 	}
 	switch segment.code {
 	case markerPPM:
-		return s.main.addPacked(segment, budget)
+		return s.main.addPacked(segment)
 	case markerTLM:
-		return s.readTileLengths(segment.data, budget)
+		return s.readTileLengths(segment.data)
 	case markerPLM:
-		return s.packetLengths.add(segment, budget)
+		return s.packetLengths.add(segment)
 	case markerCOM:
 		if len(segment.data) < 2 {
 			return FormatError("COM length")
@@ -628,9 +598,9 @@ func (s *streamIndex) readMainMarker(segment markerSegment, budget *layoutBudget
 }
 
 // readTilePart 解析瓦片分段头并跳过数据区
-// 入参: ctx 上下文, reader 标记读取器, sot 起始标记, budget 元数据预算, recoverCount 是否允许修正小于实际值的分段总数
+// 入参: ctx 上下文, reader 标记读取器, sot 起始标记, recoverCount 是否允许修正小于实际值的分段总数
 // 返回: error 错误信息
-func (s *streamIndex) readTilePart(ctx context.Context, reader *markerReader, sot markerSegment, budget *layoutBudget, recoverCount bool) error {
+func (s *streamIndex) readTilePart(ctx context.Context, reader *markerReader, sot markerSegment, recoverCount bool) error {
 	data := sot.data
 	if len(data) != 8 {
 		return FormatError("SOT length")
@@ -657,9 +627,6 @@ func (s *streamIndex) readTilePart(ctx context.Context, reader *markerReader, so
 	if end > reader.end-2 || end < reader.position+2 {
 		return FormatError("tile-part exceeds codestream")
 	}
-	if err := budget.add(1, 256); err != nil {
-		return err
-	}
 	part := &tilePart{start: sot.offset, tile: uint16(index)}
 	var header codingHeader
 	streamEnd := reader.end
@@ -676,13 +643,13 @@ func (s *streamIndex) readTilePart(ctx context.Context, reader *markerReader, so
 			if len(s.main.packed) != 0 {
 				return FormatError("PPM and PPT used together")
 			}
-			if err := header.addPacked(marker, budget); err != nil {
+			if err := header.addPacked(marker); err != nil {
 				return err
 			}
 			continue
 		}
 		if marker.code == markerPLT {
-			if err := part.lengths.add(marker, budget); err != nil {
+			if err := part.lengths.add(marker); err != nil {
 				return err
 			}
 			continue
@@ -693,7 +660,7 @@ func (s *streamIndex) readTilePart(ctx context.Context, reader *markerReader, so
 			}
 			continue
 		}
-		handled, err := header.parseCodingMarker(marker, len(s.info.Components), budget)
+		handled, err := header.parseCodingMarker(marker, len(s.info.Components))
 		if err != nil {
 			return err
 		}
@@ -788,11 +755,9 @@ func (s *streamIndex) parameters(index int) (tileParameters, error) {
 }
 
 // indexProgressions 合并瓦片各分段的渐进范围，供参数查询和后续解码复用
-// 入参: budget 元数据预算
-// 返回: error 错误信息
-func (t *tileIndex) indexProgressions(budget *layoutBudget) error {
+func (t *tileIndex) indexProgressions() {
 	if len(t.header.progressions) == 0 {
-		return nil
+		return
 	}
 	count := 0
 	for _, part := range t.parts {
@@ -800,16 +765,12 @@ func (t *tileIndex) indexProgressions(budget *layoutBudget) error {
 	}
 	if count == len(t.header.progressions) {
 		t.volumes = t.header.progressions
-		return nil
-	}
-	if err := budget.add(uint64(count), 48); err != nil {
-		return err
+		return
 	}
 	t.volumes = make([]progressionVolume, 0, count)
 	for _, part := range t.parts {
 		t.volumes = append(t.volumes, part.progressions...)
 	}
-	return nil
 }
 
 // tileBounds 返回参考网格内裁剪后的瓦片边界
@@ -822,26 +783,14 @@ func (s *streamIndex) tileBounds(index int) image.Rectangle {
 	return image.Rect(int(max(x0, int64(b.Min.X))), int(max(y0, int64(b.Min.Y))), int(min(x0+int64(s.tileSize[0]), int64(b.Max.X))), int(min(y0+int64(s.tileSize[1]), int64(b.Max.Y))))
 }
 
-// reserve 为头部元数据预留内存
-// 入参: count 项数, size 单项字节数
-// 返回: error 错误信息
-func (h *headerReader) reserve(count, size uint64) error {
-	n, err := checkedProduct("header memory", count, size, h.limits.MaxMemoryBytes)
-	if err != nil {
-		return err
-	}
-	h.memory, err = checkTotal("header memory", h.memory, n, h.limits.MaxMemoryBytes)
-	return err
-}
-
-// full 在输入限制内读满缓冲区，内存切片模式直接切片复制，保留底层读取错误
+// full 读满缓冲区，内存切片模式直接切片复制，保留底层读取错误
 // 入参: data 目标缓冲
 // 返回: error 错误信息
 func (h *headerReader) full(data []byte) error {
 	if err := h.ctx.Err(); err != nil {
 		return err
 	}
-	total, err := checkTotal("input", h.read, uint64(len(data)), h.limits.MaxInputBytes)
+	total, err := checkedAdd(h.read, uint64(len(data)), math.MaxUint64)
 	if err != nil {
 		return err
 	}
@@ -872,7 +821,7 @@ func (h *headerReader) full(data []byte) error {
 // 入参: size 跳过字节数
 // 返回: error 错误信息
 func (h *headerReader) skip(size uint64) error {
-	total, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes)
+	total, err := checkedAdd(h.read, size, math.MaxUint64)
 	if err != nil {
 		return err
 	}
@@ -916,18 +865,15 @@ func (h *headerReader) siz() (Info, error) {
 	}
 	length := int(binary.BigEndian.Uint16(fixed[2:4]))
 	count := int(binary.BigEndian.Uint16(fixed[38:40]))
-	if count < 1 || count > 16384 || length != 38+3*count {
+	if count < 1 || length != 38+3*count {
 		return Info{}, FormatError("SIZ length or component count")
-	}
-	if err := h.reserve(uint64(count), componentHeaderMemory); err != nil {
-		return Info{}, err
 	}
 	payload := make([]byte, length-2)
 	copy(payload[:36], fixed[4:40])
 	if err := h.full(payload[36:]); err != nil {
 		return Info{}, err
 	}
-	info, _, _, _, err := parseSIZPayload(payload, h.limits)
+	info, _, _, _, err := parseSIZPayload(payload)
 	return info, err
 }
 
@@ -1083,15 +1029,12 @@ func (h *headerReader) containerHeader(end uint64) (*jp2Header, error) {
 			result.width = binary.BigEndian.Uint32(data[4:8])
 			result.components = binary.BigEndian.Uint16(data[8:10])
 			result.precision = data[10]
-			if result.height == 0 || result.width == 0 || result.components == 0 || result.components > 16384 || data[11] != 7 || data[12] > 1 || data[13] > 1 {
+			if result.height == 0 || result.width == 0 || result.components == 0 || data[11] != 7 || data[12] > 1 || data[13] > 1 {
 				return nil, FormatError("image header fields")
 			}
 		case "bpcc":
 			if result.bits != nil || length != uint64(result.components) {
 				return nil, FormatError("bits per component box")
-			}
-			if err := h.reserve(length, 1); err != nil {
-				return nil, err
 			}
 			result.bits = make([]byte, int(length))
 			if err := h.full(result.bits); err != nil {
@@ -1179,7 +1122,6 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 		}
 		if supported {
 			if !header.hasColor || colorBoxBetter(prec, approx, header.colorPrec, header.colorApprox) {
-				h.memory -= uint64(len(header.icc))
 				header.color = space
 				header.icc = nil
 				header.hasColor = true
@@ -1201,9 +1143,6 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 		}
 		if h.configOnly {
 			size := length - 3
-			if _, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes); err != nil {
-				return err
-			}
 			var hdr [20]byte
 			if err := h.full(hdr[:]); err != nil {
 				return err
@@ -1229,10 +1168,6 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 				}
 				return nil
 			}
-			if err := h.reserve(20, 1); err != nil {
-				return err
-			}
-			h.memory -= uint64(len(header.icc))
 			iccHead := make([]byte, 20)
 			copy(iccHead, hdr[:])
 			header.color = ColorUnknown
@@ -1242,23 +1177,15 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 			header.colorApprox = approx
 			return nil
 		}
-		size, err := checkedProduct("memory", length-3, 1, min(h.limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
+		size, err := checkedMul(length-3, 1, uint64(^uint(0)>>1))
 		if err != nil {
-			return err
-		}
-		if _, err := checkTotal("input", h.read, size, h.limits.MaxInputBytes); err != nil {
-			return err
-		}
-		if err := h.reserve(size, 1); err != nil {
 			return err
 		}
 		icc := make([]byte, int(size))
 		if err := h.full(icc); err != nil {
-			h.memory -= size
 			return err
 		}
 		if _, err := readRestrictedICC(h.ctx, icc); err != nil {
-			h.memory -= size
 			if _, unsupported := err.(UnsupportedError); unsupported {
 				if header.colorErr == nil {
 					header.colorErr = err
@@ -1267,7 +1194,6 @@ func (h *headerReader) colorBox(header *jp2Header, length uint64) error {
 			}
 			return err
 		}
-		h.memory -= uint64(len(header.icc))
 		header.color = ColorUnknown
 		header.icc = icc
 		header.hasColor = true
@@ -1342,9 +1268,6 @@ func (r *markerReader) next(ctx context.Context) (markerSegment, error) {
 	if int64(length) > r.end-r.position {
 		return result, io.ErrUnexpectedEOF
 	}
-	if uint64(length) > r.limits.MaxMemoryBytes {
-		return result, &LimitError{Resource: "marker memory", Limit: r.limits.MaxMemoryBytes, Required: uint64(length)}
-	}
 	if view, ok := r.source.slice(r.position, int64(length)); ok {
 		result.data = view
 		r.position += int64(length)
@@ -1373,18 +1296,10 @@ func (r *markerReader) full(ctx context.Context, data []byte) error {
 }
 
 // parseCodingMarker 读取主头或瓦片分段头中的编码参数
-// 入参: segment 标记, count 分量数, budget 元数据预算
+// 入参: segment 标记, count 分量数
 // 返回: bool 是否为编码参数, error 错误信息
-func (h *codingHeader) parseCodingMarker(segment markerSegment, count int, budget *layoutBudget) (bool, error) {
+func (h *codingHeader) parseCodingMarker(segment markerSegment, count int) (bool, error) {
 	data := segment.data
-	switch segment.code {
-	case markerCOD, markerCOC, markerQCD, markerQCC, markerRGN, markerPOC:
-		if err := budget.add(1, uint64(len(data))+256); err != nil {
-			return true, err
-		}
-	default:
-		return false, nil
-	}
 	switch segment.code {
 	case markerCOD:
 		if h.defaults != nil || len(data) < 10 || data[0]&^7 != 0 || data[1] > byte(CPRL) || binary.BigEndian.Uint16(data[2:]) == 0 || data[4] > 1 {
@@ -1455,23 +1370,22 @@ func (h *codingHeader) parseCodingMarker(segment markerSegment, count int, budge
 		var err error
 		h.progressions, err = readProgressions(data, count)
 		return true, err
+	default:
+		return false, nil
 	}
 	return true, nil
 }
 
 // addPacked 记录PPT或PPM数据位置，不复制包头内容
-// 入参: segment 标记段, budget 元数据预算
+// 入参: segment 标记段
 // 返回: error 错误信息
-func (h *codingHeader) addPacked(segment markerSegment, budget *layoutBudget) error {
+func (h *codingHeader) addPacked(segment markerSegment) error {
 	if len(segment.data) < 2 {
 		return FormatError("packed packet header length")
 	}
 	index := segment.data[0]
 	if _, exists := h.packed[index]; exists {
 		return FormatError("duplicate packed packet header index")
-	}
-	if err := budget.add(1, 64); err != nil {
-		return err
 	}
 	if h.packed == nil {
 		h.packed = make(map[byte]inputRange)
@@ -1500,10 +1414,10 @@ func (q quantization) step(band, levels int) (quantStep, error) {
 	return q.steps[band], nil
 }
 
-// readTileLengths 读取TLM各条目并限制临时索引内存
-// 入参: data 标记段内容, budget 索引预算
+// readTileLengths 读取TLM各条目
+// 入参: data 标记段内容
 // 返回: error 错误信息
-func (s *streamIndex) readTileLengths(data []byte, budget *layoutBudget) error {
+func (s *streamIndex) readTileLengths(data []byte) error {
 	if len(data) < 4 {
 		return FormatError("TLM length")
 	}
@@ -1518,12 +1432,6 @@ func (s *streamIndex) readTileLengths(data []byte, budget *layoutBudget) error {
 	}
 	count := (len(data) - 2) / width
 	for pos := 2; pos < len(data); pos += width {
-		if tileWidth == 1 && data[pos] == 255 {
-			return FormatError("TLM tile index")
-		}
-		if tileWidth == 2 && binary.BigEndian.Uint16(data[pos:]) == 65535 {
-			return FormatError("TLM tile index")
-		}
 		length := uint32(binary.BigEndian.Uint16(data[pos+tileWidth:]))
 		if lengthWidth == 4 {
 			length = binary.BigEndian.Uint32(data[pos+tileWidth:])
@@ -1532,18 +1440,15 @@ func (s *streamIndex) readTileLengths(data []byte, budget *layoutBudget) error {
 			return FormatError("TLM tile-part length")
 		}
 	}
-	if err := budget.add(1, uint64(count)*8+128); err != nil {
-		return err
-	}
 	entries := make([]tileLength, count)
 	for i := range entries {
 		pos := 2 + i*width
 		entry := &entries[i]
-		entry.tile = 65535
+		entry.tile = -1
 		if tileWidth == 1 {
-			entry.tile = uint16(data[pos])
+			entry.tile = int32(data[pos])
 		} else if tileWidth == 2 {
-			entry.tile = binary.BigEndian.Uint16(data[pos:])
+			entry.tile = int32(binary.BigEndian.Uint16(data[pos:]))
 		}
 		entry.length = uint32(binary.BigEndian.Uint16(data[pos+tileWidth:]))
 		if lengthWidth == 4 {
@@ -1558,9 +1463,9 @@ func (s *streamIndex) readTileLengths(data []byte, budget *layoutBudget) error {
 }
 
 // validateTileLengths 按Ztlm顺序核对全部SOT分段，校验后释放临时表
-// 入参: ctx 上下文, budget 索引预算
+// 入参: ctx 上下文
 // 返回: error 错误信息
-func (s *streamIndex) validateTileLengths(ctx context.Context, budget *layoutBudget) error {
+func (s *streamIndex) validateTileLengths(ctx context.Context) error {
 	if len(s.tileLengths) == 0 {
 		return ctx.Err()
 	}
@@ -1575,7 +1480,7 @@ func (s *streamIndex) validateTileLengths(ctx context.Context, budget *layoutBud
 			}
 			part := s.parts[position]
 			tile := int(entry.tile)
-			if entry.tile == 65535 {
+			if entry.tile < 0 {
 				implicit, tile = true, position
 			}
 			if tile != int(part.tile) || int64(entry.length) != part.data.offset+part.data.length-part.start {
@@ -1597,15 +1502,6 @@ func (s *streamIndex) validateTileLengths(ctx context.Context, budget *layoutBud
 			}
 		}
 	}
-	s.releaseTileLengths(budget)
-	return nil
-}
-
-// releaseTileLengths 释放TLM临时索引及其内存预算
-// 入参: budget 索引预算
-func (s *streamIndex) releaseTileLengths(budget *layoutBudget) {
-	for _, entries := range s.tileLengths {
-		budget.used -= uint64(cap(entries))*8 + 128
-	}
 	s.tileLengths = nil
+	return nil
 }

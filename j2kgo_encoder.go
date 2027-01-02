@@ -47,7 +47,6 @@ type encodingPlan struct {
 	plm         bool
 	ppm         bool
 	workers     int
-	limits      Limits
 }
 
 // componentEncoding 保存分量专用的编码及量化参数
@@ -83,8 +82,8 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	if err != nil {
 		return err
 	}
-	return encodeImage(ctx, w, plan, func(index int, limits Limits) (*Raster, uint64, error) {
-		return raster, 0, nil
+	return encodeImage(ctx, w, plan, func(index int) (*Raster, bool, error) {
+		return raster, false, nil
 	})
 }
 
@@ -110,16 +109,12 @@ func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *Encode
 	if err != nil {
 		return err
 	}
-	return encodeImage(ctx, w, plan, func(index int, limits Limits) (*Raster, uint64, error) {
-		raster, err := standardImageTile(ctx, m, info, plan.tileBounds(index), limits)
+	return encodeImage(ctx, w, plan, func(index int) (*Raster, bool, error) {
+		raster, err := standardImageTile(ctx, m, info, plan.tileBounds(index))
 		if err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
-		memory := rasterMetadataSize(info)
-		for _, c := range raster.components {
-			memory += uint64(len(c.data))
-		}
-		return raster, memory, nil
+		return raster, true, nil
 	})
 }
 
@@ -132,6 +127,9 @@ func makeEncodingPlanContext(ctx context.Context, info Info, opts *EncodeOptions
 	}
 	if err := validateInfo(info); err != nil {
 		return encodingPlan{}, err
+	}
+	if len(info.Components) > 21832 {
+		return encodingPlan{}, FormatError("component count exceeds SIZ marker length")
 	}
 	if len(info.Components) > 16383 && hasRegistration(info) {
 		return encodingPlan{}, FormatError("component registration exceeds marker length")
@@ -155,7 +153,7 @@ func makeEncodingPlanContext(ctx context.Context, info Info, opts *EncodeOptions
 	if options.CodeBlockSize.X < 4 || options.CodeBlockSize.Y < 4 || options.CodeBlockSize.X > 1024 || options.CodeBlockSize.Y > 1024 || !powerOfTwo(options.CodeBlockSize.X) || !powerOfTwo(options.CodeBlockSize.Y) || options.CodeBlockSize.X*options.CodeBlockSize.Y > 4096 {
 		return encodingPlan{}, fmt.Errorf("invalid code-block size")
 	}
-	plan := encodingPlan{info: info, format: options.Format, tileSize: options.TileSize, workers: options.Workers, limits: options.Limits.normalized()}
+	plan := encodingPlan{info: info, format: options.Format, tileSize: options.TileSize, workers: options.Workers}
 	plan.encodingParameters = encodingParameters{progression: options.Progression, layerCount: 1, sop: options.SOP, eph: options.EPH}
 	plan.partPackets = options.TilePartPackets
 	plan.tlm = options.TLM
@@ -179,28 +177,18 @@ func makeEncodingPlanContext(ctx context.Context, info Info, opts *EncodeOptions
 		}
 	}
 	if len(options.Layers) > 0 {
-		memory := uint64(len(options.Layers)) * 8
-		if memory >= plan.limits.MaxMemoryBytes {
-			return encodingPlan{}, &LimitError{Resource: "quality layer memory", Limit: plan.limits.MaxMemoryBytes, Required: memory + 1}
-		}
 		plan.layers = append([]Layer(nil), options.Layers...)
 		plan.layerCount = len(plan.layers)
-		plan.limits.MaxMemoryBytes -= memory
 	}
 	plan.columns, plan.rows = ceilDiv(info.Bounds.Max.X-plan.tileOrigin.X, plan.tileSize.X), ceilDiv(info.Bounds.Max.Y-plan.tileOrigin.Y, plan.tileSize.Y)
-	if _, err := checkedProduct("tile count", uint64(plan.columns), uint64(plan.rows), 65535); err != nil {
-		return encodingPlan{}, err
+	if _, err := checkedMul(uint64(plan.columns), uint64(plan.rows), 65536); err != nil {
+		return encodingPlan{}, FormatError("tile count exceeds SOT index range")
 	}
 	minimum := min(plan.tileSize.X, plan.tileSize.Y)
-	var samples uint64
+	maxInt := uint64(^uint(0) >> 1)
 	for _, c := range info.Components {
 		bounds := componentBounds(info.Bounds, c)
-		n, err := checkedProduct("samples", uint64(bounds.Dx()), uint64(bounds.Dy()), plan.limits.MaxSamples)
-		if err != nil {
-			return encodingPlan{}, err
-		}
-		samples, err = checkTotal("samples", samples, n, plan.limits.MaxSamples)
-		if err != nil {
+		if _, err := checkedMul(uint64(bounds.Dx()), uint64(bounds.Dy()), maxInt); err != nil {
 			return encodingPlan{}, err
 		}
 		minimum = min(minimum, max(1, plan.tileSize.X/int(c.XStep)), max(1, plan.tileSize.Y/int(c.YStep)))
@@ -218,11 +206,6 @@ func makeEncodingPlanContext(ctx context.Context, info Info, opts *EncodeOptions
 	if len(options.PrecinctSizes) != 0 && len(options.PrecinctSizes) != levels+1 {
 		return encodingPlan{}, fmt.Errorf("precinct count must match resolution count")
 	}
-	memory := uint64(levels+1) * 16
-	if memory >= plan.limits.MaxMemoryBytes {
-		return encodingPlan{}, &LimitError{Resource: "encoding parameter memory", Limit: plan.limits.MaxMemoryBytes, Required: memory + 1}
-	}
-	plan.limits.MaxMemoryBytes -= memory
 	plan.coding = codingStyle{levels: levels, blockSize: options.CodeBlockSize, style: options.CodeBlockStyle, reversible: options.Wavelet == Wavelet53, precincts: make([]image.Point, levels+1)}
 	for level := range plan.coding.precincts {
 		size := image.Pt(32768, 32768)
@@ -478,11 +461,11 @@ func standardImageInfo(m image.Image) Info {
 }
 
 // standardImageTile 按分量精度提取单个瓦片的样本，对RGBA/YCbCr/CMYK等标准图像直读源平面与SIMD单趟解交错
-// 入参: ctx 上下文, m 图像, info 图像信息, bounds 瓦片边界, limits 资源限制
+// 入参: ctx 上下文, m 图像, info 图像信息, bounds 瓦片边界
 // 返回: *Raster 瓦片样本, error 错误信息
-func standardImageTile(ctx context.Context, m image.Image, info Info, bounds image.Rectangle, limits Limits) (*Raster, error) {
+func standardImageTile(ctx context.Context, m image.Image, info Info, bounds image.Rectangle) (*Raster, error) {
 	info.Bounds = bounds
-	raster, err := newRasterContext(ctx, info, limits)
+	raster, err := newRasterExtentPooled(ctx, info, bounds, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +512,7 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for left := bounds.Min.X; left < bounds.Max.X; {
 			if err := ctx.Err(); err != nil {
+				raster.release()
 				return nil, err
 			}
 			right := left + min(4096, bounds.Max.X-left)
@@ -659,6 +643,7 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 					if native {
 						raster.components[c].setSample(x, y, values[c])
 					} else if err := raster.components[c].SetSample(x, y, values[c]); err != nil {
+						raster.release()
 						return nil, err
 					}
 				}
@@ -667,6 +652,7 @@ func standardImageTile(ctx context.Context, m image.Image, info Info, bounds ima
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		raster.release()
 		return nil, err
 	}
 	return raster, nil
@@ -893,9 +879,9 @@ func standardPixel(m image.Image, x, y int) [4]int64 {
 }
 
 // overrideCoding 将分量选项应用到默认编码参数
-// 入参: base 默认参数, option 分量选项, budget 参数内存预算
+// 入参: base 默认参数, option 分量选项
 // 返回: codingStyle 合并后的参数, error 错误信息
-func overrideCoding(base codingStyle, option ComponentOptions, budget *layoutBudget) (codingStyle, error) {
+func overrideCoding(base codingStyle, option ComponentOptions) (codingStyle, error) {
 	coding := base
 	if option.Wavelet != nil {
 		if *option.Wavelet > Wavelet97 {
@@ -928,9 +914,6 @@ func overrideCoding(base codingStyle, option ComponentOptions, budget *layoutBud
 	if len(option.PrecinctSizes) != 0 && len(option.PrecinctSizes) != coding.levels+1 {
 		return codingStyle{}, fmt.Errorf("precinct count must match resolution count")
 	}
-	if err := budget.add(uint64(coding.levels+1), 16); err != nil {
-		return codingStyle{}, err
-	}
 	coding.precincts = make([]image.Point, coding.levels+1)
 	for level := range coding.precincts {
 		size := image.Pt(32768, 32768)
@@ -946,9 +929,9 @@ func overrideCoding(base codingStyle, option ComponentOptions, budget *layoutBud
 }
 
 // makeEncodingQuantization 校验量化选项并复制子带参数
-// 入参: options 量化选项, coding 编码参数, budget 参数内存预算
+// 入参: options 量化选项, coding 编码参数
 // 返回: quantization 量化参数, error 错误信息
-func makeEncodingQuantization(options *Quantization, coding codingStyle, budget *layoutBudget) (quantization, error) {
+func makeEncodingQuantization(options *Quantization, coding codingStyle) (quantization, error) {
 	if options.Style > QuantizationExpounded || options.GuardBits > 7 || (options.Style == QuantizationNone) != coding.reversible {
 		return quantization{}, fmt.Errorf("invalid quantization style or guard bits")
 	}
@@ -958,9 +941,6 @@ func makeEncodingQuantization(options *Quantization, coding codingStyle, budget 
 	}
 	if len(options.Steps) != count {
 		return quantization{}, fmt.Errorf("quantization step count does not match coding style")
-	}
-	if err := budget.add(1, 48+uint64(count)*16); err != nil {
-		return quantization{}, err
 	}
 	q := quantization{kind: uint8(options.Style), guard: int(options.GuardBits), steps: make([]quantStep, count)}
 	for i, step := range options.Steps {
@@ -987,9 +967,9 @@ func equalQuantization(a, b quantization) bool {
 }
 
 // makeROIMask 将参考网格区域映射到小波系数，包含逆变换依赖的邻域
-// 入参: ctx 上下文, layout 分量分区, info 分量信息, regions 优先区域, budget 内存预算
+// 入参: ctx 上下文, layout 分量分区, info 分量信息, regions 优先区域
 // 返回: []bool 与变换缓冲顺序一致的掩码，nil表示无相交样本, error 错误信息
-func makeROIMask(ctx context.Context, layout *componentLayout, info ComponentInfo, regions []image.Rectangle, budget *layoutBudget) ([]bool, error) {
+func makeROIMask(ctx context.Context, layout *componentLayout, info ComponentInfo, regions []image.Rectangle) ([]bool, error) {
 	var mask []bool
 	for _, area := range regions {
 		if err := ctx.Err(); err != nil {
@@ -1000,8 +980,8 @@ func makeROIMask(ctx context.Context, layout *componentLayout, info ComponentInf
 			continue
 		}
 		if mask == nil {
-			count := uint64(layout.bounds.Dx()) * uint64(layout.bounds.Dy())
-			if err := budget.add(count, 1); err != nil {
+			count, err := checkedMul(uint64(layout.bounds.Dx()), uint64(layout.bounds.Dy()), uint64(^uint(0)>>1))
+			if err != nil {
 				return nil, err
 			}
 			mask = make([]bool, int(count))
@@ -1049,7 +1029,7 @@ func makeROIMask(ctx context.Context, layout *componentLayout, info ComponentInf
 // 入参: plan 编码参数, packets 每层数据包数, layers 累计层数
 // 返回: uint64 字节数, error 错误信息
 func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, error) {
-	count, err := checkedProduct("packet count", packets, uint64(layers), math.MaxUint64)
+	count, err := checkedMul(packets, uint64(layers), math.MaxUint64)
 	if err != nil {
 		return 0, err
 	}
@@ -1058,7 +1038,7 @@ func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, erro
 		parts = (count-1)/uint64(plan.partPackets) + 1
 	}
 	if parts > 255 {
-		return 0, &LimitError{Resource: "encoded tile-parts", Limit: 255, Required: parts}
+		return 0, FormatError("encoded tile-parts exceed 255")
 	}
 	if plan.plm {
 		perPart := count
@@ -1066,7 +1046,7 @@ func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, erro
 			perPart = min(perPart, uint64(plan.partPackets))
 		}
 		if perPart > 255 {
-			return 0, &LimitError{Resource: "PLM tile-part bytes", Limit: 255, Required: perPart}
+			return 0, FormatError("PLM tile-part length exceeds 255 bytes")
 		}
 	}
 	size := uint64(1)
@@ -1076,7 +1056,7 @@ func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, erro
 	if plan.eph {
 		size += 2
 	}
-	length, err := checkedProduct("packet header bytes", count, size, math.MaxUint64)
+	length, err := checkedMul(count, size, math.MaxUint64)
 	if err != nil {
 		return 0, err
 	}
@@ -1108,7 +1088,7 @@ func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, erro
 			if plan.ppm {
 				cost += 9
 			}
-			length, err = checkTotal("layer header bytes", length, cost, math.MaxUint64)
+			length, err = checkedAdd(length, cost, math.MaxUint64)
 			if err != nil {
 				return 0, err
 			}
@@ -1116,12 +1096,12 @@ func emptyLayerCost(plan encodingPlan, packets uint64, layers int) (uint64, erro
 		}
 	}
 	if plan.plm {
-		length, err = checkTotal("layer header bytes", length, count+parts*6, math.MaxUint64)
+		length, err = checkedAdd(length, count+parts*6, math.MaxUint64)
 		if err != nil {
 			return 0, err
 		}
 	}
-	return checkTotal("layer header bytes", length, parts*14, math.MaxUint64)
+	return checkedAdd(length, parts*14, math.MaxUint64)
 }
 
 // fillMQPassRates 根据编码段各遍累计移位数直接计算截断码长，无需二次MQ解码
@@ -1319,21 +1299,17 @@ func (p encodingPlan) maxLevels() int {
 // 入参: quant 默认量化参数, options 分量选项
 // 返回: error 错误信息
 func (p *encodingPlan) setComponents(quant *Quantization, options []ComponentOptions) error {
-	budget := layoutBudget{limit: p.limits.MaxMemoryBytes}
 	if len(options) > len(p.info.Components) {
 		return fmt.Errorf("too many component options")
 	}
 	if quant != nil {
-		q, err := makeEncodingQuantization(quant, p.coding, &budget)
+		q, err := makeEncodingQuantization(quant, p.coding)
 		if err != nil {
 			return err
 		}
 		p.quant = &q
 	}
 	if len(options) > 0 {
-		if err := budget.add(uint64(len(options)), 256); err != nil {
-			return err
-		}
 		p.components = make(map[int]componentEncoding, len(options))
 	}
 	for _, option := range options {
@@ -1343,14 +1319,14 @@ func (p *encodingPlan) setComponents(quant *Quantization, options []ComponentOpt
 		if _, ok := p.components[option.Index]; ok {
 			return fmt.Errorf("duplicate component options")
 		}
-		coding, err := overrideCoding(p.coding, option, &budget)
+		coding, err := overrideCoding(p.coding, option)
 		if err != nil {
 			return fmt.Errorf("component %d: %w", option.Index, err)
 		}
 		var q quantization
 		switch {
 		case option.Quantization != nil:
-			q, err = makeEncodingQuantization(option.Quantization, coding, &budget)
+			q, err = makeEncodingQuantization(option.Quantization, coding)
 		case p.quant != nil:
 			q = *p.quant
 			if q.kind != 1 {
@@ -1363,19 +1339,13 @@ func (p *encodingPlan) setComponents(quant *Quantization, options []ComponentOpt
 				return fmt.Errorf("component %d quantization does not match wavelet", option.Index)
 			}
 		default:
-			if err = budget.add(uint64(3*coding.levels+1), 16); err == nil {
-				q = encodingQuantization(p.info.Components[option.Index].Precision, coding)
-			}
+			q = encodingQuantization(p.info.Components[option.Index].Precision, coding)
 		}
 		if err != nil {
 			return fmt.Errorf("component %d: %w", option.Index, err)
 		}
 		p.components[option.Index] = componentEncoding{coding: coding, quant: q}
 	}
-	if budget.used >= p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "encoding parameter memory", Limit: p.limits.MaxMemoryBytes, Required: budget.used + 1}
-	}
-	p.limits.MaxMemoryBytes -= budget.used
 	return nil
 }
 
@@ -1390,10 +1360,6 @@ func (p *encodingPlan) prepareLayerBudgets(ctx context.Context) error {
 		return nil
 	}
 	count := p.columns * p.rows
-	memory := uint64(count)*16 + uint64(len(p.layers))*8
-	if memory >= p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "layer budget memory", Limit: p.limits.MaxMemoryBytes, Required: memory + 1}
-	}
 	costs := make([]tileLayerCost, count)
 	totals := make([]uint64, len(p.layers))
 	for index := range count {
@@ -1411,18 +1377,17 @@ func (p *encodingPlan) prepareLayerBudgets(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			bytes, err = checkTotal("layer header bytes", bytes, cost.roi+local.parameterBytes, math.MaxUint64)
+			bytes, err = checkedAdd(bytes, cost.roi+local.parameterBytes, math.MaxUint64)
 			if err != nil {
 				return err
 			}
-			totals[layer], err = checkTotal("layer header bytes", totals[layer], bytes, math.MaxUint64)
+			totals[layer], err = checkedAdd(totals[layer], bytes, math.MaxUint64)
 			if err != nil {
 				return err
 			}
 		}
 	}
 	p.tileCosts, p.layerCosts = costs, totals
-	p.limits.MaxMemoryBytes -= memory
 	return nil
 }
 
@@ -1445,11 +1410,11 @@ func (p encodingPlan) tileLayerCost(ctx context.Context, index int) (tileLayerCo
 			}
 			x := uint64(ceilDiv(r.Max.X, size.X) - r.Min.X/size.X)
 			y := uint64(ceilDiv(r.Max.Y, size.Y) - r.Min.Y/size.Y)
-			packets, err := checkedProduct("packet count", x, y, math.MaxUint64)
+			packets, err := checkedMul(x, y, math.MaxUint64)
 			if err != nil {
 				return tileLayerCost{}, err
 			}
-			result.packets, err = checkTotal("packet count", result.packets, packets, math.MaxUint64)
+			result.packets, err = checkedAdd(result.packets, packets, math.MaxUint64)
 			if err != nil {
 				return tileLayerCost{}, err
 			}
@@ -1483,14 +1448,6 @@ func (p *encodingPlan) setROI(regions []image.Rectangle) error {
 	if count == 0 {
 		return nil
 	}
-	memory, err := checkedProduct("ROI region memory", uint64(count), 32, p.limits.MaxMemoryBytes)
-	if err != nil {
-		return err
-	}
-	if memory == p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "ROI region memory", Limit: p.limits.MaxMemoryBytes, Required: memory + 1}
-	}
-	p.limits.MaxMemoryBytes -= memory
 	p.roi = make([]image.Rectangle, 0, count)
 	for _, region := range regions {
 		if region.Overlaps(p.info.Bounds) {
@@ -1520,10 +1477,6 @@ func (t *tileEncoding) allocateLayers(ctx context.Context, plan encodingPlan, in
 	if err != nil {
 		return err
 	}
-	defer func() { t.budget.used -= uint64(len(targets)) * 8 }()
-	if err := t.budget.add(uint64(t.blockCount), uint64(plan.layerCount)*24); err != nil {
-		return err
-	}
 	t.layerCount = plan.layerCount
 	t.layerPts = make([]ratePoint, t.blockCount*plan.layerCount)
 	totalSlopes := 0
@@ -1532,11 +1485,6 @@ func (t *tileEncoding) allocateLayers(ctx context.Context, plan encodingPlan, in
 			totalSlopes += n - 1
 		}
 	}
-	slopeMem := uint64(totalSlopes) * 16
-	if err := t.budget.add(1, slopeMem); err != nil {
-		return err
-	}
-	defer func() { t.budget.used -= slopeMem }()
 	allSlopes := make([]float64, totalSlopes)
 	candidates := make([]float64, 0, totalSlopes)
 	pos := 0
@@ -1581,27 +1529,34 @@ func (t *tileEncoding) allocateLayers(ctx context.Context, plan encodingPlan, in
 		target := targets[layer]
 		partial := plan
 		partial.layerCount = layer + 1
-		t.selectLayer(layer, 0, true)
-		length, err := t.layerSize(ctx, partial)
-		if err != nil {
-			return err
-		}
-		if length <= target {
-			continue
-		}
 		t.restoreLayer(layer)
-		length, err = t.layerSize(ctx, partial)
+		emptyLen, err := t.layerSize(ctx, partial)
 		if err != nil {
 			return err
 		}
-		if length > target {
-			return fmt.Errorf("quality layer %d: %w", layer+1, &LimitError{Resource: "encoded layer bytes", Limit: target, Required: length})
+		if emptyLen > target {
+			return fmt.Errorf("quality layer %d: target %d bytes below minimum header %d bytes", layer+1, target, emptyLen)
+		}
+		maxAdded := target - emptyLen
+		fullAdded := t.selectLayer(layer, 0, true)
+		if fullAdded <= maxAdded {
+			length, err := t.layerSize(ctx, partial)
+			if err != nil {
+				return err
+			}
+			if length <= target {
+				continue
+			}
 		}
 		lo, hi := 0, len(candidates)
 		for lo < hi {
 			mid := lo + (hi-lo)/2
-			t.selectLayer(layer, candidates[mid], false)
-			length, err = t.layerSize(ctx, partial)
+			added := t.selectLayer(layer, candidates[mid], false)
+			if added > maxAdded {
+				lo = mid + 1
+				continue
+			}
+			length, err := t.layerSize(ctx, partial)
 			if err != nil {
 				return err
 			}
@@ -1620,9 +1575,9 @@ func (t *tileEncoding) allocateLayers(ctx context.Context, plan encodingPlan, in
 	return ctx.Err()
 }
 
-// layerTargets 为后续质量层的空包和分段头预留空间，计算各层可用预算
+// layerTargets 为后续质量层的空包和分段头预留空间，计算各层可用码率目标
 // 入参: ctx 上下文, plan 编码参数, index 瓦片索引
-// 返回: []uint64 各层字节上限，使用后须归还内存预算, error 错误信息
+// 返回: []uint64 各层字节上限, error 错误信息
 func (t *tileEncoding) layerTargets(ctx context.Context, plan encodingPlan, index int) ([]uint64, error) {
 	if len(plan.layers) == 0 {
 		return nil, nil
@@ -1634,22 +1589,13 @@ func (t *tileEncoding) layerTargets(ctx context.Context, plan encodingPlan, inde
 		}
 		for _, resolution := range component.resolutions {
 			var err error
-			packets, err = checkTotal("packet count", packets, uint64(len(resolution.precincts)), math.MaxUint64)
+			packets, err = checkedAdd(packets, uint64(len(resolution.precincts)), math.MaxUint64)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := t.budget.add(uint64(len(plan.layers)), 8); err != nil {
-		return nil, err
-	}
 	targets := make([]uint64, len(plan.layers))
-	complete := false
-	defer func() {
-		if !complete {
-			t.budget.used -= uint64(len(targets)) * 8
-		}
-	}()
 	margin := uint64(math.MaxUint64)
 	roi := t.roiHeaderSize() + plan.parameterBytes
 	for layer := len(plan.layers) - 1; layer >= 0; layer-- {
@@ -1663,26 +1609,27 @@ func (t *tileEncoding) layerTargets(ctx context.Context, plan encodingPlan, inde
 		if err != nil {
 			return nil, err
 		}
-		cost, err = checkTotal("layer header bytes", cost, roi, math.MaxUint64)
+		cost, err = checkedAdd(cost, roi, math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
 		target := plan.layerBudget(plan.layers[layer].BitsPerPixel, index, layer)
 		if cost > target {
-			return nil, fmt.Errorf("quality layer %d: %w", layer+1, &LimitError{Resource: "encoded layer bytes", Limit: target, Required: cost})
+			return nil, fmt.Errorf("quality layer %d: target %d bytes below minimum header %d bytes", layer+1, target, cost)
 		}
 		margin = min(margin, target-cost)
 		targets[layer] = cost + margin
 	}
-	complete = true
 	return targets, nil
 }
 
-// selectLayer 使用预计算斜率表零除法选择码块截断点，保留前层结果并限制新增编码遍数
+// selectLayer 使用预计算斜率表零除法选择码块截断点并累计当前层新增纯码字字节数，保留前层结果并限制新增编码遍数
 // 入参: layer 层索引, threshold 斜率阈值, full 是否忽略阈值并保留允许的最多编码遍
-func (t *tileEncoding) selectLayer(layer int, threshold float64, full bool) {
+// 返回: uint64 当前层新增纯码字字节下界
+func (t *tileEncoding) selectLayer(layer int, threshold float64, full bool) uint64 {
 	stride := t.layerCount
 	hasPrefixes := len(t.prefixes) > 0
+	var added uint64
 	for b := range t.blockCount {
 		var selected ratePoint
 		if full {
@@ -1701,22 +1648,27 @@ func (t *tileEncoding) selectLayer(layer int, threshold float64, full bool) {
 			}
 		}
 		base := b * stride
-		if layer > 0 && selected.passes < t.layerPts[base+layer-1].passes {
-			selected = t.layerPts[base+layer-1]
+		var prev ratePoint
+		if layer > 0 {
+			prev = t.layerPts[base+layer-1]
+			if selected.passes < prev.passes {
+				selected = prev
+			}
 		}
 		if hasPrefixes {
 			if points := t.prefixes[b]; len(points) > 0 {
-				limit := 164
-				if layer > 0 {
-					limit += t.layerPts[base+layer-1].passes
-				}
+				limit := 164 + prev.passes
 				if selected.passes > limit {
 					selected = points[limit]
 				}
 			}
 		}
 		t.layerPts[base+layer] = selected
+		if selected.rate > prev.rate {
+			added += uint64(selected.rate - prev.rate)
+		}
 	}
+	return added
 }
 
 // restoreLayer 撤销当前层新增的编码遍，恢复上一层的截断点
@@ -1754,7 +1706,7 @@ func (t *tileEncoding) layerSize(ctx context.Context, plan encodingPlan) (uint64
 		}
 		packets++
 		if parts > 255 {
-			return &LimitError{Resource: "encoded tile-parts", Limit: 255, Required: parts}
+			return FormatError("encoded tile-parts exceed 255")
 		}
 		if plan.ppt || plan.ppm {
 			if _, err := packed.add(header); err != nil {
@@ -1763,7 +1715,7 @@ func (t *tileEncoding) layerSize(ctx context.Context, plan encodingPlan) (uint64
 			length -= uint64(header)
 		}
 		if plan.plt {
-			if err := table.add(length, nil); err != nil {
+			if err := table.add(length, false); err != nil {
 				return err
 			}
 		}

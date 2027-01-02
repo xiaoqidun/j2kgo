@@ -45,6 +45,15 @@ const (
 	ictFwdCrR64    float64 = 0.5
 	ictFwdCrG64    float64 = 0.41869
 	ictFwdCrB64    float64 = 0.08131
+	ictFwdYR32     float32 = 0.299
+	ictFwdYG32     float32 = 0.587
+	ictFwdYB32     float32 = 0.114
+	ictFwdCbR32    float32 = -0.16875
+	ictFwdCbG32    float32 = 0.33126
+	ictFwdCbB32    float32 = 0.5
+	ictFwdCrR32    float32 = 0.5
+	ictFwdCrG32    float32 = 0.41869
+	ictFwdCrB32    float32 = 0.08131
 	rctI64Range    int64   = 1 << 60
 	syccQ16CrR     int32   = 91881
 	syccQ16CbG     int32   = -22553
@@ -53,12 +62,37 @@ const (
 	syccQ16Half    int32   = 32768
 )
 
-// w97InvF64Consts、w97FwdF64Consts与w97InvF32Consts保存9/7融合SIMD核的精确常量表
+// w97InvF64Consts、w97FwdF64Consts、w97InvF32Consts与w97FwdF32Consts保存9/7融合SIMD核的精确常量表
 var (
 	w97InvF64Consts = [6]float64{liftScale, invLiftScale, -liftDelta, -liftGamma, -liftBeta, -liftAlpha}
 	w97FwdF64Consts = [6]float64{invLiftScale, liftScale, liftAlpha, liftBeta, liftGamma, liftDelta}
 	w97InvF32Consts = [6]float32{liftScale32, invLiftScale32, -liftDelta32, -liftGamma32, -liftBeta32, -liftAlpha32}
+	w97FwdF32Consts = [6]float32{invLiftScale32, liftScale32, liftAlpha32, liftBeta32, liftGamma32, liftDelta32}
+	w97InvF32Vec    = [48]float32{
+		liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32,
+		invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32,
+		-liftDelta32, -liftDelta32, -liftDelta32, -liftDelta32, -liftDelta32, -liftDelta32, -liftDelta32, -liftDelta32,
+		-liftGamma32, -liftGamma32, -liftGamma32, -liftGamma32, -liftGamma32, -liftGamma32, -liftGamma32, -liftGamma32,
+		-liftBeta32, -liftBeta32, -liftBeta32, -liftBeta32, -liftBeta32, -liftBeta32, -liftBeta32, -liftBeta32,
+		-liftAlpha32, -liftAlpha32, -liftAlpha32, -liftAlpha32, -liftAlpha32, -liftAlpha32, -liftAlpha32, -liftAlpha32,
+	}
+	w97FwdF32Vec = [48]float32{
+		invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32, invLiftScale32,
+		liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32, liftScale32,
+		liftAlpha32, liftAlpha32, liftAlpha32, liftAlpha32, liftAlpha32, liftAlpha32, liftAlpha32, liftAlpha32,
+		liftBeta32, liftBeta32, liftBeta32, liftBeta32, liftBeta32, liftBeta32, liftBeta32, liftBeta32,
+		liftGamma32, liftGamma32, liftGamma32, liftGamma32, liftGamma32, liftGamma32, liftGamma32, liftGamma32,
+		liftDelta32, liftDelta32, liftDelta32, liftDelta32, liftDelta32, liftDelta32, liftDelta32, liftDelta32,
+	}
+	ictFwdF32Consts = [8]float32{ictFwdYR32, ictFwdYG32, ictFwdYB32, ictFwdCbR32, ictFwdCbG32, ictFwdCbB32, ictFwdCrG32, ictFwdCrB32}
 )
+
+// loadStripeResult 保存向量化码块4行条带加载的幅度或掩码、符号写脏标志与平方失真累加值
+type loadStripeResult struct {
+	orMag    uint32
+	negOr    uint32
+	initBase float64
+}
 
 // lift53InvPredictRowGeneric 纯Go执行单行5/3垂直逆变换偶位预测步骤
 // 入参: dst 目标偶位行, a 上相邻奇位行, b 下相邻奇位行
@@ -1206,6 +1240,115 @@ func dequantStripeF64U32ColGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 
 	}
 }
 
+// dequantStripeF32U32ColSPPGeneric 纯Go按colVisMask双中点选择将SPP截断条带反量化写回4行float32目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func dequantStripeF32U32ColSPPGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float32, visHalf, unvisHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]float32{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		visBits := col >> 16
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				half := unvisHalf
+				if (visBits>>uint(r))&1 != 0 {
+					half = visHalf
+				}
+				val := float32((float64(v) + half) * scale)
+				dsts[r][cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+			}
+		}
+	}
+}
+
+// storeStripeI32U32ColSPPGeneric 纯Go按colVisMask双中点选择将SPP截断条带无损幅度写回4行int32目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visMid 末遍已访问中点位掩码, unvisMid 末遍未访问中点位掩码
+func storeStripeI32U32ColSPPGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []int32, visMid, unvisMid uint32) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]int32{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		visBits := col >> 16
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				mid := unvisMid
+				if (visBits>>uint(r))&1 != 0 {
+					mid = visMid
+				}
+				val := int32(v | mid)
+				neg := -int32((negBits >> uint(r)) & 1)
+				dsts[r][cx] = (val ^ neg) - neg
+			}
+		}
+	}
+}
+
+// dequantStripeF64U32ColSPPGeneric 纯Go按colVisMask双中点选择将SPP截断条带反量化写回4行float64目标切片
+// 入参: cols 条带列状态切片, mag32 条带列优先32位幅度切片, dst0 第0行目标, dst1 第1行目标, dst2 第2行目标, dst3 第3行目标, visHalf 末遍已访问中点偏移, unvisHalf 末遍未访问中点偏移, scale 量化步长
+func dequantStripeF64U32ColSPPGeneric(cols, mag32 []uint32, dst0, dst1, dst2, dst3 []float64, visHalf, unvisHalf, scale float64) {
+	n := len(cols)
+	if n == 0 {
+		return
+	}
+	_ = mag32[n*4-1]
+	_ = dst0[n-1]
+	_ = dst1[n-1]
+	_ = dst2[n-1]
+	_ = dst3[n-1]
+	dsts := [4][]float64{dst0, dst1, dst2, dst3}
+	for cx, col := range cols {
+		sig := (col >> 1) & 0xf
+		if sig == 0 {
+			continue
+		}
+		negBits := col >> 9
+		visBits := col >> 16
+		mCol := cx << 2
+		for sig != 0 {
+			r := bits.TrailingZeros32(sig)
+			sig &= sig - 1
+			if v := mag32[mCol+r]; v != 0 {
+				half := unvisHalf
+				if (visBits>>uint(r))&1 != 0 {
+					half = visHalf
+				}
+				val := (float64(v) + half) * scale
+				dsts[r][cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
+			}
+		}
+	}
+}
+
 // waveletRows53InverseInterleaved4TailI32 完成4行交错5/3水平逆变换的尾标量循环与边界写出
 // 入参: data 连续4行起点, stride 行跨度, w 有效宽度, even 起点奇偶性, srcOff 读起点偏移, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4行状态数组
 func waveletRows53InverseInterleaved4TailI32(data []int32, stride, w, even, srcOff, mainPairs, donePairs int, state *[8]int32) {
@@ -1807,5 +1950,312 @@ func iccMatrix3x3F64Generic(dstR, dstG, dstB, srcR, srcG, srcB []float64, mat *[
 		dstR[i] = (float64(m00*lr) + float64(m01*lg)) + float64(m02*lb)
 		dstG[i] = (float64(m10*lr) + float64(m11*lg)) + float64(m12*lb)
 		dstB[i] = (float64(m20*lr) + float64(m21*lg)) + float64(m22*lb)
+	}
+}
+
+// ictForwardF32Generic 纯Go执行float32不可逆分量正变换，显式禁止FMA保证跨架构逐位一致
+// 入参: r 红/亮度输出平面, g 绿/蓝差输出平面, b 蓝/红差输出平面
+func ictForwardF32Generic(r, g, b []float32) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		rv, gv, bv := r[i], g[i], b[i]
+		r[i] = (float32(ictFwdYR32*rv) + float32(ictFwdYG32*gv)) + float32(ictFwdYB32*bv)
+		g[i] = (float32(ictFwdCbR32*rv) - float32(ictFwdCbG32*gv)) + float32(ictFwdCbB32*bv)
+		b[i] = (float32(ictFwdCrR32*rv) - float32(ictFwdCrG32*gv)) - float32(ictFwdCrB32*bv)
+	}
+}
+
+// waveletRow97ForwardF32Tail 完成单行交错float32水平9/7正变换的尾对标量推进、边界收尾及高频回拷
+// 入参: row 原位输出行, hiScratch 高频暂存缓冲, even 起点奇偶性, lowCount 低频样本数, highCount 高频样本数, srcOff 源起始偏移, dstLoOff 低频输出偏移, dstHiOff 高频输出偏移, mainPairs 主循环总对数, donePairs 已向量处理对数, state 4元素流水线状态
+func waveletRow97ForwardF32Tail(row, hiScratch []float32, even, lowCount, highCount, srcOff, dstLoOff, dstHiOff, mainPairs, donePairs int, state *[4]float32) {
+	prevE0, prevO1, prevE1, prevO2 := state[0], state[1], state[2], state[3]
+	for t := donePairs; t < mainPairs; t++ {
+		s := srcOff + t*2
+		oIn, eIn := row[s], row[s+1]
+		o1 := oIn + float32(liftAlpha32*(prevE0+eIn))
+		e1 := prevE0 + float32(liftBeta32*(prevO1+o1))
+		o2 := prevO1 + float32(liftGamma32*(prevE1+e1))
+		e2 := prevE1 + float32(liftDelta32*(prevO2+o2))
+		row[dstLoOff+t] = e2 * invLiftScale32
+		hiScratch[dstHiOff+t] = prevO2 * liftScale32
+		prevE0, prevO1, prevE1, prevO2 = eIn, o1, e1, o2
+	}
+	if (even == 0 && lowCount == highCount) || (even == 1 && highCount > lowCount) {
+		o1Last := row[len(row)-1] + float32(liftAlpha32*(prevE0+prevE0))
+		e1Last := prevE0 + float32(liftBeta32*(prevO1+o1Last))
+		o2Prev := prevO1 + float32(liftGamma32*(prevE1+e1Last))
+		e2Prev := prevE1 + float32(liftDelta32*(prevO2+o2Prev))
+		o2Last := o1Last + float32(liftGamma32*(e1Last+e1Last))
+		e2Last := e1Last + float32(liftDelta32*(o2Prev+o2Last))
+		row[lowCount-2] = e2Prev * invLiftScale32
+		row[lowCount-1] = e2Last * invLiftScale32
+		hiScratch[highCount-3] = prevO2 * liftScale32
+		hiScratch[highCount-2] = o2Prev * liftScale32
+		hiScratch[highCount-1] = o2Last * liftScale32
+	} else {
+		e1Last := prevE0 + float32(liftBeta32*(prevO1+prevO1))
+		o2Last := prevO1 + float32(liftGamma32*(prevE1+e1Last))
+		e2Prev := prevE1 + float32(liftDelta32*(prevO2+o2Last))
+		e2Last := e1Last + float32(liftDelta32*(o2Last+o2Last))
+		row[lowCount-2] = e2Prev * invLiftScale32
+		row[lowCount-1] = e2Last * invLiftScale32
+		hiScratch[highCount-2] = prevO2 * liftScale32
+		hiScratch[highCount-1] = o2Last * liftScale32
+	}
+	copy(row[lowCount:], hiScratch[:highCount])
+}
+
+// lift97ColFwdStepF32Generic 纯Go执行9/7 float32垂直正变换单步融合提升（显式禁止FMA）
+// 入参: outLo 低频输出行, outHi 高频输出行, oSrc 奇源行, eSrc 偶源行, state 4行状态缓冲
+func lift97ColFwdStepF32Generic(outLo, outHi, oSrc, eSrc []float32, state *[4 * 64]float32) {
+	n := len(outLo)
+	if n == 0 {
+		return
+	}
+	_ = outHi[n-1]
+	_ = oSrc[n-1]
+	_ = eSrc[n-1]
+	sE0 := state[0:n]
+	sO1 := state[64 : 64+n]
+	sE1 := state[128 : 128+n]
+	sO2 := state[192 : 192+n]
+	for i := range n {
+		prevE0, prevO1, prevE1, prevO2 := sE0[i], sO1[i], sE1[i], sO2[i]
+		eIn := eSrc[i]
+		o1 := oSrc[i] + float32(liftAlpha32*(prevE0+eIn))
+		e1 := prevE0 + float32(liftBeta32*(prevO1+o1))
+		o2 := prevO1 + float32(liftGamma32*(prevE1+e1))
+		e2 := prevE1 + float32(liftDelta32*(prevO2+o2))
+		outLo[i] = e2 * invLiftScale32
+		outHi[i] = prevO2 * liftScale32
+		sE0[i], sO1[i], sE1[i], sO2[i] = eIn, o1, e1, o2
+	}
+}
+
+// loadEncodeStripeI32Generic 纯Go将4行int32无损系数转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, limit32 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func loadEncodeStripeI32Generic(r0, r1, r2, r3 []int32, sCols, mStripe []uint32, limit32 int32, needRates bool) (uint32, float64, bool, bool) {
+	bw := len(sCols)
+	if bw == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[bw-1]
+	_ = r1[bw-1]
+	_ = r2[bw-1]
+	_ = r3[bw-1]
+	_ = mStripe[(bw<<2)-1]
+	var stripeOr, negOr uint32
+	var initBase float64
+	for x := range bw {
+		v0, v1, v2, v3 := r0[x], r1[x], r2[x], r3[x]
+		if v0 <= -limit32 || v0 >= limit32 || v1 <= -limit32 || v1 >= limit32 || v2 <= -limit32 || v2 >= limit32 || v3 <= -limit32 || v3 >= limit32 {
+			return 0, 0, false, false
+		}
+		var negMask uint32
+		if v0 < 0 {
+			negMask |= 1 << 9
+			v0 = -v0
+		}
+		if v1 < 0 {
+			negMask |= 1 << 10
+			v1 = -v1
+		}
+		if v2 < 0 {
+			negMask |= 1 << 11
+			v2 = -v2
+		}
+		if v3 < 0 {
+			negMask |= 1 << 12
+			v3 = -v3
+		}
+		sCols[x] = negMask
+		negOr |= negMask
+		m0, m1, m2, m3 := uint32(v0), uint32(v1), uint32(v2), uint32(v3)
+		mCol := x << 2
+		mStripe[mCol] = m0
+		mStripe[mCol+1] = m1
+		mStripe[mCol+2] = m2
+		mStripe[mCol+3] = m3
+		stripeOr |= m0 | m1 | m2 | m3
+		if needRates {
+			d0, d1, d2, d3 := float64(m0), float64(m1), float64(m2), float64(m3)
+			initBase += d0*d0 + d1*d1 + d2*d2 + d3*d3
+		}
+	}
+	return stripeOr, initBase, negOr != 0, true
+}
+
+// loadEncodeStripeF32Generic 纯Go将4行float32子带系数量化并转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, invScale 量化步长倒数, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func loadEncodeStripeF32Generic(r0, r1, r2, r3 []float32, sCols, mStripe []uint32, invScale, limitF float32, needRates bool) (uint32, float64, bool, bool) {
+	bw := len(sCols)
+	if bw == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[bw-1]
+	_ = r1[bw-1]
+	_ = r2[bw-1]
+	_ = r3[bw-1]
+	_ = mStripe[(bw<<2)-1]
+	var stripeOr, negOr uint32
+	var initBase float64
+	for x := range bw {
+		q0 := r0[x] * invScale
+		q1 := r1[x] * invScale
+		q2 := r2[x] * invScale
+		q3 := r3[x] * invScale
+		if !(q0 > -limitF && q0 < limitF && q1 > -limitF && q1 < limitF && q2 > -limitF && q2 < limitF && q3 > -limitF && q3 < limitF) {
+			return 0, 0, false, false
+		}
+		v0, v1, v2, v3 := int32(q0), int32(q1), int32(q2), int32(q3)
+		var negMask uint32
+		if v0 < 0 {
+			negMask |= 1 << 9
+			v0 = -v0
+		}
+		if v1 < 0 {
+			negMask |= 1 << 10
+			v1 = -v1
+		}
+		if v2 < 0 {
+			negMask |= 1 << 11
+			v2 = -v2
+		}
+		if v3 < 0 {
+			negMask |= 1 << 12
+			v3 = -v3
+		}
+		sCols[x] = negMask
+		negOr |= negMask
+		m0, m1, m2, m3 := uint32(v0), uint32(v1), uint32(v2), uint32(v3)
+		mCol := x << 2
+		mStripe[mCol] = m0
+		mStripe[mCol+1] = m1
+		mStripe[mCol+2] = m2
+		mStripe[mCol+3] = m3
+		stripeOr |= m0 | m1 | m2 | m3
+		if needRates {
+			d0, d1, d2, d3 := float64(m0), float64(m1), float64(m2), float64(m3)
+			initBase += d0*d0 + d1*d1 + d2*d2 + d3*d3
+		}
+	}
+	return stripeOr, initBase, negOr != 0, true
+}
+
+// loadEncodeStripeF64Generic 纯Go将4行float64子带系数精确除法量化并转置写入条带列优先幅度与符号列状态
+// 入参: r0 第0行, r1 第1行, r2 第2行, r3 第3行, sCols 列打包状态切片, mStripe 条带列优先幅度切片, scale 量化步长, limitF 动态范围上限, needRates 是否累计初始失真
+// 返回: uint32 条带幅度或掩码, float64 平方失真累加值, bool 是否写入负号位, bool 是否全部位于合法动态范围
+func loadEncodeStripeF64Generic(r0, r1, r2, r3 []float64, sCols, mStripe []uint32, scale, limitF float64, needRates bool) (uint32, float64, bool, bool) {
+	bw := len(sCols)
+	if bw == 0 {
+		return 0, 0, false, true
+	}
+	_ = r0[bw-1]
+	_ = r1[bw-1]
+	_ = r2[bw-1]
+	_ = r3[bw-1]
+	_ = mStripe[(bw<<2)-1]
+	var stripeOr, negOr uint32
+	var initBase float64
+	for x := range bw {
+		q0 := r0[x] / scale
+		q1 := r1[x] / scale
+		q2 := r2[x] / scale
+		q3 := r3[x] / scale
+		if !(q0 > -limitF && q0 < limitF && q1 > -limitF && q1 < limitF && q2 > -limitF && q2 < limitF && q3 > -limitF && q3 < limitF) {
+			return 0, 0, false, false
+		}
+		v0, v1, v2, v3 := int32(q0), int32(q1), int32(q2), int32(q3)
+		var negMask uint32
+		if v0 < 0 {
+			negMask |= 1 << 9
+			v0 = -v0
+		}
+		if v1 < 0 {
+			negMask |= 1 << 10
+			v1 = -v1
+		}
+		if v2 < 0 {
+			negMask |= 1 << 11
+			v2 = -v2
+		}
+		if v3 < 0 {
+			negMask |= 1 << 12
+			v3 = -v3
+		}
+		sCols[x] = negMask
+		negOr |= negMask
+		m0, m1, m2, m3 := uint32(v0), uint32(v1), uint32(v2), uint32(v3)
+		mCol := x << 2
+		mStripe[mCol] = m0
+		mStripe[mCol+1] = m1
+		mStripe[mCol+2] = m2
+		mStripe[mCol+3] = m3
+		stripeOr |= m0 | m1 | m2 | m3
+		if needRates {
+			d0, d1, d2, d3 := float64(m0), float64(m1), float64(m2), float64(m3)
+			initBase += d0*d0 + d1*d1 + d2*d2 + d3*d3
+		}
+	}
+	return stripeOr, initBase, negOr != 0, true
+}
+
+// quantizeSRGBChunk255Generic 纯Go将线性sRGB浮点块批量精确量化为不透明小端RGBA像素
+// 入参: dst 目标RGBA行字节, r R线性强度块, g G线性强度块, b B线性强度块
+func quantizeSRGBChunk255Generic(dst []byte, r, g, b []float64) {
+	n := len(r)
+	if n == 0 {
+		return
+	}
+	_ = dst[n*4-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	base := &srgb8Tables.base
+	edge := &srgb8Tables.edge
+	for i := range n {
+		vr := r[i]
+		var qr uint32
+		if !(vr > 0) {
+			qr = 0
+		} else if vr >= 1 {
+			qr = 255
+		} else {
+			qr = uint32(base[int(vr*4096)])
+			if vr >= edge[qr] {
+				qr++
+			}
+		}
+		vg := g[i]
+		var qg uint32
+		if !(vg > 0) {
+			qg = 0
+		} else if vg >= 1 {
+			qg = 255
+		} else {
+			qg = uint32(base[int(vg*4096)])
+			if vg >= edge[qg] {
+				qg++
+			}
+		}
+		vb := b[i]
+		var qb uint32
+		if !(vb > 0) {
+			qb = 0
+		} else if vb >= 1 {
+			qb = 255
+		} else {
+			qb = uint32(base[int(vb*4096)])
+			if vb >= edge[qb] {
+				qb++
+			}
+		}
+		binary.LittleEndian.PutUint32(dst[i*4:], qr|qg<<8|qb<<16|0xff000000)
 	}
 }

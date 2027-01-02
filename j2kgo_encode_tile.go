@@ -48,26 +48,23 @@ type tileEncoding struct {
 	layerCount     int
 	rates          []blockRateData
 	prefixes       [][]ratePoint
+	dataSlabs      [][]byte
 	zeroPlanesInit bool
-	budget         layoutBudget
 }
 
 // encodeBlockArena 按瓦片批量切分码块码字、码段与率失真点切片，消除逐码块堆分配
 type encodeBlockArena struct {
-	mu          sync.Mutex
-	dataSlab    []byte
-	dataPos     int
-	dataChunk   int
-	segSlab     []blockSegment
-	segPos      int
-	segChunk    int
-	ptSlab      []ratePoint
-	ptPos       int
-	ptChunk     int
-	budgetLimit uint64
-	budgetBase  uint64
-	outputLimit uint64
-	used        uint64
+	mu        sync.Mutex
+	dataSlab  []byte
+	dataPos   int
+	dataChunk int
+	dataSlabs [][]byte
+	segSlab   []blockSegment
+	segPos    int
+	segChunk  int
+	ptSlab    []ratePoint
+	ptPos     int
+	ptChunk   int
 }
 
 // encodedBlockResult 保存并行编码后的单个码块结果及截断点
@@ -90,7 +87,6 @@ type encodeBlockTask struct {
 	scale            float64
 	distortionWeight float64
 	limit            int64
-	memory           uint64
 }
 
 // encodingParameters 保存整幅图像或单个瓦片使用的编码参数
@@ -126,11 +122,10 @@ type packedHeaderEncoding struct {
 	data    []byte
 }
 
-// newEncodeBlockArena 创建受瓦片内存预算约束的码块输出Arena
-// 入参: blockCount 码块总数, needRates 是否需要率失真点, budgetLimit 总内存上限, budgetBase 已占用基线
+// newEncodeBlockArena 创建码块输出Arena
+// 入参: blockCount 码块总数, needRates 是否需要率失真点
 // 返回: *encodeBlockArena 瓦片输出Arena
-func newEncodeBlockArena(blockCount int, needRates bool, budgetLimit, budgetBase uint64) *encodeBlockArena {
-	outputLimit := budgetLimit - budgetBase
+func newEncodeBlockArena(blockCount int, needRates bool) *encodeBlockArena {
 	dataChunk := min(max(8192, blockCount*256), 65536)
 	segChunk := max(16, blockCount)
 	ptChunk := 0
@@ -138,12 +133,9 @@ func newEncodeBlockArena(blockCount int, needRates bool, budgetLimit, budgetBase
 		ptChunk = min(max(256, blockCount*8), 8192)
 	}
 	return &encodeBlockArena{
-		dataChunk:   dataChunk,
-		segChunk:    segChunk,
-		ptChunk:     ptChunk,
-		budgetLimit: budgetLimit,
-		budgetBase:  budgetBase,
-		outputLimit: outputLimit,
+		dataChunk: dataChunk,
+		segChunk:  segChunk,
+		ptChunk:   ptChunk,
 	}
 }
 
@@ -151,15 +143,18 @@ func newEncodeBlockArena(blockCount int, needRates bool, budgetLimit, budgetBase
 // 入参: ctx Context, raster 原始图像, plan 编码参数, index 瓦片序号, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: *tileEncoding 瓦片编码状态, error 错误信息
 func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, index, workers int, pool *waveletPool) (*tileEncoding, error) {
-	tile := &tileEncoding{budget: layoutBudget{limit: plan.limits.MaxMemoryBytes}}
-	if err := tile.budget.add(uint64(len(plan.info.Components)), 256); err != nil {
-		return nil, err
-	}
+	tile := &tileEncoding{}
+	ok := false
+	defer func() {
+		if !ok {
+			tile.release()
+		}
+	}()
 	tile.layouts = make([]componentLayout, len(plan.info.Components))
 	totalBlocks := 0
 	for c, info := range plan.info.Components {
 		var err error
-		tile.layouts[c], err = makeComponentLayout(ctx, plan.tileBounds(index), info, plan.componentCoding(c), plan.componentQuantization(c), &tile.budget)
+		tile.layouts[c], err = makeComponentLayout(ctx, plan.tileBounds(index), info, plan.componentCoding(c), plan.componentQuantization(c))
 		if err != nil {
 			return nil, err
 		}
@@ -176,17 +171,12 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 		}
 	}
 	tile.blockCount = totalBlocks
-	if err := tile.budget.add(uint64(totalBlocks), 32); err != nil {
-		return nil, err
-	}
 	tile.encoded = make([]encodedBlock, totalBlocks)
 	needRates := (len(plan.layers) > 0 && plan.layers[0].BitsPerPixel > 0) || (len(plan.roi) > 0 && plan.layerCount > 1)
 	if needRates {
-		if err := tile.budget.add(uint64(totalBlocks), 48); err != nil {
-			return nil, err
-		}
 		tile.rates = make([]blockRateData, totalBlocks)
 	}
+	maxInt := uint64(^uint(0) >> 1)
 	for first := 0; first < len(tile.layouts); {
 		count := 1
 		if first == 0 && plan.mct {
@@ -198,9 +188,9 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 				planes[c].release()
 			}
 		}
-		var reserved uint64
 		reversible := tile.layouts[first].coding.reversible
 		useInt32 := reversible
+		useFloat32 := !reversible
 		if useInt32 {
 			for c := range count {
 				if plan.info.Components[first+c].Precision > 16 || tile.layouts[first+c].coding.levels > 9 {
@@ -208,9 +198,16 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 					break
 				}
 			}
+		} else {
+			for c := range count {
+				if plan.info.Components[first+c].Precision > 12 {
+					useFloat32 = false
+					break
+				}
+			}
 		}
 		elemBytes := uint64(8)
-		if useInt32 {
+		if useInt32 || useFloat32 {
 			elemBytes = 4
 		}
 		var offsets [3]int64
@@ -220,16 +217,11 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 		for c := range count {
 			component := &raster.components[first+c]
 			bounds := tile.layouts[first+c].bounds
-			n, err := checkedProduct("tile samples", uint64(bounds.Dx()), uint64(bounds.Dy()), min(plan.limits.MaxSamples, uint64(^uint(0)>>1)/elemBytes))
+			n, err := checkedMul(uint64(bounds.Dx()), uint64(bounds.Dy()), maxInt/elemBytes)
 			if err != nil {
 				releasePlanes()
 				return nil, err
 			}
-			if err := tile.budget.add(n, elemBytes); err != nil {
-				releasePlanes()
-				return nil, err
-			}
-			reserved += n * elemBytes
 			planes[c].bounds = bounds
 			planes[c].pooled = true
 			if reversible {
@@ -238,6 +230,8 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 				} else {
 					planes[c].integers = acquireInt64Slice(int(n), false)
 				}
+			} else if useFloat32 {
+				planes[c].float32s = acquireFloat32Slice(int(n), false)
 			} else {
 				planes[c].floats = acquireFloat64Slice(int(n), false)
 			}
@@ -256,11 +250,11 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 			avgWidth := max(1, totalSamples/totalRows)
 			minRows := max(16, (colorParallelSamples/2)/avgWidth)
 			if resolveWorkers(workers) > 1 && totalRows >= minRows*2 {
-				if err := loadTilePlanesParallel(ctx, pool, workers, totalRows, minRows, raster, first, count, planes, offsets, heights, reversible, useInt32); err != nil {
+				if err := loadTilePlanesParallel(ctx, pool, workers, totalRows, minRows, raster, first, count, planes, offsets, heights, reversible, useInt32, useFloat32); err != nil {
 					releasePlanes()
 					return nil, err
 				}
-			} else if err := loadTilePlaneRows(ctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, 0, totalRows); err != nil {
+			} else if err := loadTilePlaneRows(ctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, useFloat32, 0, totalRows); err != nil {
 				releasePlanes()
 				return nil, err
 			}
@@ -276,28 +270,37 @@ func buildTileEncoding(ctx context.Context, raster *Raster, plan encodingPlan, i
 			return nil, err
 		}
 		releasePlanes()
-		tile.budget.used -= reserved
 		first += count
 	}
 	if err := tile.allocateLayers(ctx, plan, index); err != nil {
 		return nil, err
 	}
+	ok = true
 	return tile, nil
 }
 
+// release 归还瓦片编码期间从字节平面池借用的全部码字Slab缓冲
+func (t *tileEncoding) release() {
+	for i, slab := range t.dataSlabs {
+		releaseBytePlane(slab)
+		t.dataSlabs[i] = nil
+	}
+	t.dataSlabs = nil
+}
+
 // loadTilePlanesParallel 复用持久化工作池按行带并发加载瓦片各分量样本
-// 入参: ctx Context, pool 持久化工作池, workers 并发上限, totalRows 合并总行数, minRows 单核最小行数, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储
+// 入参: ctx Context, pool 持久化工作池, workers 并发上限, totalRows 合并总行数, minRows 单核最小行数, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储, useFloat32 是否使用float32存储
 // 返回: error 错误信息
-func loadTilePlanesParallel(ctx context.Context, pool *waveletPool, workers, totalRows, minRows int, raster *Raster, first, count int, planes [3]tileSamples, offsets [3]int64, heights [3]int, reversible, useInt32 bool) error {
+func loadTilePlanesParallel(ctx context.Context, pool *waveletPool, workers, totalRows, minRows int, raster *Raster, first, count int, planes [3]tileSamples, offsets [3]int64, heights [3]int, reversible, useInt32, useFloat32 bool) error {
 	return runStripeWorkersWithPool(ctx, pool, workers, totalRows, minRows, true, func(wctx context.Context, start, end int) error {
-		return loadTilePlaneRows(wctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, start, end)
+		return loadTilePlaneRows(wctx, raster, first, count, planes[:count], offsets[:count], heights[:count], reversible, useInt32, useFloat32, start, end)
 	})
 }
 
 // loadTilePlaneRows 按行区间将原始分量样本加载并施加直流偏移到瓦片平面切片
-// 入参: ctx Context, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储, start 起始合并行号, end 结束合并行号
+// 入参: ctx Context, raster 原始图像, first 起始分量索引, count 本组分量数, planes 目标样本平面, offsets 各分量直流偏移, heights 各分量行数, reversible 是否可逆, useInt32 是否使用int32存储, useFloat32 是否使用float32存储, start 起始合并行号, end 结束合并行号
 // 返回: error 错误信息
-func loadTilePlaneRows(ctx context.Context, raster *Raster, first, count int, planes []tileSamples, offsets []int64, heights []int, reversible, useInt32 bool, start, end int) error {
+func loadTilePlaneRows(ctx context.Context, raster *Raster, first, count int, planes []tileSamples, offsets []int64, heights []int, reversible, useInt32, useFloat32 bool, start, end int) error {
 	c := 0
 	dy := start
 	for c < count && dy >= heights[c] {
@@ -325,6 +328,10 @@ func loadTilePlaneRows(ctx context.Context, raster *Raster, first, count int, pl
 				}
 			} else if reversible {
 				if err := component.readRowInt64(planes[c].integers[rowStart:rowStart+w], bounds.Min.X, y, off); err != nil {
+					return err
+				}
+			} else if useFloat32 {
+				if err := component.readRowFloat32(planes[c].float32s[rowStart:rowStart+w], bounds.Min.X, y, off); err != nil {
 					return err
 				}
 			} else {
@@ -368,90 +375,49 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					mStripe := mag32[sIdx*(bw<<2) : (sIdx+1)*(bw<<2)]
 					sCols := colStates[sIdx*colStride+1 : sIdx*colStride+1+bw]
 					var stripeOr uint32
-					if rows == 4 && !needRates {
+					if rows == 4 {
 						off0 := (baseY+by0)*stride + baseX
 						r0 := int32s[off0 : off0+bw]
 						r1 := int32s[off0+stride : off0+stride+bw]
 						r2 := int32s[off0+stride*2 : off0+stride*2+bw]
 						r3 := int32s[off0+stride*3 : off0+stride*3+bw]
-						_ = r3[bw-1]
-						_ = sCols[bw-1]
-						_ = mStripe[(bw<<2)-1]
-						for x := range bw {
-							v0, v1, v2, v3 := r0[x], r1[x], r2[x], r3[x]
-							if v0 <= -limit32 || v0 >= limit32 || v1 <= -limit32 || v1 >= limit32 || v2 <= -limit32 || v2 >= limit32 || v3 <= -limit32 || v3 >= limit32 {
+						sOr, sInit, sNeg, ok := simdLoadEncodeStripeI32(r0, r1, r2, r3, sCols, mStripe, limit32, needRates)
+						if ok {
+							b.stripeOr32[sIdx&255] = sOr
+							orMag |= sOr
+							initBase += sInit
+							wroteNeg = wroteNeg || sNeg
+							continue
+						}
+						if limit <= math.MaxInt32 {
+							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+						}
+						clear(sCols)
+					}
+					for r := range rows {
+						srcOff := (baseY+by0+r)*stride + baseX
+						srcRow := int32s[srcOff : srcOff+bw]
+						negBit := uint32(1) << (uint(r) + 9)
+						var rowOr uint32
+						for x, v32 := range srcRow {
+							value := int64(v32)
+							if value <= -limit || value >= limit {
 								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
 							}
-							var negMask uint32
-							if v0 < 0 {
-								negMask |= 1 << 9
-								v0 = -v0
-							}
-							if v1 < 0 {
-								negMask |= 1 << 10
-								v1 = -v1
-							}
-							if v2 < 0 {
-								negMask |= 1 << 11
-								v2 = -v2
-							}
-							if v3 < 0 {
-								negMask |= 1 << 12
-								v3 = -v3
-							}
-							if negMask != 0 {
-								sCols[x] = negMask
+							if value < 0 {
+								sCols[x] |= negBit
 								wroteNeg = true
+								value = -value
 							}
-							m0, m1, m2, m3 := uint32(v0), uint32(v1), uint32(v2), uint32(v3)
-							mCol := x << 2
-							mStripe[mCol] = m0
-							mStripe[mCol+1] = m1
-							mStripe[mCol+2] = m2
-							mStripe[mCol+3] = m3
-							stripeOr |= m0 | m1 | m2 | m3
-						}
-					} else {
-						for r := range rows {
-							srcOff := (baseY+by0+r)*stride + baseX
-							srcRow := int32s[srcOff : srcOff+bw]
-							negBit := uint32(1) << (uint(r) + 9)
-							var rowOr uint32
-							if needRates {
-								for x, value := range srcRow {
-									if value <= -limit32 || value >= limit32 {
-										return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-									}
-									if value < 0 {
-										sCols[x] |= negBit
-										wroteNeg = true
-										value = -value
-									}
-									mag := uint32(value)
-									mStripe[(x<<2)+r] = mag
-									rowOr |= mag
-									if mag != 0 {
-										d := float64(mag)
-										initBase += d * d
-									}
-								}
-							} else {
-								for x, value := range srcRow {
-									if value <= -limit32 || value >= limit32 {
-										return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-									}
-									if value < 0 {
-										sCols[x] |= negBit
-										wroteNeg = true
-										value = -value
-									}
-									mag := uint32(value)
-									mStripe[(x<<2)+r] = mag
-									rowOr |= mag
-								}
+							mag := uint32(value)
+							mStripe[(x<<2)+r] = mag
+							rowOr |= mag
+							if needRates && mag != 0 {
+								d := float64(mag)
+								initBase += d * d
 							}
-							stripeOr |= rowOr
 						}
+						stripeOr |= rowOr
 					}
 					b.stripeOr32[sIdx&255] = stripeOr
 					orMag |= stripeOr
@@ -501,37 +467,65 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			b.stripeOr32Valid = true
 			return bits.Len32(orMag), initBase, 0, nil
 		}
-		floats := samples.floats
-		invScale := 1.0 / scale
-		fastInv := scale > 0 && invScale > 0 && !math.IsInf(invScale, 0) && invScale*scale >= 0.999999 && invScale*scale <= 1.000001
-		limitF := float64(limit)
-		deadZone := scale * (1.0 - 1e-5)
-		if fastInv {
-			for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-				by := y - blockBounds.Min.Y
-				sIdx := by >> 2
-				r := by & 3
-				negBit := uint32(1) << (uint(r) + 9)
-				srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-				srcRow := floats[srcOff : srcOff+bw]
+		baseX := blockBounds.Min.X - bandBounds.Min.X + xOffset
+		baseY := blockBounds.Min.Y - bandBounds.Min.Y + yOffset
+		if samples.float32s != nil {
+			f32s := samples.float32s
+			invScale32 := float32(1.0 / scale)
+			fastInv32 := scale > 0 && invScale32 > 0 && !math.IsInf(float64(invScale32), 0)
+			limitF32 := float32(min(limit, 1<<31))
+			for sIdx := range stripes {
+				by0 := sIdx << 2
+				rows := min(4, bh-by0)
 				mStripe := mag32[sIdx*(bw<<2) : (sIdx+1)*(bw<<2)]
 				sCols := colStates[sIdx*colStride+1 : sIdx*colStride+1+bw]
-				var rowOr uint32
-				for x, sv := range srcRow {
-					absSV := math.Abs(sv)
-					if absSV < deadZone {
-						mStripe[(x<<2)+r] = 0
+				if rows == 4 && fastInv32 {
+					off0 := (baseY+by0)*stride + baseX
+					r0 := f32s[off0 : off0+bw]
+					r1 := f32s[off0+stride : off0+stride+bw]
+					r2 := f32s[off0+stride*2 : off0+stride*2+bw]
+					r3 := f32s[off0+stride*3 : off0+stride*3+bw]
+					sOr, sInit, sNeg, ok := simdLoadEncodeStripeF32(r0, r1, r2, r3, sCols, mStripe, invScale32, limitF32, needRates)
+					if ok {
+						b.stripeOr32[sIdx&255] = sOr
+						orMag |= sOr
+						initBase += sInit
+						wroteNeg = wroteNeg || sNeg
 						continue
 					}
-					av := absSV * invScale
-					if !(av < limitF) {
-						vExact := sv / scale
-						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
-							return 0, 0, 0, FormatError("quantized coefficient range")
-						}
-						value := int64(vExact)
-						if value <= -limit || value >= limit {
-							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+					clear(sCols)
+				}
+				var stripeOr uint32
+				for r := range rows {
+					srcOff := (baseY+by0+r)*stride + baseX
+					srcRow := f32s[srcOff : srcOff+bw]
+					negBit := uint32(1) << (uint(r) + 9)
+					var rowOr uint32
+					for x, sv := range srcRow {
+						var value int64
+						if fastInv32 {
+							q := sv * invScale32
+							if q > -limitF32 && q < limitF32 {
+								value = int64(int32(q))
+							} else {
+								v := float64(sv) / scale
+								if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+									return 0, 0, 0, FormatError("quantized coefficient range")
+								}
+								value = int64(v)
+								if value <= -limit || value >= limit {
+									return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+								}
+							}
+						} else {
+							v := float64(sv) / scale
+							if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+								return 0, 0, 0, FormatError("quantized coefficient range")
+							}
+							value = int64(v)
+							if value <= -limit || value >= limit {
+								return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+							}
 						}
 						if value < 0 {
 							sCols[x] |= negBit
@@ -545,40 +539,11 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 							d := float64(mag)
 							initBase += d * d
 						}
-						continue
 					}
-					mag := uint32(av)
-					if mag == 0 || math.Abs((av-float64(mag))-0.5) >= 0.5-1e-5 {
-						vExact := sv / scale
-						if math.Float64bits(vExact)&float64ExpMask == float64ExpMask || math.Abs(vExact) >= 1<<62 {
-							return 0, 0, 0, FormatError("quantized coefficient range")
-						}
-						value := int64(vExact)
-						if value <= -limit || value >= limit {
-							return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-						}
-						if value < 0 {
-							value = -value
-						}
-						mag = uint32(value)
-						if mag == 0 {
-							mStripe[(x<<2)+r] = 0
-							continue
-						}
-					}
-					if sv < 0 {
-						sCols[x] |= negBit
-						wroteNeg = true
-					}
-					mStripe[(x<<2)+r] = mag
-					rowOr |= mag
-					if needRates {
-						d := float64(mag)
-						initBase += d * d
-					}
+					stripeOr |= rowOr
 				}
-				b.stripeOr32[sIdx&255] |= rowOr
-				orMag |= rowOr
+				b.stripeOr32[sIdx&255] = stripeOr
+				orMag |= stripeOr
 			}
 			if wroteNeg {
 				b.colAllDirty = true
@@ -587,40 +552,61 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 			b.stripeOr32Valid = true
 			return bits.Len32(orMag), initBase, 0, nil
 		}
-		for y := blockBounds.Min.Y; y < blockBounds.Max.Y; y++ {
-			by := y - blockBounds.Min.Y
-			sIdx := by >> 2
-			r := by & 3
-			negBit := uint32(1) << (uint(r) + 9)
-			srcOff := (y-bandBounds.Min.Y+yOffset)*stride + blockBounds.Min.X - bandBounds.Min.X + xOffset
-			srcRow := floats[srcOff : srcOff+bw]
+		floats := samples.floats
+		limitF64 := float64(min(limit, 1<<31))
+		for sIdx := range stripes {
+			by0 := sIdx << 2
+			rows := min(4, bh-by0)
 			mStripe := mag32[sIdx*(bw<<2) : (sIdx+1)*(bw<<2)]
 			sCols := colStates[sIdx*colStride+1 : sIdx*colStride+1+bw]
-			var rowOr uint32
-			for x, sv := range srcRow {
-				v := sv / scale
-				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
-					return 0, 0, 0, FormatError("quantized coefficient range")
+			if rows == 4 && scale > 0 {
+				off0 := (baseY+by0)*stride + baseX
+				r0 := floats[off0 : off0+bw]
+				r1 := floats[off0+stride : off0+stride+bw]
+				r2 := floats[off0+stride*2 : off0+stride*2+bw]
+				r3 := floats[off0+stride*3 : off0+stride*3+bw]
+				sOr, sInit, sNeg, ok := simdLoadEncodeStripeF64(r0, r1, r2, r3, sCols, mStripe, scale, limitF64, needRates)
+				if ok {
+					b.stripeOr32[sIdx&255] = sOr
+					orMag |= sOr
+					initBase += sInit
+					wroteNeg = wroteNeg || sNeg
+					continue
 				}
-				value := int64(v)
-				if value <= -limit || value >= limit {
-					return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
-				}
-				if value < 0 {
-					sCols[x] |= negBit
-					wroteNeg = true
-					value = -value
-				}
-				mag := uint32(value)
-				mStripe[(x<<2)+r] = mag
-				rowOr |= mag
-				if needRates && mag != 0 {
-					d := float64(mag)
-					initBase += d * d
-				}
+				clear(sCols)
 			}
-			b.stripeOr32[sIdx&255] |= rowOr
-			orMag |= rowOr
+			var stripeOr uint32
+			for r := range rows {
+				srcOff := (baseY+by0+r)*stride + baseX
+				srcRow := floats[srcOff : srcOff+bw]
+				negBit := uint32(1) << (uint(r) + 9)
+				var rowOr uint32
+				for x, sv := range srcRow {
+					v := sv / scale
+					if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
+						return 0, 0, 0, FormatError("quantized coefficient range")
+					}
+					value := int64(v)
+					if value <= -limit || value >= limit {
+						return 0, 0, 0, FormatError("coefficient exceeds JPEG2000 dynamic range")
+					}
+					if value < 0 {
+						sCols[x] |= negBit
+						wroteNeg = true
+						value = -value
+					}
+					mag := uint32(value)
+					mStripe[(x<<2)+r] = mag
+					rowOr |= mag
+					if needRates && mag != 0 {
+						d := float64(mag)
+						initBase += d * d
+					}
+				}
+				stripeOr |= rowOr
+			}
+			b.stripeOr32[sIdx&255] = stripeOr
+			orMag |= stripeOr
 		}
 		if wroteNeg {
 			b.colAllDirty = true
@@ -649,7 +635,13 @@ func loadEncodeBlock(b *codeBlock, samples tileSamples, mask []bool, stride int,
 					value = samples.integers[source]
 				}
 			} else {
-				v := samples.floats[source] / scale
+				var raw float64
+				if samples.float32s != nil {
+					raw = float64(samples.float32s[source])
+				} else {
+					raw = samples.floats[source]
+				}
+				v := raw / scale
 				if math.Float64bits(v)&float64ExpMask == float64ExpMask || math.Abs(v) >= 1<<62 {
 					return 0, 0, 0, FormatError("quantized coefficient range")
 				}
@@ -762,7 +754,7 @@ func emptyPacketLengthSize(count uint64) (uint64, error) {
 	}
 	markers := (count-1)/packetLengthPayload + 1
 	if markers > 256 {
-		return 0, &LimitError{Resource: "encoded PLT markers", Limit: 256, Required: markers}
+		return 0, FormatError("encoded PLT markers exceed 256")
 	}
 	return count + markers*5, nil
 }
@@ -780,58 +772,23 @@ func emptyPackedHeaderSize(count uint64, eph bool) (uint64, error) {
 	}
 	markers := (count-1)/(packedHeaderPayload/size) + 1
 	if markers > 256 {
-		return 0, &LimitError{Resource: "encoded PPT markers", Limit: 256, Required: markers}
+		return 0, FormatError("encoded PPT markers exceed 256")
 	}
 	return count*size + markers*5, nil
 }
 
-// commit 校验内存预算并将单码块的码字、码段与率失真点单次切分至瓦片级Arena
+// commit 将单码块的码字、码段与率失真点单次切分至瓦片级Arena
 // 入参: data 紧凑码字字节, segLens 各码段字节数, segPasses 各码段遍数, hullPts 压缩后率失真点, rawPref 全量前缀点
-// 返回: []blockSegment 码段切片, []ratePoint 率失真点切片, []ratePoint 全量前缀切片, error 错误信息
-func (a *encodeBlockArena) commit(data []byte, segLens, segPasses []int, hullPts, rawPref []ratePoint) ([]blockSegment, []ratePoint, []ratePoint, error) {
+// 返回: []blockSegment 码段切片, []ratePoint 率失真点切片, []ratePoint 全量前缀切片
+func (a *encodeBlockArena) commit(data []byte, segLens, segPasses []int, hullPts, rawPref []ratePoint) ([]blockSegment, []ratePoint, []ratePoint) {
 	nSeg := len(segLens)
 	nData := len(data)
-	nHull := len(hullPts)
-	nPref := len(rawPref)
-	delta, err := checkedProduct("layout memory", uint64(nSeg), 32, a.budgetLimit)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	delta, err = checkTotal("layout memory", delta, uint64(nData), a.budgetLimit)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if nHull > 0 {
-		ptBytes, err := checkedProduct("layout memory", uint64(nHull), 24, a.budgetLimit)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		delta, err = checkTotal("layout memory", delta, ptBytes, a.budgetLimit)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if nPref > 0 {
-		pfBytes, err := checkedProduct("layout memory", uint64(nPref), 24, a.budgetLimit)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		delta, err = checkTotal("layout memory", delta, pfBytes, a.budgetLimit)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if delta > a.outputLimit || a.used > a.outputLimit-delta {
-		return nil, nil, nil, &LimitError{Resource: "layout memory", Limit: a.budgetLimit, Required: a.budgetBase + a.used + delta}
-	}
-	rem := a.outputLimit - a.used
 	var segs []blockSegment
 	if nSeg > 0 {
 		if len(a.segSlab)-a.segPos < nSeg {
-			capN := int(min(uint64(max(nSeg, a.segChunk)), rem/32))
-			a.segSlab = make([]blockSegment, max(nSeg, capN))
+			a.segSlab = make([]blockSegment, max(nSeg, a.segChunk))
 			a.segPos = 0
 		}
 		segs = a.segSlab[a.segPos : a.segPos+nSeg : a.segPos+nSeg]
@@ -840,11 +797,12 @@ func (a *encodeBlockArena) commit(data []byte, segLens, segPasses []int, hullPts
 	var out []byte
 	if nData > 0 {
 		if nData > a.dataChunk/2 {
-			out = make([]byte, nData)
+			out = acquireBytePlane(nData, false)
+			a.dataSlabs = append(a.dataSlabs, out)
 		} else {
 			if len(a.dataSlab)-a.dataPos < nData {
-				capN := int(min(uint64(max(nData, a.dataChunk)), rem))
-				a.dataSlab = make([]byte, max(nData, capN))
+				a.dataSlab = acquireBytePlane(max(nData, a.dataChunk), false)
+				a.dataSlabs = append(a.dataSlabs, a.dataSlab)
 				a.dataPos = 0
 				if a.dataChunk < 262144 {
 					a.dataChunk = min(262144, a.dataChunk*2)
@@ -875,8 +833,7 @@ func (a *encodeBlockArena) commit(data []byte, segLens, segPasses []int, hullPts
 			dst = make([]ratePoint, n)
 		} else {
 			if len(a.ptSlab)-a.ptPos < n {
-				capN := int(min(uint64(max(n, a.ptChunk)), rem/24))
-				a.ptSlab = make([]ratePoint, max(n, capN))
+				a.ptSlab = make([]ratePoint, max(n, a.ptChunk))
 				a.ptPos = 0
 				if a.ptChunk < 16384 {
 					a.ptChunk = min(16384, a.ptChunk*2)
@@ -888,10 +845,7 @@ func (a *encodeBlockArena) commit(data []byte, segLens, segPasses []int, hullPts
 		copy(dst, src)
 		return dst
 	}
-	outPts := allocPts(hullPts)
-	outPref := allocPts(rawPref)
-	a.used += delta
-	return segs, outPts, outPref, nil
+	return segs, allocPts(hullPts), allocPts(rawPref)
 }
 
 // tile 编码一个瓦片并直接写出各段码字
@@ -902,6 +856,7 @@ func (w *codestreamWriter) tile(raster *Raster, plan encodingPlan, index int, po
 	if err != nil {
 		return err
 	}
+	defer tile.release()
 	return tile.write(w, plan, index)
 }
 
@@ -910,28 +865,26 @@ func (w *codestreamWriter) tile(raster *Raster, plan encodingPlan, index int, po
 // 返回: error 错误信息
 func (t *tileEncoding) components(ctx context.Context, first, count int, samples []tileSamples, plan encodingPlan, workers int, pool *waveletPool) error {
 	var masks [3][]bool
-	var maskMem uint64
-	defer func() { t.budget.used -= maskMem }()
 	for c := range count {
 		layout := &t.layouts[first+c]
 		if samples[c].bounds.Empty() {
 			continue
 		}
-		mask, err := makeROIMask(ctx, layout, plan.info.Components[first+c], plan.roi, &t.budget)
+		mask, err := makeROIMask(ctx, layout, plan.info.Components[first+c], plan.roi)
 		if err != nil {
 			return err
 		}
 		masks[c] = mask
-		maskMem += uint64(len(mask))
 	}
 	waveletWorkers := resolveWorkers(workers)
 	homogeneous := count > 1 && !samples[0].bounds.Empty() && t.layouts[first].coding.levels > 0
 	if homogeneous {
 		l0 := &t.layouts[first]
 		i32_0 := samples[0].int32s != nil
+		f32_0 := samples[0].float32s != nil
 		for c := 1; c < count; c++ {
 			lc := &t.layouts[first+c]
-			if samples[c].bounds != samples[0].bounds || lc.coding.levels != l0.coding.levels || lc.coding.reversible != l0.coding.reversible || (samples[c].int32s != nil) != i32_0 {
+			if samples[c].bounds != samples[0].bounds || lc.coding.levels != l0.coding.levels || lc.coding.reversible != l0.coding.reversible || (samples[c].int32s != nil) != i32_0 || (samples[c].float32s != nil) != f32_0 {
 				homogeneous = false
 				break
 			}
@@ -939,15 +892,6 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 	}
 	if homogeneous {
 		l0 := &t.layouts[first]
-		elemBytes := uint64(8)
-		if samples[0].int32s != nil {
-			elemBytes = 4
-		}
-		minWavelet := uint64(max(samples[0].bounds.Dx(), samples[0].bounds.Dy())*2) * elemBytes
-		if err := t.budget.add(1, minWavelet); err != nil {
-			return err
-		}
-		waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
 		var err error
 		if l0.coding.reversible {
 			if samples[0].int32s != nil {
@@ -955,22 +899,27 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 				for c := range count {
 					p32[c] = samples[c].int32s
 				}
-				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p32[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p32[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletWorkers)
 			} else {
 				var p64 [3][]int64
 				for c := range count {
 					p64[c] = samples[c].integers
 				}
-				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+				err = transformWavelet53ForwardMultiWithPool(ctx, pool, p64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletWorkers)
 			}
+		} else if samples[0].float32s != nil {
+			var pf32 [3][]float32
+			for c := range count {
+				pf32[c] = samples[c].float32s
+			}
+			err = transformWavelet97F32ForwardMultiWithPool(ctx, pool, pf32[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletWorkers)
 		} else {
 			var pf64 [3][]float64
 			for c := range count {
 				pf64[c] = samples[c].floats
 			}
-			err = transformWavelet97ForwardMultiWithPool(ctx, pool, pf64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletBudget, waveletWorkers)
+			err = transformWavelet97ForwardMultiWithPool(ctx, pool, pf64[:count], samples[0].bounds.Dx(), samples[0].bounds, l0.coding.levels, waveletWorkers)
 		}
-		t.budget.used -= minWavelet
 		if err != nil {
 			return err
 		}
@@ -980,26 +929,18 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 			if samples[c].bounds.Empty() {
 				continue
 			}
-			elemBytes := uint64(8)
-			if samples[c].int32s != nil {
-				elemBytes = 4
-			}
-			minWavelet := uint64(max(samples[c].bounds.Dx(), samples[c].bounds.Dy())*2) * elemBytes
-			if err := t.budget.add(1, minWavelet); err != nil {
-				return err
-			}
-			waveletBudget := (t.budget.limit - t.budget.used) + minWavelet
 			var err error
 			if layout.coding.reversible {
 				if samples[c].int32s != nil {
-					err = transformWavelet53WithPool(ctx, pool, samples[c].int32s, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+					err = transformWavelet53WithPool(ctx, pool, samples[c].int32s, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletWorkers)
 				} else {
-					err = transformWavelet53WithPool(ctx, pool, samples[c].integers, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+					err = transformWavelet53WithPool(ctx, pool, samples[c].integers, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletWorkers)
 				}
+			} else if samples[c].float32s != nil {
+				err = transformWavelet97F32ForwardWithPool(ctx, pool, samples[c].float32s, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, waveletWorkers)
 			} else {
-				err = transformWavelet97WithPool(ctx, pool, samples[c].floats, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletBudget, waveletWorkers)
+				err = transformWavelet97WithPool(ctx, pool, samples[c].floats, samples[c].bounds.Dx(), samples[c].bounds, layout.coding.levels, false, waveletWorkers)
 			}
-			t.budget.used -= minWavelet
 			if err != nil {
 				return err
 			}
@@ -1028,13 +969,7 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 	if blockCount == 0 {
 		return nil
 	}
-	if err := t.budget.add(uint64(blockCount), 88); err != nil {
-		return err
-	}
-	resultsMem := uint64(blockCount) * 88
-	defer func() { t.budget.used -= resultsMem }()
 	var work decodeWork
-	available := t.budget.limit - t.budget.used
 	tasks := make([]encodeBlockTask, 0, blockCount)
 	var strides [3]int
 	var reversibles [3]bool
@@ -1078,10 +1013,7 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 					limit := int64(1) << max(0, band.maxPlanes)
 					for i := range band.blocks {
 						block := &band.blocks[i]
-						need, err := work.addEncode(block.bounds.Dx()*block.bounds.Dy(), available)
-						if err != nil {
-							return err
-						}
+						work.addEncode(block.bounds.Dx() * block.bounds.Dy())
 						tasks = append(tasks, encodeBlockTask{
 							block:            block,
 							bandBounds:       band.bounds,
@@ -1093,7 +1025,6 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 							scale:            scale,
 							distortionWeight: distortionWeight,
 							limit:            limit,
-							memory:           need,
 						})
 					}
 				}
@@ -1102,8 +1033,8 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 	}
 	results := make([]encodedBlockResult, work.count)
 	needRates := len(t.rates) > 0
-	arena := newEncodeBlockArena(work.count, needRates, t.budget.limit, t.budget.used)
-	err := work.runTasksWithPool(ctx, pool, workers, available, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	arena := newEncodeBlockArena(work.count, needRates)
+	err := work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		c := task.comp
 		var buffer *codeBlock
@@ -1111,7 +1042,7 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 			buffer = scratch.block
 		}
 		use32 := task.maxPlanes <= 30
-		b, err := reuseCodeBlock(buffer, task.block.bounds.Dx(), task.block.bounds.Dy(), task.orientation, styles[c], use32, Limits{MaxMemoryBytes: task.memory})
+		b, err := reuseCodeBlock(buffer, task.block.bounds.Dx(), task.block.bounds.Dy(), task.orientation, styles[c], use32)
 		if err != nil {
 			return err
 		}
@@ -1126,18 +1057,15 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 		results[idx] = encodedBlockResult{index: int(task.block.encodeIndex), encoded: encoded, points: points, prefixes: prefixes}
 		return nil
 	})
+	t.dataSlabs = append(t.dataSlabs, arena.dataSlabs...)
 	if err != nil {
 		return err
 	}
-	t.budget.used += arena.used
 	for _, r := range results {
 		t.encoded[r.index] = r.encoded
 		if needRates {
 			if r.prefixes != nil {
 				if len(t.prefixes) == 0 {
-					if err := t.budget.add(uint64(t.blockCount), 24); err != nil {
-						return err
-					}
 					t.prefixes = make([][]ratePoint, t.blockCount)
 				}
 				t.prefixes[r.index] = r.prefixes
@@ -1160,7 +1088,7 @@ func (t *tileEncoding) components(ctx context.Context, first, count int, samples
 	return nil
 }
 
-// setTiles 校验并复制瓦片选项，统计瓦片首段的参数长度和内存用量
+// setTiles 校验并复制瓦片选项，统计瓦片首段的参数长度
 // 入参: ctx 上下文, options 全局编码选项
 // 返回: error 错误信息
 func (p *encodingPlan) setTiles(ctx context.Context, options EncodeOptions) error {
@@ -1170,14 +1098,6 @@ func (p *encodingPlan) setTiles(ctx context.Context, options EncodeOptions) erro
 	if len(options.Tiles) > p.columns*p.rows {
 		return fmt.Errorf("too many tile options")
 	}
-	memory, err := checkedProduct("tile parameter memory", uint64(len(options.Tiles)), 512, p.limits.MaxMemoryBytes)
-	if err != nil {
-		return err
-	}
-	if memory == p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "tile parameter memory", Limit: p.limits.MaxMemoryBytes, Required: memory + 1}
-	}
-	p.limits.MaxMemoryBytes -= memory
 	p.tiles = make(map[int]encodingParameters, len(options.Tiles))
 	for _, tile := range options.Tiles {
 		if err := ctx.Err(); err != nil {
@@ -1189,15 +1109,11 @@ func (p *encodingPlan) setTiles(ctx context.Context, options EncodeOptions) erro
 		if _, ok := p.tiles[tile.Index]; ok {
 			return fmt.Errorf("duplicate tile options")
 		}
-		selected, temporary, err := p.tileOptions(options, tile)
-		if err != nil {
-			return fmt.Errorf("tile %d: %w", tile.Index, err)
-		}
+		selected := p.tileOptions(options, tile)
 		local, err := makeEncodingPlanContext(ctx, p.info, selected)
 		if err != nil {
 			return fmt.Errorf("tile %d: %w", tile.Index, err)
 		}
-		local.limits.MaxMemoryBytes += temporary
 		if len(local.volumes) == 0 && len(p.volumes) != 0 {
 			if err := local.setProgressions([]ProgressionChange{{Order: local.progression}}); err != nil {
 				return fmt.Errorf("tile %d: %w", tile.Index, err)
@@ -1212,19 +1128,17 @@ func (p *encodingPlan) setTiles(ctx context.Context, options EncodeOptions) erro
 		}
 		p.tiles[tile.Index] = local.encodingParameters
 		p.tileRates = p.tileRates || tile.Layers != nil
-		p.limits = local.limits
 	}
 	return nil
 }
 
 // tileOptions 合并全局选项和瓦片选项，瓦片未指定的选项沿用全局值
 // 入参: options 全局选项, tile 瓦片选项
-// 返回: *EncodeOptions 合并后的选项, uint64 临时选项占用的内存预算, error 错误信息
-func (p encodingPlan) tileOptions(options EncodeOptions, tile TileOptions) (*EncodeOptions, uint64, error) {
+// 返回: *EncodeOptions 合并后的选项
+func (p encodingPlan) tileOptions(options EncodeOptions, tile TileOptions) *EncodeOptions {
 	inherited := options.Quantization
 	options.Tiles = nil
 	options.Metadata = nil
-	options.Limits = p.limits
 	options.TileSize = p.tileSize
 	options.TileOrigin = &p.tileOrigin
 	options.DecompositionLevels = &p.coding.levels
@@ -1290,16 +1204,8 @@ func (p encodingPlan) tileOptions(options EncodeOptions, tile TileOptions) (*Enc
 		options.PPT = *tile.PPT
 	}
 	if inherited == nil || tile.Quantization != nil || len(options.Components) == 0 {
-		return &options, 0, nil
+		return &options
 	}
-	memory, err := checkedProduct("tile option memory", uint64(len(options.Components)), 192, options.Limits.MaxMemoryBytes)
-	if err != nil {
-		return nil, 0, err
-	}
-	if memory == options.Limits.MaxMemoryBytes {
-		return nil, 0, &LimitError{Resource: "tile option memory", Limit: options.Limits.MaxMemoryBytes, Required: memory + 1}
-	}
-	options.Limits.MaxMemoryBytes -= memory
 	components := make([]ComponentOptions, len(options.Components))
 	copy(components, options.Components)
 	for i := range components {
@@ -1317,7 +1223,7 @@ func (p encodingPlan) tileOptions(options EncodeOptions, tile TileOptions) (*Enc
 		components[i].Quantization = &quant
 	}
 	options.Components = components
-	return &options, memory, nil
+	return &options
 }
 
 // tilePlan 应用瓦片专用参数，沿用全局预算和图像网格
@@ -1397,11 +1303,11 @@ func (t *tileEncoding) walkPackets(ctx context.Context, plan encodingPlan, visit
 	t.zeroPlanesInit = true
 	volume := progressionVolume{order: plan.progression, componentEnd: len(t.layouts), resolutionEnd: plan.maxLevels() + 1, layerEnd: plan.layerCount}
 	if len(plan.volumes) == 0 {
-		return walkPacketVolumeBudget(ctx, t.layouts, volume, plan.limits, &t.budget, visit)
+		return walkPacketVolume(ctx, t.layouts, volume, visit)
 	}
 	for _, volume := range plan.volumes {
 		volume.layerEnd = min(volume.layerEnd, plan.layerCount)
-		if err := walkPacketVolumeBudget(ctx, t.layouts, volume, plan.limits, &t.budget, visit); err != nil {
+		if err := walkPacketVolume(ctx, t.layouts, volume, visit); err != nil {
 			return err
 		}
 	}
@@ -1587,10 +1493,6 @@ func (p *encodingPlan) setProgressions(changes []ProgressionChange) error {
 	if len(changes) > 65533/width {
 		return fmt.Errorf("too many progression changes")
 	}
-	memory := uint64(len(changes)) * 48
-	if memory*2 >= p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "progression memory", Limit: p.limits.MaxMemoryBytes, Required: memory*2 + 1}
-	}
 	volumes := make([]progressionVolume, len(changes))
 	for i, change := range changes {
 		if change.ComponentEnd == 0 {
@@ -1639,18 +1541,17 @@ func (p *encodingPlan) setProgressions(changes []ProgressionChange) error {
 		}
 	}
 	p.volumes = volumes
-	p.limits.MaxMemoryBytes -= memory
 	return nil
 }
 
 // add 按七位分组编码数据包长度，每个长度值完整写入同一标记段
-// 入参: length 数据包字节数, budget 内存预算，nil时仅统计长度
+// 入参: length 数据包字节数, record 是否写入编码字节缓冲
 // 返回: error 错误信息
-func (p *packetLengthEncoding) add(length uint64, budget *layoutBudget) error {
+func (p *packetLengthEncoding) add(length uint64, record bool) error {
 	count := max(1, (bits.Len64(length)+6)/7)
 	start := p.markers == 0 || p.payload+count > packetLengthPayload
 	if start && p.markers == 256 {
-		return &LimitError{Resource: "encoded PLT markers", Limit: 256, Required: 257}
+		return FormatError("encoded PLT markers exceed 256")
 	}
 	var buffer [15]byte
 	offset := 0
@@ -1666,12 +1567,8 @@ func (p *packetLengthEncoding) add(length uint64, budget *layoutBudget) error {
 		}
 		buffer[offset+i] = value
 	}
-	if budget != nil {
-		var err error
-		p.data, err = appendBudgetedSlice(p.data, buffer[:offset+count], budget, 1)
-		if err != nil {
-			return err
-		}
+	if record {
+		p.data = append(p.data, buffer[:offset+count]...)
 	}
 	if start {
 		p.markers++
@@ -1679,7 +1576,7 @@ func (p *packetLengthEncoding) add(length uint64, budget *layoutBudget) error {
 	}
 	p.payload += count
 	p.length += uint64(offset + count)
-	if budget != nil {
+	if record {
 		binary.BigEndian.PutUint16(p.data[len(p.data)-p.payload-3:], uint16(p.payload+3))
 	}
 	return nil
@@ -1695,7 +1592,7 @@ func (p *packedHeaderEncoding) add(length int) (bool, error) {
 	start := p.markers == 0 || length > packedHeaderPayload-p.payload
 	if start {
 		if p.markers == 256 {
-			return false, &LimitError{Resource: "encoded PPT markers", Limit: 256, Required: 257}
+			return false, FormatError("encoded PPT markers exceed 256")
 		}
 		p.markers++
 		p.payload = 0
@@ -1706,7 +1603,7 @@ func (p *packedHeaderEncoding) add(length int) (bool, error) {
 	return start, nil
 }
 
-// append 将包头写入预分配缓冲，并更新所在PPT标记段的长度
+// append 将包头写入缓冲并更新所在PPT标记段的长度
 // 入参: header 包头及可选EPH
 // 返回: error 错误信息
 func (p *packedHeaderEncoding) append(header []byte) error {
@@ -1715,17 +1612,12 @@ func (p *packedHeaderEncoding) append(header []byte) error {
 	if err != nil {
 		return err
 	}
-	if next.length > uint64(cap(p.data)) {
-		return &LimitError{Resource: "packed header buffer", Limit: uint64(cap(p.data)), Required: next.length}
-	}
-	data := p.data[:int(next.length)]
-	offset := int(p.length)
+	data := p.data
 	if start {
-		binary.BigEndian.PutUint16(data[offset:], markerPPT)
-		data[offset+4] = byte(next.markers - 1)
-		offset += 5
+		data = binary.BigEndian.AppendUint16(data, markerPPT)
+		data = append(data, 0, 0, byte(next.markers-1))
 	}
-	copy(data[offset:], header)
+	data = append(data, header...)
 	binary.BigEndian.PutUint16(data[len(data)-next.payload-3:], uint16(next.payload+3))
 	next.data = data
 	*p = next

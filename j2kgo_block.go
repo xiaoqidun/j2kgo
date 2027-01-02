@@ -100,6 +100,7 @@ type codeBlock struct {
 	hasSig          bool
 	colAllDirty     bool
 	uniformLow      bool
+	sppEnd          bool
 	commonLow       uint8
 	roiDirty        bool
 	mag32           []uint32
@@ -115,16 +116,11 @@ type codeBlock struct {
 }
 
 // reuseCodeBlock 校验码块参数并初始化32位列打包状态与条带列优先幅度缓冲，复用时仅清脏条带或预写符号位
-// 入参: buffer 已单独计入预算的复用缓冲，可为nil, width 宽度, height 高度, orientation 子带方向, style 编码方式, use32 是否使用32位幅度缓冲, limits 当前码块资源限制
+// 入参: buffer 复用缓冲，可为nil, width 宽度, height 高度, orientation 子带方向, style 编码方式, use32 是否使用32位幅度缓冲
 // 返回: *codeBlock 码块, error 错误信息
-func reuseCodeBlock(buffer *codeBlock, width, height int, orientation bandOrientation, style CodeBlockStyle, use32 bool, limits Limits) (*codeBlock, error) {
+func reuseCodeBlock(buffer *codeBlock, width, height int, orientation bandOrientation, style CodeBlockStyle, use32 bool) (*codeBlock, error) {
 	if width < 1 || height < 1 || width > 1024 || height > 1024 || width*height > 4096 || orientation > bandHH || style&^63 != 0 {
 		return nil, FormatError("code-block dimensions or coding style")
-	}
-	limits = limits.normalized()
-	n := width * height
-	if _, err := checkedProduct("code-block memory", uint64(n), 11, limits.MaxMemoryBytes); err != nil {
-		return nil, err
 	}
 	colStride := width + 2
 	stripes := (height + 3) >> 2
@@ -218,6 +214,7 @@ func reuseCodeBlock(buffer *codeBlock, width, height int, orientation bandOrient
 	buffer.use32 = use32
 	buffer.hasSig = false
 	buffer.uniformLow = false
+	buffer.sppEnd = false
 	buffer.commonLow = 0
 	buffer.mag32 = mag32
 	buffer.magnitude = mag64
@@ -263,8 +260,8 @@ func encodePreparedBlockWithArena(ctx context.Context, b *codeBlock, planes int,
 		if needRates {
 			if arena != nil {
 				var zeroPt [1]ratePoint
-				_, pts, _, err := arena.commit(nil, nil, nil, zeroPt[:], nil)
-				return result, pts, nil, err
+				_, pts, _ := arena.commit(nil, nil, nil, zeroPt[:], nil)
+				return result, pts, nil, nil
 			}
 			return result, []ratePoint{{}}, nil, nil
 		}
@@ -361,12 +358,9 @@ func encodePreparedBlockWithArena(ctx context.Context, b *codeBlock, planes int,
 			}
 			segLen := [1]int{len(data)}
 			segPass := [1]int{total}
-			segs, outPts, outPref, err := arena.commit(data, segLen[:], segPass[:], hullPts, rawPref)
+			segs, outPts, outPref := arena.commit(data, segLen[:], segPass[:], hullPts, rawPref)
 			if scratch != nil {
 				scratch.mqBuf = mq.data[:0]
-			}
-			if err != nil {
-				return encodedBlock{}, nil, nil, err
 			}
 			result.segments = segs
 			return result, outPts, outPref, nil
@@ -513,12 +507,9 @@ func encodePreparedBlockWithArena(ctx context.Context, b *codeBlock, planes int,
 				hullPts = rateHull(points)
 			}
 		}
-		segs, outPts, outPref, err := arena.commit(staged, segLens[:segCount], segPasses[:segCount], hullPts, rawPref)
+		segs, outPts, outPref := arena.commit(staged, segLens[:segCount], segPasses[:segCount], hullPts, rawPref)
 		if scratch != nil {
 			scratch.codewordBuf = staged[:0]
-		}
-		if err != nil {
-			return encodedBlock{}, nil, nil, err
 		}
 		result.segments = segs
 		return result, outPts, outPref, nil
@@ -547,9 +538,9 @@ func encodePreparedBlockWithArena(ctx context.Context, b *codeBlock, planes int,
 }
 
 // decodeCodeBlockBuffer 使用当前工作Goroutine的缓冲解码码块，不保留上一码块状态
-// 入参: ctx Context, encoded 码块数据, shift ROI移位量, precision 量化幅度位数, width 宽度, height 高度, orientation 子带方向, style 编码方式, limits 当前码块资源限制, buffer 已单独计入预算的复用缓冲，可为nil
+// 入参: ctx Context, encoded 码块数据, shift ROI移位量, precision 量化幅度位数, width 宽度, height 高度, orientation 子带方向, style 编码方式, buffer 复用缓冲，可为nil
 // 返回: *codeBlock 系数与细化状态，下一次复用前有效, error 错误信息
-func decodeCodeBlockBuffer(ctx context.Context, encoded encodedBlock, shift uint8, precision int, width, height int, orientation bandOrientation, style CodeBlockStyle, limits Limits, buffer *codeBlock) (*codeBlock, error) {
+func decodeCodeBlockBuffer(ctx context.Context, encoded encodedBlock, shift uint8, precision int, width, height int, orientation bandOrientation, style CodeBlockStyle, buffer *codeBlock) (*codeBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -557,7 +548,7 @@ func decodeCodeBlockBuffer(ctx context.Context, encoded encodedBlock, shift uint
 		return nil, UnsupportedError("code-block coefficient precision")
 	}
 	use32 := min(precision, encoded.bitPlanes) <= 30
-	b, err := reuseCodeBlock(buffer, width, height, orientation, style, use32, limits)
+	b, err := reuseCodeBlock(buffer, width, height, orientation, style, use32)
 	if err != nil {
 		return nil, err
 	}
@@ -778,10 +769,9 @@ func (b *codeBlock) decode(encoded encodedBlock) error {
 		}
 		if b.roi == 0 && encoded.bitPlanes <= int(b.precision) && segment.passes <= total {
 			lastPass := segment.passes - 1
-			if (lastPass+2)%3 != 0 {
-				b.uniformLow = true
-				b.commonLow = uint8(encoded.bitPlanes - 1 - (lastPass+2)/3)
-			}
+			b.uniformLow = true
+			b.commonLow = uint8(encoded.bitPlanes - 1 - (lastPass+2)/3)
+			b.sppEnd = (lastPass+2)%3 == 0
 		}
 		data := segment.data
 		if len(data) == 0 {
@@ -817,10 +807,9 @@ func (b *codeBlock) decode(encoded encodedBlock) error {
 	}
 	if b.roi == 0 && encoded.bitPlanes <= int(b.precision) && decodedPasses > 0 && decodedPasses <= total {
 		lastPass := decodedPasses - 1
-		if (lastPass+2)%3 != 0 {
-			b.uniformLow = true
-			b.commonLow = uint8(encoded.bitPlanes - 1 - (lastPass+2)/3)
-		}
+		b.uniformLow = true
+		b.commonLow = uint8(encoded.bitPlanes - 1 - (lastPass+2)/3)
+		b.sppEnd = (lastPass+2)%3 == 0
 	}
 	states := mqInitDecStates
 	for i, segment := range encoded.segments {
@@ -4480,6 +4469,8 @@ func (b *codeBlock) coefficient(index int, midpoint bool) int64 {
 		low := b.commonLow
 		if !b.uniformLow {
 			low = b.lowest[mi]
+		} else if b.sppEnd && col&(uint32(1)<<(ur+16)) == 0 {
+			low++
 		}
 		if low > 0 {
 			v |= uint64(1) << (low - 1)

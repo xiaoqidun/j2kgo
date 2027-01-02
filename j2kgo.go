@@ -122,15 +122,14 @@ type ColorSpace uint32
 // ColorTransform 编码时使用的分量变换，作用于前三个分量，零值自动选择
 type ColorTransform uint8
 
-// DecodeOptions 解码选项，零值使用完整分辨率、全部质量层及默认资源限制
+// DecodeOptions 解码选项，零值使用完整分辨率与全部质量层
 // Reduce为0至32的分辨率缩减级数，MaxLayers为非负的质量层上限，零值读取全部质量层
-// Workers限制并发数，零值自动选择，内存不足时降低并发；ColorSpace仅指定裸码流的颜色空间
+// Workers限制并发数，零值自动选择；ColorSpace仅指定裸码流的颜色空间
 // 设置Warning后允许修正偏小的瓦片分段总数，或忽略与实际分段矛盾的TLM索引，并通过回调报告
 type DecodeOptions struct {
 	Reduce     int
 	MaxLayers  int
 	Workers    int
-	Limits     Limits
 	ColorSpace ColorSpace
 	Warning    func(error)
 }
@@ -144,7 +143,7 @@ type DecodeOptions struct {
 // PLM要求每个瓦片分段的包长编码不超过255字节；PLT在瓦片分段头中写入数据包长度表
 // PPT将数据包头集中写入所属瓦片分段头；PPM将全部数据包头集中写入主头，需预编码且不可与PPT同时启用
 // Metadata仅用于JP2，按顺序写入文件顶层；未指定时不添加XML、UUID或版权元数据
-// Workers限制并发数，零值自动选择，内存不足时降低并发
+// Workers限制并发数，零值自动选择
 type EncodeOptions struct {
 	Format              Format
 	Wavelet             Wavelet
@@ -172,7 +171,6 @@ type EncodeOptions struct {
 	PPM                 bool
 	Workers             int
 	Metadata            []MetadataBox
-	Limits              Limits
 }
 
 // ComponentOptions 指定单个分量的编码参数，未设置的选项沿用所在图像或瓦片的默认参数
@@ -239,21 +237,6 @@ type FormatError string
 // UnsupportedError 表示尚不支持的格式特性
 type UnsupportedError string
 
-// LimitError 表示资源用量超出限制
-type LimitError struct {
-	Resource string
-	Limit    uint64
-	Required uint64
-}
-
-// Limits 限制库内资源用量，零值使用默认限制，不限制调用方或整个进程的内存
-// 默认输入上限为1GiB、样本上限为2^30、内存上限为512MiB；各字段为零时分别采用默认值
-type Limits struct {
-	MaxInputBytes  uint64
-	MaxSamples     uint64
-	MaxMemoryBytes uint64
-}
-
 // Info 图像的参考网格、分量、颜色及可逆编码配置信息
 type Info struct {
 	Bounds            image.Rectangle
@@ -279,7 +262,7 @@ type ChannelInfo struct {
 }
 
 // ComponentInfo 分量精度、采样间隔及配准偏移
-// Precision为1至38位，XStep和YStep为1至255个参考网格点
+// Precision为1至62位，XStep和YStep为1至255个参考网格点
 // XOffset、YOffset以对应方向的采样间隔为单位，范围为[0,1)，不改变样本坐标
 type ComponentInfo struct {
 	Precision uint8
@@ -320,91 +303,38 @@ type capabilityHeader struct {
 }
 
 // NewRaster 创建原始图像并复制元数据
-// 入参: info 图像信息, limits 资源限制
+// 入参: info 图像信息
 // 返回: *Raster 原始图像, error 错误信息
-func NewRaster(info Info, limits Limits) (*Raster, error) {
-	return newRaster(info, limits)
+func NewRaster(info Info) (*Raster, error) {
+	return newRaster(info)
 }
 
-// checkedProduct 检查尺寸乘积及资源上限
-// 入参: resource 资源名称, a 乘数, b 乘数, limit 上限
+// checkedMul 计算无符号乘积并检查是否溢出或超出允许上限
+// 入参: a 乘数, b 乘数, maxVal 允许最大值
 // 返回: uint64 乘积, error 错误信息
-func checkedProduct(resource string, a, b, limit uint64) (uint64, error) {
+func checkedMul(a, b, maxVal uint64) (uint64, error) {
 	if b != 0 && a > math.MaxUint64/b {
-		return 0, &LimitError{Resource: resource, Limit: limit, Required: math.MaxUint64}
+		return 0, FormatError("integer overflow")
 	}
 	n := a * b
-	if n > limit {
-		return 0, &LimitError{Resource: resource, Limit: limit, Required: n}
+	if n > maxVal {
+		return 0, FormatError("integer overflow")
 	}
 	return n, nil
 }
 
-// checkTotal 检查累计资源用量
-// 入参: resource 资源名称, used 当前用量, added 新增用量, limit 上限
-// 返回: uint64 累计用量, error 错误信息
-func checkTotal(resource string, used, added, limit uint64) (uint64, error) {
-	if added > math.MaxUint64-used {
-		return 0, &LimitError{Resource: resource, Limit: limit, Required: math.MaxUint64}
+// checkedAdd 计算无符号加法并检查是否溢出或超出允许上限
+// 入参: a 加数, b 加数, maxVal 允许最大值
+// 返回: uint64 和, error 错误信息
+func checkedAdd(a, b, maxVal uint64) (uint64, error) {
+	if b > math.MaxUint64-a {
+		return 0, FormatError("integer overflow")
 	}
-	total := used + added
-	if total > limit {
-		return 0, &LimitError{Resource: resource, Limit: limit, Required: total}
+	n := a + b
+	if n > maxVal {
+		return 0, FormatError("integer overflow")
 	}
-	return total, nil
-}
-
-// appendBudgeted 在预算内追加单个元素，计入扩容时新旧缓冲的峰值内存
-// 入参: values 原切片, item 新增元素, budget 内存预算, size 单项字节上限
-// 返回: []T 追加后的切片, error 错误信息
-func appendBudgeted[T any](values []T, item T, budget *layoutBudget, size uint64) ([]T, error) {
-	if budget == nil || len(values) < cap(values) {
-		return append(values, item), nil
-	}
-	result, err := growBudgeted(values, 1, budget, size)
-	if err != nil {
-		return values, err
-	}
-	return append(result, item), nil
-}
-
-// appendBudgetedSlice 在预算内批量追加切片元素，计入扩容时新旧缓冲的峰值内存
-// 入参: values 原切片, added 新增元素切片, budget 内存预算, size 单项字节上限
-// 返回: []T 追加后的切片, error 错误信息
-func appendBudgetedSlice[T any](values, added []T, budget *layoutBudget, size uint64) ([]T, error) {
-	if budget == nil || len(added) <= cap(values)-len(values) {
-		return append(values, added...), nil
-	}
-	result, err := growBudgeted(values, len(added), budget, size)
-	if err != nil {
-		return values, err
-	}
-	return append(result, added...), nil
-}
-
-// growBudgeted 为切片预留新增元素的容量，将扩容峰值计入内存预算
-// 入参: values 原切片, added 新增元素数量, budget 内存预算, size 单项字节上限
-// 返回: []T 长度不变的切片, error 错误信息
-func growBudgeted[T any](values []T, added int, budget *layoutBudget, size uint64) ([]T, error) {
-	if added <= cap(values)-len(values) {
-		return values, nil
-	}
-	maximum := uint64(^uint(0)>>1) / max(size, 1)
-	count, err := checkTotal("buffer entries", uint64(len(values)), uint64(added), maximum)
-	if err != nil {
-		return values, err
-	}
-	capacity := max(count, min(uint64(cap(values))*2, maximum))
-	if err := budget.add(capacity, size); err != nil {
-		capacity = count
-		if err := budget.add(capacity, size); err != nil {
-			return values, err
-		}
-	}
-	result := make([]T, len(values), int(capacity))
-	copy(result, values)
-	budget.used -= uint64(cap(values)) * size
-	return result, nil
+	return n, nil
 }
 
 // hasRegistration 检查是否需要写入分量配准标记
@@ -429,38 +359,33 @@ func registeredCoordinate(coordinate int, step uint8, offset float64) int {
 	return int(math.Floor(float64(coordinate)/float64(step) - offset))
 }
 
-// newRaster 在资源限制内分配原始图像
-// 入参: info 图像信息, limits 资源限制
+// newRaster 分配原始图像
+// 入参: info 图像信息
 // 返回: *Raster 原始图像, error 错误信息
-func newRaster(info Info, limits Limits) (*Raster, error) {
-	return newRasterContext(context.Background(), info, limits)
+func newRaster(info Info) (*Raster, error) {
+	return newRasterContext(context.Background(), info)
 }
 
-// newRasterContext 在资源限制内分配原始图像，支持取消操作
-// 入参: ctx 上下文, info 图像信息, limits 资源限制
+// newRasterContext 分配原始图像，支持取消操作
+// 入参: ctx 上下文, info 图像信息
 // 返回: *Raster 原始图像, error 错误信息
-func newRasterContext(ctx context.Context, info Info, limits Limits) (*Raster, error) {
-	return newRasterExtent(ctx, info, info.Bounds, 0, limits)
+func newRasterContext(ctx context.Context, info Info) (*Raster, error) {
+	return newRasterExtent(ctx, info, info.Bounds, 0)
 }
 
 // newRasterExtent 为目标区域和显示所需的相邻样本分配内存，并调整配准偏移
-// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, limits 资源限制
+// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数
 // 返回: *Raster 原始图像, error 错误信息
-func newRasterExtent(ctx context.Context, info Info, extent image.Rectangle, reduce int, limits Limits) (*Raster, error) {
-	return newRasterExtentPooled(ctx, info, extent, reduce, limits, false)
+func newRasterExtent(ctx context.Context, info Info, extent image.Rectangle, reduce int) (*Raster, error) {
+	return newRasterExtentPooled(ctx, info, extent, reduce, false)
 }
 
 // newRasterExtentPooled 按是否池化选项为目标区域与显示邻域分配分量平面缓冲
-// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, limits 资源限制, pooled 是否从有界平面池借用缓冲
+// 入参: ctx Context, info 区域信息, extent 缩减后的完整参考网格, reduce 缩减级数, pooled 是否从有界平面池借用缓冲
 // 返回: *Raster 原始图像, error 错误信息
-func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangle, reduce int, limits Limits, pooled bool) (*Raster, error) {
+func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangle, reduce int, pooled bool) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	limits = limits.normalized()
-	memory := rasterMetadataSize(info)
-	if memory > limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "memory", Limit: limits.MaxMemoryBytes, Required: memory}
 	}
 	if err := validateInfo(info); err != nil {
 		return nil, err
@@ -476,28 +401,19 @@ func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangl
 	}
 	r.reduceRegistration(reduce)
 	step := displayStep(r.info)
-	var samples uint64
+	maxInt := uint64(^uint(0) >> 1)
 	for i, spec := range r.info.Components {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		bounds := componentBounds(info.Bounds, spec)
 		storage := displaySampleBounds(info.Bounds, extent, spec, step)
-		n, err := checkedProduct("samples", uint64(storage.Dx()), uint64(storage.Dy()), limits.MaxSamples)
-		if err != nil {
-			return nil, err
-		}
-		samples, err = checkTotal("samples", samples, n, limits.MaxSamples)
+		n, err := checkedMul(uint64(storage.Dx()), uint64(storage.Dy()), maxInt)
 		if err != nil {
 			return nil, err
 		}
 		width := sampleWidth(spec.Precision)
-		bytes, err := checkedProduct("memory", n, uint64(width), min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
-		if err != nil {
-			return nil, err
-		}
-		memory, err = checkTotal("memory", memory, bytes, limits.MaxMemoryBytes)
-		if err != nil {
+		if _, err := checkedMul(n, uint64(width), maxInt); err != nil {
 			return nil, err
 		}
 		stride := storage.Dx()
@@ -536,13 +452,6 @@ func newRasterExtentPooled(ctx context.Context, info Info, extent image.Rectangl
 	return r, nil
 }
 
-// rasterMetadataSize 估算图像及分量元数据所需的内存上限
-// 入参: info 图像信息
-// 返回: uint64 字节数
-func rasterMetadataSize(info Info) uint64 {
-	return 256 + uint64(len(info.Components))*160 + colorMetadataSize(info)
-}
-
 // validateInfo 检查参考网格与分量描述
 // 入参: info 图像信息
 // 返回: error 错误信息
@@ -557,11 +466,11 @@ func validateInfo(info Info) error {
 	if b.Empty() || b.Min.X < 0 || b.Min.Y < 0 || uint64(b.Max.X) > 0xffffffff || uint64(b.Max.Y) > 0xffffffff {
 		return FormatError("image bounds")
 	}
-	if len(info.Components) == 0 || len(info.Components) > 16384 {
+	if len(info.Components) == 0 {
 		return FormatError("component count")
 	}
 	for _, c := range info.Components {
-		if c.Precision == 0 || c.Precision > 38 || c.XStep == 0 || c.YStep == 0 {
+		if c.Precision == 0 || c.Precision > 62 || c.XStep == 0 || c.YStep == 0 {
 			return FormatError("component precision or sampling")
 		}
 		if !(c.XOffset >= 0 && c.XOffset < 1 && c.YOffset >= 0 && c.YOffset < 1) {
@@ -609,17 +518,6 @@ func cloneInfoContext(ctx context.Context, info Info) (Info, error) {
 		return Info{}, err
 	}
 	return result, nil
-}
-
-// colorMetadataSize 计算颜色、通道及调色板的存储预算
-// 入参: info 图像信息
-// 返回: uint64 字节数
-func colorMetadataSize(info Info) uint64 {
-	size := uint64(len(info.ICCProfile)) + uint64(len(info.Channels))*8 + uint64(len(info.Mapping))*8 + uint64(len(info.Palette))*32
-	for _, column := range info.Palette {
-		size += uint64(len(column.Values)) * 8
-	}
-	return size
 }
 
 // sampleRange 根据精度和符号标志计算样本取值范围
@@ -705,12 +603,6 @@ func (e FormatError) Error() string { return "invalid format: " + string(e) }
 // 返回: string 错误描述
 func (e UnsupportedError) Error() string { return "unsupported: " + string(e) }
 
-// Error 返回错误描述
-// 返回: string 错误描述
-func (e *LimitError) Error() string {
-	return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
-}
-
 // Info 返回独立的图像信息副本
 // 返回: Info 图像信息
 func (r *Raster) Info() Info { return cloneInfo(r.info) }
@@ -730,17 +622,17 @@ func (r *Raster) Component(index int) *Component {
 	return &r.components[index]
 }
 
-// Clone 复制图像元数据及全部样本，原图内存不计入本次复制的资源限制
-// 入参: ctx 上下文, limits 资源限制
+// Clone 复制图像元数据及全部样本
+// 入参: ctx 上下文
 // 返回: *Raster 独立图像副本, error 错误信息
-func (r *Raster) Clone(ctx context.Context, limits Limits) (*Raster, error) {
+func (r *Raster) Clone(ctx context.Context) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if r == nil {
 		return nil, fmt.Errorf("nil raster")
 	}
-	result, err := newRasterExtent(ctx, r.info, r.extent, 0, limits)
+	result, err := newRasterExtent(ctx, r.info, r.extent, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -793,21 +685,6 @@ func (c *Component) SetSample(x, y int, value int64) error {
 	}
 	c.setSample(x, y, value)
 	return nil
-}
-
-// normalized 补充未设置的资源限制
-// 返回: Limits 资源限制
-func (l Limits) normalized() Limits {
-	if l.MaxInputBytes == 0 {
-		l.MaxInputBytes = 1 << 30
-	}
-	if l.MaxSamples == 0 {
-		l.MaxSamples = 1 << 30
-	}
-	if l.MaxMemoryBytes == 0 {
-		l.MaxMemoryBytes = 512 << 20
-	}
-	return l
 }
 
 // parse 读取CAP和PRF，允许忽略未被声明为解码必需的扩展能力
@@ -873,18 +750,15 @@ func (s *streamIndex) readRegistration(data []byte) error {
 }
 
 // registration 写入可选配准标记，偏移舍入至采样间隔的1/65536
-// 入参: info 图像信息, limits 资源限制
+// 入参: info 图像信息
 // 返回: error 错误信息
-func (w *codestreamWriter) registration(info Info, limits Limits) error {
+func (w *codestreamWriter) registration(info Info) error {
 	if !hasRegistration(info) {
 		return nil
 	}
 	size := uint64(len(info.Components)) * 4
 	if size > 65532 {
 		return FormatError("component registration exceeds marker length")
-	}
-	if size > limits.MaxMemoryBytes {
-		return &LimitError{Resource: "registration memory", Limit: limits.MaxMemoryBytes, Required: size}
 	}
 	data := make([]byte, int(size))
 	for i, c := range info.Components {

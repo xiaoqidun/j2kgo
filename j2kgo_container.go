@@ -84,12 +84,6 @@ type precinctLayout struct {
 	nextLayer int
 }
 
-// layoutBudget 记录内存用量及分配上限
-type layoutBudget struct {
-	used  uint64
-	limit uint64
-}
-
 // metadataType 判断框类型是否属于支持的顶层元数据
 // 入参: kind 四字节类型标识
 // 返回: bool 是否支持
@@ -127,7 +121,7 @@ func validateMetadataBox(ctx context.Context, box MetadataBox) error {
 // 入参: ctx 上下文, data 超框内容
 // 返回: error 错误信息
 func validateUUIDInfo(ctx context.Context, data []byte) error {
-	h := headerReader{ctx: ctx, r: bytes.NewReader(data), limits: Limits{MaxInputBytes: uint64(len(data))}}
+	h := headerReader{ctx: ctx, r: bytes.NewReader(data)}
 	var list, location bool
 	for h.read < uint64(len(data)) {
 		kind, end, err := h.box(uint64(len(data)))
@@ -256,7 +250,7 @@ func validateMapping(info Info) error {
 		return FormatError("palette and component mapping")
 	}
 	for _, column := range info.Palette {
-		if column.Precision == 0 || column.Precision > 38 || len(column.Values) == 0 || len(column.Values) > 1024 || len(column.Values) != len(info.Palette[0].Values) {
+		if column.Precision == 0 || column.Precision > 62 || len(column.Values) == 0 || len(column.Values) > 65535 || len(column.Values) != len(info.Palette[0].Values) {
 			return FormatError("palette precision or entry count")
 		}
 		lo, hi := sampleRange(ComponentInfo{Precision: column.Precision, Signed: column.Signed})
@@ -331,18 +325,16 @@ func appendPaletteBoxes(header []byte, info Info) []byte {
 }
 
 // makeComponentLayout 按T.800附录B划分分辨率、区域、子带与码块，采用按分辨率连续分配消除碎片
-// 入参: ctx 上下文, tile 瓦片的参考网格边界, component 分量信息, coding 编码参数, quant 量化参数, budget 分区内存预算
+// 入参: ctx 上下文, tile 瓦片的参考网格边界, component 分量信息, coding 编码参数, quant 量化参数
 // 返回: componentLayout 瓦片分量分区, error 错误信息
-func makeComponentLayout(ctx context.Context, tile image.Rectangle, component ComponentInfo, coding codingStyle, quant quantization, budget *layoutBudget) (componentLayout, error) {
+func makeComponentLayout(ctx context.Context, tile image.Rectangle, component ComponentInfo, coding codingStyle, quant quantization) (componentLayout, error) {
 	if tile.Empty() || tile.Min.X < 0 || tile.Min.Y < 0 || component.XStep == 0 || component.YStep == 0 || coding.levels < 0 || coding.levels > 32 || len(coding.precincts) != coding.levels+1 {
 		return componentLayout{}, FormatError("tile-component layout")
 	}
 	if coding.blockSize.X < 4 || coding.blockSize.Y < 4 || coding.blockSize.X > 1024 || coding.blockSize.Y > 1024 || coding.blockSize.X*coding.blockSize.Y > 4096 || !powerOfTwo(coding.blockSize.X) || !powerOfTwo(coding.blockSize.Y) {
 		return componentLayout{}, FormatError("code-block partition size")
 	}
-	if err := budget.add(uint64(coding.levels+1), 64); err != nil {
-		return componentLayout{}, err
-	}
+	maxInt := uint64(^uint(0) >> 1)
 	result := componentLayout{bounds: componentBounds(tile, component), coding: coding, resolutions: make([]resolutionLayout, coding.levels+1)}
 	for level := range result.resolutions {
 		if err := ctx.Err(); err != nil {
@@ -359,11 +351,8 @@ func makeComponentLayout(ctx context.Context, tile image.Rectangle, component Co
 			continue
 		}
 		grid := image.Rect(r.bounds.Min.X/size.X, r.bounds.Min.Y/size.Y, ceilDiv(r.bounds.Max.X, size.X), ceilDiv(r.bounds.Max.Y, size.Y))
-		count, err := checkedProduct("precinct count", uint64(grid.Dx()), uint64(grid.Dy()), uint64(^uint(0)>>1))
+		count, err := checkedMul(uint64(grid.Dx()), uint64(grid.Dy()), maxInt)
 		if err != nil {
-			return componentLayout{}, err
-		}
-		if err := budget.add(count, 64); err != nil {
 			return componentLayout{}, err
 		}
 		orientations := []bandOrientation{bandLL}
@@ -387,11 +376,8 @@ func makeComponentLayout(ctx context.Context, tile image.Rectangle, component Co
 			bandMaxPlanes[i] = quant.guard + step.exponent - 1
 		}
 		blockSize := image.Pt(min(coding.blockSize.X, bandSize.X), min(coding.blockSize.Y, bandSize.Y))
-		totalBands, err := checkedProduct("band count", count, uint64(len(orientations)), uint64(^uint(0)>>1))
+		totalBands, err := checkedMul(count, uint64(len(orientations)), maxInt)
 		if err != nil {
-			return componentLayout{}, err
-		}
-		if err := budget.add(totalBands, 128); err != nil {
 			return componentLayout{}, err
 		}
 		var totalBlocks, totalTrees, totalNodes uint64
@@ -414,20 +400,26 @@ func makeComponentLayout(ctx context.Context, tile image.Rectangle, component Co
 						continue
 					}
 					bg := image.Rect(area.Min.X/blockSize.X, area.Min.Y/blockSize.Y, ceilDiv(area.Max.X, blockSize.X), ceilDiv(area.Max.Y, blockSize.Y))
-					n := uint64(bg.Dx()) * uint64(bg.Dy())
-					if err := budget.add(n, 144); err != nil {
-						return componentLayout{}, err
-					}
-					nodes, err := tagTreeNodeCount(bg.Dx(), bg.Dy(), budget.limit/32)
+					n, err := checkedMul(uint64(bg.Dx()), uint64(bg.Dy()), maxInt)
 					if err != nil {
 						return componentLayout{}, err
 					}
-					if err := budget.add(uint64(nodes)*2+2, 32); err != nil {
+					nodes, err := tagTreeNodeCount(bg.Dx(), bg.Dy())
+					if err != nil {
 						return componentLayout{}, err
 					}
-					totalBlocks += n
-					totalTrees += 2
-					totalNodes += uint64(nodes) * 2
+					totalBlocks, err = checkedAdd(totalBlocks, n, maxInt)
+					if err != nil {
+						return componentLayout{}, err
+					}
+					totalTrees, err = checkedAdd(totalTrees, 2, maxInt)
+					if err != nil {
+						return componentLayout{}, err
+					}
+					totalNodes, err = checkedAdd(totalNodes, uint64(nodes)*2, maxInt)
+					if err != nil {
+						return componentLayout{}, err
+					}
 				}
 			}
 		}
@@ -471,10 +463,9 @@ func makeComponentLayout(ctx context.Context, tile image.Rectangle, component Co
 						for bx := bg.Min.X; bx < bg.Max.X; bx++ {
 							block := &band.blocks[(by-bg.Min.Y)*bg.Dx()+bx-bg.Min.X]
 							block.bounds = intersectGridCell(area, bx, by, blockSize)
-							block.budget = budget
 						}
 					}
-					nodes, _ := tagTreeNodeCount(bg.Dx(), bg.Dy(), budget.limit/32)
+					nodes, _ := tagTreeNodeCount(bg.Dx(), bg.Dy())
 					inc := &treesArena[treeOff]
 					zero := &treesArena[treeOff+1]
 					treeOff += 2
@@ -676,15 +667,6 @@ func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
 	if d.closed || d.decoderMeta == nil || d.index == nil || d.source == nil {
 		return nil, fmt.Errorf("decoder is closed")
 	}
-	limits, err := d.decodeLimits(d.options.Limits)
-	if err != nil {
-		return nil, err
-	}
-	cache := d.tileCacheMemory()
-	if cache >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "metadata memory", Limit: limits.MaxMemoryBytes, Required: cache + 1}
-	}
-	limits.MaxMemoryBytes -= cache
 	var signature [2]byte
 	if _, err := d.source.readAt(ctx, signature[:], 0); err != nil {
 		return nil, err
@@ -693,11 +675,11 @@ func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
 		return nil, nil
 	}
 	reader := io.NewSectionReader(contextReaderAt{ctx: ctx, source: d.source}, 0, d.source.size)
-	h := headerReader{ctx: ctx, r: reader, limits: limits, read: 12}
+	h := headerReader{ctx: ctx, r: reader, read: 12}
 	if _, err := reader.Seek(12, io.SeekStart); err != nil {
 		return nil, err
 	}
-	budget := layoutBudget{limit: limits.MaxMemoryBytes}
+	maxInt := uint64(^uint(0) >> 1)
 	var result []MetadataBox
 	for h.read < uint64(d.source.size) {
 		kind, end, err := h.box(uint64(d.source.size))
@@ -706,10 +688,7 @@ func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
 		}
 		if metadataType(kind) {
 			length := end - h.read
-			if _, err := checkedProduct("metadata size", length, 1, uint64(^uint(0)>>1)); err != nil {
-				return nil, err
-			}
-			if err := budget.add(1, length); err != nil {
+			if _, err := checkedMul(length, 1, maxInt); err != nil {
 				return nil, err
 			}
 			box := MetadataBox{Type: kind, Data: make([]byte, int(length))}
@@ -719,10 +698,7 @@ func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
 			if err := validateMetadataBox(ctx, box); err != nil {
 				return nil, err
 			}
-			result, err = appendBudgeted(result, box, &budget, 48)
-			if err != nil {
-				return nil, err
-			}
+			result = append(result, box)
 		}
 		if _, err := reader.Seek(int64(end), io.SeekStart); err != nil {
 			return nil, err
@@ -732,7 +708,7 @@ func (d *Decoder) Metadata(ctx context.Context) ([]MetadataBox, error) {
 	return result, ctx.Err()
 }
 
-// setMetadata 校验并复制显式指定的元数据，将副本计入编码内存预算
+// setMetadata 校验并复制显式指定的元数据
 // 入参: ctx 上下文, boxes 元数据框
 // 返回: error 错误信息
 func (p *encodingPlan) setMetadata(ctx context.Context, boxes []MetadataBox) error {
@@ -742,20 +718,10 @@ func (p *encodingPlan) setMetadata(ctx context.Context, boxes []MetadataBox) err
 	if p.format != FormatJP2 {
 		return fmt.Errorf("metadata requires JP2 output")
 	}
-	budget := layoutBudget{limit: p.limits.MaxMemoryBytes}
-	if err := budget.add(uint64(len(boxes)), 48); err != nil {
-		return err
-	}
 	for _, box := range boxes {
 		if err := validateMetadataBox(ctx, box); err != nil {
 			return err
 		}
-		if err := budget.add(uint64(len(box.Data)), 1); err != nil {
-			return err
-		}
-	}
-	if budget.used >= p.limits.MaxMemoryBytes {
-		return &LimitError{Resource: "metadata memory", Limit: p.limits.MaxMemoryBytes, Required: budget.used + 1}
 	}
 	p.metadata = make([]MetadataBox, len(boxes))
 	for i, box := range boxes {
@@ -765,7 +731,6 @@ func (p *encodingPlan) setMetadata(ctx context.Context, boxes []MetadataBox) err
 		}
 		p.metadata[i] = MetadataBox{Type: box.Type, Data: data}
 	}
-	p.limits.MaxMemoryBytes -= budget.used
 	return nil
 }
 
@@ -812,9 +777,6 @@ func (h *headerReader) channelBox(header *jp2Header, length uint64) error {
 	if count == 0 || uint64(count)*6+2 != length {
 		return FormatError("channel definition length")
 	}
-	if err := h.reserve(uint64(count), 8); err != nil {
-		return err
-	}
 	header.channels = make([]ChannelInfo, count)
 	for i := range header.channels {
 		if err := h.full(data[:]); err != nil {
@@ -837,32 +799,29 @@ func (h *headerReader) paletteBox(header *jp2Header, length uint64) error {
 		return err
 	}
 	entries, columns := int(binary.BigEndian.Uint16(fixed[:2])), int(fixed[2])
-	if entries < 1 || entries > 1024 || columns < 1 || length < uint64(3+columns) {
+	if entries < 1 || columns < 1 || length < uint64(3+columns) {
 		return FormatError("palette dimensions")
-	}
-	if err := h.reserve(uint64(columns), uint64(33+8*entries)); err != nil {
-		return err
 	}
 	depths := make([]byte, columns)
 	if err := h.full(depths); err != nil {
 		return err
 	}
-	stride := 0
+	var stride uint64
 	for _, depth := range depths {
 		precision := (depth & 127) + 1
-		if precision > 38 {
+		if precision > 62 {
 			return FormatError("palette precision")
 		}
-		stride += int(precision+7) / 8
+		stride += uint64(precision+7) / 8
 	}
-	if length != uint64(3+columns+stride*entries) {
+	if length != uint64(3+columns)+stride*uint64(entries) {
 		return FormatError("palette length")
 	}
 	header.palette = make([]PaletteColumn, columns)
 	for i, depth := range depths {
 		header.palette[i] = PaletteColumn{Precision: (depth & 127) + 1, Signed: depth&128 != 0, Values: make([]int64, entries)}
 	}
-	var data [5]byte
+	var data [8]byte
 	for row := range entries {
 		for _, column := range header.palette {
 			n := int(column.Precision+7) / 8
@@ -894,9 +853,6 @@ func (h *headerReader) mappingBox(header *jp2Header, length uint64) error {
 	if header.mapping != nil || length == 0 || length%4 != 0 || length/4 > 65536 {
 		return FormatError("component mapping box")
 	}
-	if err := h.reserve(length/4, 8); err != nil {
-		return err
-	}
 	header.mapping = make([]ChannelMapping, int(length/4))
 	var data [4]byte
 	for i := range header.mapping {
@@ -906,21 +862,6 @@ func (h *headerReader) mappingBox(header *jp2Header, length uint64) error {
 		header.mapping[i] = ChannelMapping{Component: binary.BigEndian.Uint16(data[:2]), Type: MappingType(data[2]), Column: data[3]}
 	}
 	return nil
-}
-
-// add 检查新增分配并更新内存用量
-// 入参: count 数量, size 单项字节数
-// 返回: error 错误信息
-func (b *layoutBudget) add(count, size uint64) error {
-	n, err := checkedProduct("layout memory", count, size, b.limit)
-	if err != nil {
-		return err
-	}
-	used, err := checkTotal("layout memory", b.used, n, b.limit)
-	if err == nil {
-		b.used = used
-	}
-	return err
 }
 
 // resolutionBox 读取并校验采集分辨率和显示分辨率

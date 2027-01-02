@@ -42,14 +42,13 @@ type decoderMeta struct {
 
 // Decoder 保存不可变元数据、有锁共享缓存与可复用小波工作池，输入流由调用方关闭
 // 使用后不可复制；关闭解码器前，调用方须保持输入内容可读且不变
-// 同一解码器的并发只读解码调用安全并行并共用内部内存预算
+// 同一解码器的并发只读解码调用安全并行
 type Decoder struct {
 	mu sync.RWMutex
 	*decoderMeta
 	stateMu         sync.Mutex
 	cache           []tileCache
 	cacheReduce     int
-	inFlightMem     uint64
 	activeDecodes   int
 	wavelet         *waveletPool
 	tilePools       []*waveletPool
@@ -112,7 +111,7 @@ func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	if err != nil {
 		return nil, err
 	}
-	source, err := newInputSource(ctx, r, options.Limits)
+	source, err := newInputSource(ctx, r)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +127,7 @@ func NewDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if err != nil {
 		return nil, err
 	}
-	source, err := newReaderAtInputSource(ctx, r, size, options.Limits)
+	source, err := newReaderAtInputSource(ctx, r, size)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +143,7 @@ func NewDecoderBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*De
 	if err != nil {
 		return nil, err
 	}
-	source, err := newBytesInputSource(ctx, data, options.Limits)
+	source, err := newBytesInputSource(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +157,7 @@ func Decode(r io.Reader) (image.Image, error) {
 	return DecodeContext(context.Background(), r, nil)
 }
 
-// DecodeContext 在资源限制内解码并转换为标准图像，不关闭调用方的输入流
+// DecodeContext 解码并转换为标准图像，不关闭调用方的输入流
 // 入参: ctx Context, r 输入流, opts 解码选项
 // 返回: image.Image 图像, error 错误信息
 func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
@@ -167,28 +166,21 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		return nil, err
 	}
 	defer d.Close()
-	limits := d.options.Limits
 	info := d.info
 	info.Bounds = reduceBounds(info.Bounds, d.options.Reduce)
 	plan, err := makeDisplayPlan(ctx, info)
 	if err != nil {
 		return nil, err
 	}
-	memory, err := plan.memory(limits)
-	if err != nil {
+	if err := plan.checkSize(); err != nil {
 		return nil, err
 	}
 	workers := d.options.Workers
-	if memory >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "display memory", Limit: limits.MaxMemoryBytes, Required: memory + 1}
-	}
-	decodeLimits := limits
-	decodeLimits.MaxMemoryBytes -= memory
 	if canDirectDisplayTiles(d.index, d.options.Reduce, info, plan) {
 		m, err := func() (image.Image, error) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			m, err := d.decodeDirectDisplay(ctx, plan, decodeLimits)
+			m, err := d.decodeDirectDisplay(ctx, plan)
 			d.releaseIndex()
 			return m, err
 		}()
@@ -200,7 +192,7 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	raster, pool, err := func() (*Raster, *waveletPool, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		raster, err := d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, decodeLimits, true)
+		raster, err := d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, true)
 		pool := d.borrowWaveletPool(workers)
 		d.releaseIndex()
 		return raster, pool, err
@@ -217,38 +209,18 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 		}
 	}()
 	defer raster.release()
-	live := rasterMetadataSize(raster.info) + uint64(len(info.ICCProfile))
-	for _, component := range raster.components {
-		live += uint64(len(component.data))
-	}
-	if _, err := checkTotal("display memory", live, memory, limits.MaxMemoryBytes); err != nil {
-		return nil, err
-	}
-	limits.MaxMemoryBytes -= live
-	return renderRasterImageWithPool(ctx, raster, plan, limits, workers, pool)
+	return renderRasterImageWithPool(ctx, raster, plan, workers, pool)
 }
 
 // newDecoderFromSource 基于已校验输入源解析容器头与码流索引并构建解码器
 // 入参: ctx Context, source 输入源, options 解码选项
 // 返回: *Decoder 解码器, error 错误信息
 func newDecoderFromSource(ctx context.Context, source *inputSource, options DecodeOptions) (*Decoder, error) {
-	limits := options.Limits
-	if source.memory() >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "decoder memory", Limit: limits.MaxMemoryBytes, Required: source.memory() + 1}
-	}
-	limits.MaxMemoryBytes -= source.memory()
-	extent, header, err := locateCodestream(ctx, source, limits)
+	extent, header, err := locateCodestream(ctx, source)
 	if err != nil {
 		return nil, err
 	}
-	if header != nil {
-		used := uint64(len(header.bits)) + colorMetadataSize(Info{ICCProfile: header.icc, Channels: header.channels, Mapping: header.mapping, Palette: header.palette})
-		if used >= limits.MaxMemoryBytes {
-			return nil, &LimitError{Resource: "header memory", Limit: limits.MaxMemoryBytes, Required: used + 1}
-		}
-		limits.MaxMemoryBytes -= used
-	}
-	index, err := readCodestream(ctx, source, extent, limits, options.Warning)
+	index, err := readCodestream(ctx, source, extent, options.Warning)
 	if err != nil {
 		return nil, err
 	}
@@ -269,9 +241,9 @@ func newDecoderFromSource(ctx context.Context, source *inputSource, options Deco
 	return &Decoder{decoderMeta: &decoderMeta{source: source, index: index, info: index.info, options: options}}, nil
 }
 
-// decodeOptions 校验解码选项并填充默认资源限制
+// decodeOptions 校验解码选项
 // 入参: opts 解码选项
-// 返回: DecodeOptions 已补充默认值的选项, error 错误信息
+// 返回: DecodeOptions 校验后的选项, error 错误信息
 func decodeOptions(opts *DecodeOptions) (DecodeOptions, error) {
 	var options DecodeOptions
 	if opts != nil {
@@ -280,7 +252,6 @@ func decodeOptions(opts *DecodeOptions) (DecodeOptions, error) {
 	if options.Reduce < 0 || options.Reduce > 32 || options.MaxLayers < 0 || options.Workers < 0 || (options.ColorSpace != ColorUnknown && options.ColorSpace != ColorGray && options.ColorSpace != ColorSRGB && options.ColorSpace != ColorSYCC) {
 		return options, fmt.Errorf("invalid decode options")
 	}
-	options.Limits = options.Limits.normalized()
 	return options, nil
 }
 
@@ -302,10 +273,10 @@ func decodingColor(info Info, space ColorSpace) (Info, error) {
 }
 
 // locateCodestream 定位裸码流或JP2容器内的首个码流
-// 入参: ctx 上下文, source 输入源, limits 资源限制
+// 入参: ctx 上下文, source 输入源
 // 返回: inputRange 码流范围, *jp2Header 容器头, error 错误信息
-func locateCodestream(ctx context.Context, source *inputSource, limits Limits) (inputRange, *jp2Header, error) {
-	h := &headerReader{ctx: ctx, limits: limits}
+func locateCodestream(ctx context.Context, source *inputSource) (inputRange, *jp2Header, error) {
+	h := &headerReader{ctx: ctx}
 	if source.data != nil {
 		h.data = source.data
 	} else {
@@ -883,21 +854,21 @@ func canUseInt32Wavelet(layout *componentLayout, precision uint8) bool {
 }
 
 // reconstructComponent 解码瓦片分量的各子带并复用小波工作池执行逆小波变换
-// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, use32 是否使用32位样本缓冲, limits 可用资源限制, workers 并发上限, pool 可复用小波工作池
+// 入参: ctx 上下文, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, use32 是否使用32位样本缓冲, workers 并发上限, pool 可复用小波工作池
 // 返回: tileSamples 分量样本, error 错误信息
-func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, use32 bool, limits Limits, workers int, pool *waveletPool) (tileSamples, error) {
+func reconstructComponent(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, use32 bool, workers int, pool *waveletPool) (tileSamples, error) {
 	if err := ctx.Err(); err != nil {
 		return tileSamples{}, err
 	}
-	limits = limits.normalized()
-	if precision < 1 || precision > 38 || (layout.coding.reversible && quant.kind != 0) {
+	if precision < 1 || precision > 62 || (layout.coding.reversible && quant.kind != 0) {
 		return tileSamples{}, FormatError("component precision or quantization")
 	}
 	result := tileSamples{bounds: layout.bounds}
 	if layout.bounds.Empty() {
 		return result, nil
 	}
-	count, err := checkedProduct("samples", uint64(layout.bounds.Dx()), uint64(layout.bounds.Dy()), limits.MaxSamples)
+	maxInt := uint64(^uint(0) >> 1)
+	count, err := checkedMul(uint64(layout.bounds.Dx()), uint64(layout.bounds.Dy()), maxInt)
 	if err != nil {
 		return tileSamples{}, err
 	}
@@ -905,16 +876,9 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	if use32 {
 		elemBytes = 4
 	}
-	memory, err := checkedProduct("wavelet memory", count, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
-	if err != nil {
+	if _, err := checkedMul(count, elemBytes, maxInt); err != nil {
 		return tileSamples{}, err
 	}
-	scratchSize := uint64(max(layout.bounds.Dx(), layout.bounds.Dy())) * 2
-	memory, err = checkTotal("wavelet memory", memory, scratchSize*elemBytes, limits.MaxMemoryBytes)
-	if err != nil {
-		return tileSamples{}, err
-	}
-	available := limits.MaxMemoryBytes - memory
 	result.pooled = true
 	if layout.coding.reversible {
 		if use32 {
@@ -927,22 +891,21 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 	} else {
 		result.floats = acquireFloat64Slice(int(count), true)
 	}
-	if err := loadComponentBands(ctx, source, layout, quant, precision, result, available, workers, pool); err != nil {
+	if err := loadComponentBands(ctx, source, layout, quant, precision, result, workers, pool); err != nil {
 		result.release()
 		return tileSamples{}, err
 	}
-	waveletBudget := available + scratchSize*elemBytes
 	waveletWorkers := resolveWorkers(workers)
 	if layout.coding.reversible {
 		if use32 {
-			err = transformWavelet53WithPool(ctx, pool, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+			err = transformWavelet53WithPool(ctx, pool, result.int32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletWorkers)
 		} else {
-			err = transformWavelet53WithPool(ctx, pool, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+			err = transformWavelet53WithPool(ctx, pool, result.integers, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletWorkers)
 		}
 	} else if use32 {
-		err = transformWavelet97F32WithPool(ctx, pool, result.float32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, waveletBudget, waveletWorkers)
+		err = transformWavelet97F32WithPool(ctx, pool, result.float32s, layout.bounds.Dx(), layout.bounds, layout.coding.levels, waveletWorkers)
 	} else {
-		err = transformWavelet97WithPool(ctx, pool, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletBudget, waveletWorkers)
+		err = transformWavelet97WithPool(ctx, pool, result.floats, layout.bounds.Dx(), layout.bounds, layout.coding.levels, true, waveletWorkers)
 	}
 	if err != nil {
 		result.release()
@@ -952,26 +915,25 @@ func reconstructComponent(ctx context.Context, source *inputSource, layout *comp
 }
 
 // reconstructComponentsFull 合并同瓦片多分量完整重建，统一码块并发解码队列与多分量小波逆变换
-// 入参: ctx Context, source 输入源, layouts 分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 各分量是否使用32位缓冲, limits 可用资源限制, workers 并发上限, pool 可复用工作池
+// 入参: ctx Context, source 输入源, layouts 分量分区切片, quants 各分量量化参数, precisions 各分量精度, use32 各分量是否使用32位缓冲, workers 并发上限, pool 可复用工作池
 // 返回: [4]tileSamples 各分量样本, error 错误信息
-func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 []bool, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, error) {
+func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, use32 []bool, workers int, pool *waveletPool) ([4]tileSamples, error) {
 	var results [4]tileSamples
 	if err := ctx.Err(); err != nil {
 		return results, err
 	}
 	numComps := len(layouts)
-	limits = limits.normalized()
+	maxInt := uint64(^uint(0) >> 1)
 	var counts [4]uint64
-	var totalMem, maxScratch uint64
 	for c := range numComps {
-		if precisions[c] < 1 || precisions[c] > 38 || (layouts[c].coding.reversible && quants[c].kind != 0) {
+		if precisions[c] < 1 || precisions[c] > 62 || (layouts[c].coding.reversible && quants[c].kind != 0) {
 			return results, FormatError("component precision or quantization")
 		}
 		results[c].bounds = layouts[c].bounds
 		if layouts[c].bounds.Empty() {
 			continue
 		}
-		n, err := checkedProduct("samples", uint64(layouts[c].bounds.Dx()), uint64(layouts[c].bounds.Dy()), limits.MaxSamples)
+		n, err := checkedMul(uint64(layouts[c].bounds.Dx()), uint64(layouts[c].bounds.Dy()), maxInt)
 		if err != nil {
 			return results, err
 		}
@@ -980,27 +942,10 @@ func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts
 		if use32[c] {
 			elemBytes = 4
 		}
-		mem, err := checkedProduct("wavelet memory", n, elemBytes, min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
-		if err != nil {
+		if _, err := checkedMul(n, elemBytes, maxInt); err != nil {
 			return results, err
 		}
-		totalMem, err = checkTotal("wavelet memory", totalMem, mem, limits.MaxMemoryBytes)
-		if err != nil {
-			return results, err
-		}
-		scratchBytes := uint64(max(layouts[c].bounds.Dx(), layouts[c].bounds.Dy())) * 2 * elemBytes
-		if scratchBytes > maxScratch {
-			maxScratch = scratchBytes
-		}
 	}
-	needed, err := checkTotal("wavelet memory", totalMem, maxScratch, limits.MaxMemoryBytes)
-	if err != nil {
-		return results, err
-	}
-	if totalMem >= limits.MaxMemoryBytes {
-		return results, &LimitError{Resource: "tile samples", Limit: limits.MaxMemoryBytes, Required: totalMem + 1}
-	}
-	available := limits.MaxMemoryBytes - needed
 	releaseAll := func() {
 		for c := range numComps {
 			results[c].release()
@@ -1023,13 +968,12 @@ func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts
 			results[c].floats = acquireFloat64Slice(int(counts[c]), true)
 		}
 	}
-	if err := loadComponentsBands(ctx, source, layouts, quants, precisions, results[:numComps], available, workers, pool); err != nil {
+	if err := loadComponentsBands(ctx, source, layouts, quants, precisions, results[:numComps], workers, pool); err != nil {
 		releaseAll()
 		return [4]tileSamples{}, err
 	}
-	waveletBudget := available + maxScratch
 	waveletWorkers := resolveWorkers(workers)
-	if err := transformComponentsWavelet(ctx, pool, layouts, use32, results[:numComps], waveletBudget, waveletWorkers); err != nil {
+	if err := transformComponentsWavelet(ctx, pool, layouts, use32, results[:numComps], waveletWorkers); err != nil {
 		releaseAll()
 		return [4]tileSamples{}, err
 	}
@@ -1037,9 +981,9 @@ func reconstructComponentsFull(ctx context.Context, source *inputSource, layouts
 }
 
 // loadComponentsBands 将多分量全部非空码块合并为单一平坦并发队列，单次工作池调度无锁解码写回
-// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, results 各分量系数缓冲, memory 可用内存, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx Context, source 输入源, layouts 各分量分区, quants 各分量量化参数, precisions 各分量精度, results 各分量系数缓冲, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: error 错误信息
-func loadComponentsBands(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, results []tileSamples, memory uint64, workers int, pool *waveletPool) error {
+func loadComponentsBands(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, results []tileSamples, workers int, pool *waveletPool) error {
 	var work decodeWork
 	totalBlocks := 0
 	var metas [4]compBandMeta
@@ -1105,8 +1049,7 @@ func loadComponentsBands(ctx context.Context, source *inputSource, layouts []com
 						if len(block.segments) == 0 || block.segments[0].retained == 0 {
 							continue
 						}
-						need, err := work.add(source, block, memory)
-						if err != nil {
+						if err := work.add(source, block); err != nil {
 							return err
 						}
 						tasks = append(tasks, blockTask{
@@ -1118,7 +1061,6 @@ func loadComponentsBands(ctx context.Context, source *inputSource, layouts []com
 							comp:        uint16(c),
 							precision:   bandPrec,
 							scale:       scale,
-							memory:      need,
 						})
 					}
 				}
@@ -1128,11 +1070,11 @@ func loadComponentsBands(ctx context.Context, source *inputSource, layouts []com
 	if len(tasks) == 0 {
 		return ctx.Err()
 	}
-	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	return work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		c := int(task.comp)
 		meta := &metas[c]
-		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, meta.style, meta.roi, task.precision, task.memory, scratch, reuseBlock)
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, meta.style, meta.roi, task.precision, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
@@ -1142,9 +1084,9 @@ func loadComponentsBands(ctx context.Context, source *inputSource, layouts []com
 }
 
 // transformComponentsWavelet 按同构分组批处理多分量逆小波变换，共享单份工作缓冲并减少同步屏障
-// 入参: ctx Context, pool 持久化工作池，可为nil, layouts 各分量分区, use32 各分量是否使用32位缓冲, results 各分量系数缓冲, budget 可用工作内存, workers 并发上限
+// 入参: ctx Context, pool 持久化工作池，可为nil, layouts 各分量分区, use32 各分量是否使用32位缓冲, results 各分量系数缓冲, workers 并发上限
 // 返回: error 错误信息
-func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts []componentLayout, use32 []bool, results []tileSamples, budget uint64, workers int) error {
+func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts []componentLayout, use32 []bool, results []tileSamples, workers int) error {
 	numComps := len(layouts)
 	var done [4]bool
 	for c := range numComps {
@@ -1175,7 +1117,7 @@ func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts 
 				for i := range gn {
 					planes[i] = results[group[i]].int32s
 				}
-				if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+				if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, workers); err != nil {
 					return err
 				}
 				continue
@@ -1184,7 +1126,7 @@ func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts 
 			for i := range gn {
 				planes[i] = results[group[i]].integers
 			}
-			if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+			if err := transformWavelet53MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, workers); err != nil {
 				return err
 			}
 			continue
@@ -1194,7 +1136,7 @@ func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts 
 			for i := range gn {
 				planes[i] = results[group[i]].float32s
 			}
-			if err := transformWavelet97F32MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+			if err := transformWavelet97F32MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, workers); err != nil {
 				return err
 			}
 			continue
@@ -1203,7 +1145,7 @@ func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts 
 		for i := range gn {
 			planes[i] = results[group[i]].floats
 		}
-		if err := transformWavelet97MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, budget, workers); err != nil {
+		if err := transformWavelet97MultiWithPool(ctx, pool, planes[:gn], stride, bounds, levels, workers); err != nil {
 			return err
 		}
 	}
@@ -1211,9 +1153,9 @@ func transformComponentsWavelet(ctx context.Context, pool *waveletPool, layouts 
 }
 
 // loadComponentBands 单次收集平坦码块任务并复用持久化工作池并行解码写回系数缓冲
-// 入参: ctx Context, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, memory 可用内存, workers 并发上限, pool 持久化工作池，可为nil
+// 入参: ctx Context, source 输入源, layout 分量分区, quant 量化参数, precision 分量精度, result 系数缓冲, workers 并发上限, pool 持久化工作池，可为nil
 // 返回: error 错误信息
-func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, memory uint64, workers int, pool *waveletPool) error {
+func loadComponentBands(ctx context.Context, source *inputSource, layout *componentLayout, quant quantization, precision uint8, result tileSamples, workers int, pool *waveletPool) error {
 	var work decodeWork
 	totalBlocks := 0
 	for _, resolution := range layout.resolutions {
@@ -1259,8 +1201,7 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 					if len(block.segments) == 0 || block.segments[0].retained == 0 {
 						continue
 					}
-					need, err := work.add(source, block, memory)
-					if err != nil {
+					if err := work.add(source, block); err != nil {
 						return err
 					}
 					tasks = append(tasks, blockTask{
@@ -1271,7 +1212,6 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 						orientation: band.orientation,
 						precision:   bandPrec,
 						scale:       scale,
-						memory:      need,
 					})
 				}
 			}
@@ -1284,9 +1224,9 @@ func loadComponentBands(ctx context.Context, source *inputSource, layout *compon
 	reversible := layout.coding.reversible
 	style := layout.coding.style
 	roi := layout.roi
-	return work.runTasksWithPool(ctx, pool, workers, memory, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	return work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
-		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, task.memory, scratch, reuseBlock)
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.orientation, style, roi, task.precision, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
@@ -1336,9 +1276,15 @@ func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 	colStates, mag32, lowest := decoded.colStates, decoded.mag32, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
-	var midBit32 uint32
-	if uniformLow && decoded.commonLow > 0 {
-		midBit32 = uint32(1) << (decoded.commonLow - 1)
+	sppEnd := uniformLow && decoded.sppEnd
+	var midBit32, unvisMid32 uint32
+	if uniformLow {
+		if decoded.commonLow > 0 {
+			midBit32 = uint32(1) << (decoded.commonLow - 1)
+		}
+		if sppEnd {
+			unvisMid32 = uint32(1) << decoded.commonLow
+		}
 	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1358,11 +1304,40 @@ func storeBlockCoefficientsI32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
 			if uniformLow && rem == 4 && bw >= 4 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
-				simdStoreStripeI32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], midBit32)
+				if sppEnd {
+					simdStoreStripeI32U32ColSPP(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], midBit32, unvisMid32)
+				} else {
+					simdStoreStripeI32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], midBit32)
+				}
 				continue
 			}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if uniformLow {
+				if sppEnd {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
+							continue
+						}
+						negBits := col >> 9
+						visBits := col >> 16
+						mCol := mStripe0 + (cx << 2)
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							if v := mag32[mCol+r]; v != 0 {
+								mid := unvisMid32
+								if (visBits>>uint(r))&1 != 0 {
+									mid = midBit32
+								}
+								val := int32(v | mid)
+								neg := -int32((negBits >> uint(r)) & 1)
+								dst[dOff[r]+cx] = (val ^ neg) - neg
+							}
+						}
+					}
+					continue
+				}
 				for cx, col := range cols {
 					sig := (col >> 1) & rowMask
 					if sig == 0 {
@@ -1413,9 +1388,15 @@ func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 	colStates, mag64, lowest := decoded.colStates, decoded.magnitude, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	sppEnd := uniformLow && decoded.sppEnd
+	var midBit64, unvisMid64 uint64
+	if uniformLow {
+		if decoded.commonLow > 0 {
+			midBit64 = uint64(1) << (decoded.commonLow - 1)
+		}
+		if sppEnd {
+			unvisMid64 = uint64(1) << decoded.commonLow
+		}
 	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1441,6 +1422,7 @@ func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1448,7 +1430,11 @@ func storeBlockCoefficientsI32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
-							v |= midBit64
+							if sppEnd && (visBits>>uint(r))&1 == 0 {
+								v |= unvisMid64
+							} else {
+								v |= midBit64
+							}
 						} else if low := lowest[mi]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
@@ -1468,9 +1454,15 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
-	var midBit64 uint64
-	if uniformLow && decoded.commonLow > 0 {
-		midBit64 = uint64(1) << (decoded.commonLow - 1)
+	sppEnd := uniformLow && decoded.sppEnd
+	var midBit64, unvisMid64 uint64
+	if uniformLow {
+		if decoded.commonLow > 0 {
+			midBit64 = uint64(1) << (decoded.commonLow - 1)
+		}
+		if sppEnd {
+			unvisMid64 = uint64(1) << decoded.commonLow
+		}
 	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
@@ -1498,6 +1490,7 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 						continue
 					}
 					negBits := col >> 9
+					visBits := col >> 16
 					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
@@ -1505,7 +1498,11 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 						mi := mCol + r
 						if v := uint64(mag32[mi]); v != 0 {
 							if uniformLow {
-								v |= midBit64
+								if sppEnd && (visBits>>uint(r))&1 == 0 {
+									v |= unvisMid64
+								} else {
+									v |= midBit64
+								}
 							} else if low := lowest[mi]; low > 0 {
 								v |= uint64(1) << (low - 1)
 							}
@@ -1524,6 +1521,7 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1531,7 +1529,11 @@ func storeBlockCoefficientsI64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 					mi := mCol + r
 					if v := mag64[mi]; v != 0 {
 						if uniformLow {
-							v |= midBit64
+							if sppEnd && (visBits>>uint(r))&1 == 0 {
+								v |= unvisMid64
+							} else {
+								v |= midBit64
+							}
 						} else if low := lowest[mi]; low > 0 {
 							v |= uint64(1) << (low - 1)
 						}
@@ -1551,7 +1553,12 @@ func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 	colStates, mag32, lowest := decoded.colStates, decoded.mag32, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonHalf := halfExpTable[decoded.commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[decoded.commonLow+1]
+	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1570,11 +1577,39 @@ func storeBlockCoefficientsF32U32Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 			mStripe0 := sIdx * (bw << 2)
 			dst0 := (dstBaseY+y)*stride + dstBaseX
 			if uniformLow && rem == 4 && bw >= 4 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
-				simdDequantStripeF32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+				if sppEnd {
+					simdDequantStripeF32U32ColSPP(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, unvisHalf, scale)
+				} else {
+					simdDequantStripeF32U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+				}
 				continue
 			}
 			dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
 			if uniformLow {
+				if sppEnd {
+					for cx, col := range cols {
+						sig := (col >> 1) & rowMask
+						if sig == 0 {
+							continue
+						}
+						negBits := col >> 9
+						visBits := col >> 16
+						mCol := mStripe0 + (cx << 2)
+						for sig != 0 {
+							r := bits.TrailingZeros32(sig)
+							sig &= sig - 1
+							if v := mag32[mCol+r]; v != 0 {
+								half := unvisHalf
+								if (visBits>>uint(r))&1 != 0 {
+									half = commonHalf
+								}
+								val := float32((float64(v) + half) * scale)
+								dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
+							}
+						}
+					}
+					continue
+				}
 				for cx, col := range cols {
 					sig := (col >> 1) & rowMask
 					if sig == 0 {
@@ -1620,7 +1655,12 @@ func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 	colStates, mag64, lowest := decoded.colStates, decoded.magnitude, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonHalf := halfExpTable[decoded.commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[decoded.commonLow+1]
+	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1645,6 +1685,7 @@ func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1654,6 +1695,8 @@ func storeBlockCoefficientsF32U64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBa
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
+						} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+							half = unvisHalf
 						}
 						val := float32((float64(v) + half) * scale)
 						dst[dOff[r]+cx] = math.Float32frombits(math.Float32bits(val) ^ (((negBits >> uint(r)) & 1) << 31))
@@ -1670,7 +1713,12 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 	colStates, lowest := decoded.colStates, decoded.lowest
 	colStride := decoded.colStride
 	uniformLow := decoded.uniformLow
+	sppEnd := uniformLow && decoded.sppEnd
 	commonHalf := halfExpTable[decoded.commonLow]
+	var unvisHalf float64
+	if sppEnd {
+		unvisHalf = halfExpTable[decoded.commonLow+1]
+	}
 	rowWords := (bh + 63) >> 6
 	for word := range rowWords {
 		wMask := decoded.rowSig[word]
@@ -1691,7 +1739,11 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 			if decoded.use32 {
 				mag32 := decoded.mag32
 				if uniformLow && rem == 4 && bw >= 2 && int(decoded.stripeUnsig[sIdx&255]) <= bw*3 {
-					simdDequantStripeF64U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+					if sppEnd {
+						simdDequantStripeF64U32ColSPP(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, unvisHalf, scale)
+					} else {
+						simdDequantStripeF64U32Col(cols, mag32[mStripe0:mStripe0+(bw<<2)], dst[dst0:dst0+bw], dst[dst0+stride:dst0+stride+bw], dst[dst0+stride*2:dst0+stride*2+bw], dst[dst0+stride*3:dst0+stride*3+bw], commonHalf, scale)
+					}
 					continue
 				}
 				dOff := [4]int{dst0, dst0 + stride, dst0 + stride*2, dst0 + stride*3}
@@ -1701,6 +1753,7 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 						continue
 					}
 					negBits := col >> 9
+					visBits := col >> 16
 					mCol := mStripe0 + (cx << 2)
 					for sig != 0 {
 						r := bits.TrailingZeros32(sig)
@@ -1710,6 +1763,8 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 							half := commonHalf
 							if !uniformLow {
 								half = halfExpTable[lowest[mi]]
+							} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+								half = unvisHalf
 							}
 							val := (float64(v) + half) * scale
 							dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
@@ -1726,6 +1781,7 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 					continue
 				}
 				negBits := col >> 9
+				visBits := col >> 16
 				mCol := mStripe0 + (cx << 2)
 				for sig != 0 {
 					r := bits.TrailingZeros32(sig)
@@ -1735,6 +1791,8 @@ func storeBlockCoefficientsF64Col(decoded *codeBlock, bw, bh, dstBaseX, dstBaseY
 						half := commonHalf
 						if !uniformLow {
 							half = halfExpTable[lowest[mi]]
+						} else if sppEnd && (visBits>>uint(r))&1 == 0 {
+							half = unvisHalf
 						}
 						val := (float64(v) + half) * scale
 						dst[dOff[r]+cx] = math.Float64frombits(math.Float64bits(val) ^ (uint64((negBits>>uint(r))&1) << 63))
@@ -1767,7 +1825,7 @@ func (d *Decoder) Reversible() bool {
 
 // Lossless 检查当前解码配置下图像是否采用可逆无量化且完整无截断的无损编码，仅解析包头不解码像素
 // 非可逆9/7、带量化或降分辨率配置以O(1)直接返回false，不解析数据包头
-// 首次校验产生的瓦片包索引在内存预算允许时保留供同解码器后续解码复用
+// 首次校验产生的瓦片包索引可保留供同解码器后续解码复用
 // 入参: ctx 上下文
 // 返回: bool 是否无损编码, error 错误信息
 func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
@@ -1790,18 +1848,9 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 	}
 	canCache := len(d.cache) == 0 && d.activeDecodes == 0 && len(d.index.tiles) <= 64
 	d.stateMu.Unlock()
-	limits, err := d.decodeLimits(d.options.Limits)
-	if err != nil {
-		return false, err
-	}
-	cacheBudget := min(uint64(8<<20), limits.MaxMemoryBytes/4)
 	var cached []tileCache
-	var cachedUsed uint64
-	if canCache && cacheBudget > uint64(len(d.index.tiles))*32 {
+	if canCache {
 		cached = make([]tileCache, 0, len(d.index.tiles))
-		cachedUsed = uint64(len(d.index.tiles)) * 32
-	} else {
-		canCache = false
 	}
 	lossless := true
 	for tile := range d.index.tiles {
@@ -1810,35 +1859,16 @@ func (d *Decoder) Lossless(ctx context.Context) (bool, error) {
 			prepared = existing
 		} else {
 			region := image.Rectangle{}
-			tileLimits := limits
-			keep := false
-			if canCache && cachedUsed < cacheBudget {
+			if canCache {
 				region = d.index.tileBounds(tile)
-				tileLimits.MaxMemoryBytes = min(limits.MaxMemoryBytes-cachedUsed, cacheBudget-cachedUsed)
-				keep = true
 			}
-			prepared, err = d.prepareTileReduce(ctx, tile, region, 0, tileLimits)
-			if err != nil && keep {
-				var limitErr *LimitError
-				if errors.As(err, &limitErr) {
-					canCache = false
-					cached = nil
-					cachedUsed = 0
-					prepared, err = d.prepareTileReduce(ctx, tile, image.Rectangle{}, 0, limits)
-				}
-			}
+			var err error
+			prepared, err = d.prepareTileReduce(ctx, tile, region, 0)
 			if err != nil {
 				return false, err
 			}
-			if keep && canCache {
-				if cachedUsed+prepared.memory <= cacheBudget {
-					cached = append(cached, tileCache{index: tile, budget: prepared.memory, tile: prepared})
-					cachedUsed += prepared.memory
-				} else {
-					canCache = false
-					cached = nil
-					cachedUsed = 0
-				}
+			if canCache {
+				cached = append(cached, tileCache{index: tile, tile: prepared})
 			}
 		}
 		if prepared.truncated {
@@ -1920,7 +1950,7 @@ func (d *Decoder) Decode(ctx context.Context) (*Raster, error) {
 	if d.closed || d.decoderMeta == nil {
 		return nil, fmt.Errorf("decoder is closed")
 	}
-	return d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, d.options.Limits, false)
+	return d.decodeRegionWithReduce(ctx, d.info.Bounds, d.options.Reduce, false)
 }
 
 // DecodeRegion 解码指定区域，输出坐标使用Reduce指定的分辨率，支持多Goroutine并发只读调用
@@ -1933,7 +1963,7 @@ func (d *Decoder) DecodeRegion(ctx context.Context, bounds image.Rectangle) (*Ra
 	if d.closed || d.decoderMeta == nil {
 		return nil, fmt.Errorf("decoder is closed")
 	}
-	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, d.options.Limits, false)
+	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, false)
 }
 
 // ReadByte 读取包头字节，不越过瓦片分段
@@ -1981,7 +2011,7 @@ func (d *Decoder) DecodeSize(ctx context.Context, size image.Point) (*Raster, er
 	if size == (image.Point{}) {
 		reduce = d.options.Reduce
 	}
-	return d.decodeRegionWithReduce(ctx, d.info.Bounds, reduce, d.options.Limits, false)
+	return d.decodeRegionWithReduce(ctx, d.info.Bounds, reduce, false)
 }
 
 // releaseIndex 释放输入源、码流索引与瓦片缓存，保留持久化工作池供后续阶段复用
@@ -2108,13 +2138,13 @@ func (d *Decoder) ensureWaveletPool(workers int) *waveletPool {
 // 入参: ctx Context, bounds 完整分辨率下的参考网格区域
 // 返回: *Raster 区域图像, error 错误信息
 func (d *Decoder) decodeRegion(ctx context.Context, bounds image.Rectangle) (*Raster, error) {
-	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, d.options.Limits, false)
+	return d.decodeRegionWithReduce(ctx, bounds, d.options.Reduce, false)
 }
 
-// decodeRegionWithReduce 按显式分辨率缩减级数和总预算并发只读解码目标区域，共享在途内存账本
-// 入参: ctx Context, bounds 完整分辨率下的参考网格区域, reduce 分辨率缩减级数, maxLimits 总内存限制, pooled 是否使用有界平面池
+// decodeRegionWithReduce 按显式分辨率缩减级数并发只读解码目标区域
+// 入参: ctx Context, bounds 完整分辨率下的参考网格区域, reduce 分辨率缩减级数, pooled 是否使用有界平面池
 // 返回: *Raster 区域图像, error 错误信息
-func (d *Decoder) decodeRegionWithReduce(ctx context.Context, bounds image.Rectangle, reduce int, maxLimits Limits, pooled bool) (*Raster, error) {
+func (d *Decoder) decodeRegionWithReduce(ctx context.Context, bounds image.Rectangle, reduce int, pooled bool) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2130,131 +2160,56 @@ func (d *Decoder) decodeRegionWithReduce(ctx context.Context, bounds image.Recta
 	}
 	d.stateMu.Lock()
 	d.activeDecodes++
-	active := d.activeDecodes
-	inFlight := d.inFlightMem
-	cacheMem := d.tileCacheMemoryLocked()
 	d.stateMu.Unlock()
-	var reserved uint64
 	defer func() {
 		d.stateMu.Lock()
 		d.activeDecodes--
-		d.inFlightMem -= reserved
 		d.stateMu.Unlock()
 	}()
-	baseLive := d.index.memory + colorMetadataSize(d.info) + d.source.memory()
-	if baseLive+inFlight >= maxLimits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: baseLive + inFlight + 1}
-	}
-	limits := maxLimits
-	limits.MaxMemoryBytes -= baseLive + inFlight
-	available := limits
-	if cacheMem != 0 {
-		if cacheMem >= available.MaxMemoryBytes {
-			if active == 1 {
-				d.clearTileCache()
-			} else {
-				return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: baseLive + inFlight + cacheMem + 1}
-			}
-		} else {
-			available.MaxMemoryBytes -= cacheMem
-		}
-	}
-	result, err := newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, reduce), reduce, available, pooled)
-	var limitErr *LimitError
-	if err != nil && active == 1 && d.hasTileCache() && errors.As(err, &limitErr) {
-		d.clearTileCache()
-		result, err = newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, reduce), reduce, limits, pooled)
-	}
+	result, err := newRasterExtentPooled(ctx, info, reduceBounds(d.info.Bounds, reduce), reduce, pooled)
 	if err != nil {
 		return nil, err
 	}
-	rasterMem := rasterMetadataSize(info)
-	for _, component := range result.components {
-		rasterMem += uint64(len(component.data))
-	}
-	d.stateMu.Lock()
-	curActive := d.activeDecodes
-	curLive := baseLive + d.inFlightMem + rasterMem
-	if curLive >= maxLimits.MaxMemoryBytes {
-		d.stateMu.Unlock()
-		result.release()
-		return nil, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: curLive + 1}
-	}
-	d.inFlightMem += rasterMem
-	reserved = rasterMem
-	workAvail := maxLimits.MaxMemoryBytes - curLive
-	d.stateMu.Unlock()
-	if curActive > 1 {
-		workAvail = max(1, workAvail/uint64(curActive))
-	}
-	workLimits := maxLimits
-	workLimits.MaxMemoryBytes = workAvail
 	pool := d.borrowWaveletPool(d.options.Workers)
 	defer d.returnWaveletPool(pool)
-	if err := d.decodeSupportingTiles(ctx, result, reduce, workLimits, -1, pool); err != nil {
+	if err := d.decodeSupportingTiles(ctx, result, reduce, -1, pool); err != nil {
 		result.release()
 		return nil, err
 	}
 	return result, nil
 }
 
-// decodeLimits 扣除输入、主索引及在途并发内存占用计算可用资源上限
-// 入参: maxLimits 总资源限制
-// 返回: Limits 解码可用资源, error 内存预算错误
-func (d *Decoder) decodeLimits(maxLimits Limits) (Limits, error) {
-	d.stateMu.Lock()
-	inFlight := d.inFlightMem
-	d.stateMu.Unlock()
-	live := d.index.memory + colorMetadataSize(d.info) + d.source.memory() + inFlight
-	if live >= maxLimits.MaxMemoryBytes {
-		return Limits{}, &LimitError{Resource: "decoder memory", Limit: maxLimits.MaxMemoryBytes, Required: live + 1}
-	}
-	maxLimits.MaxMemoryBytes -= live
-	return maxLimits, nil
-}
-
 // decodeTile 解码一个瓦片并将重建样本写入原始分量
-// 入参: ctx 上下文, tile 瓦片索引, result 目标图像, limits 可用资源限制
+// 入参: ctx 上下文, tile 瓦片索引, result 目标图像
 // 返回: error 错误信息
-func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster, limits Limits) error {
+func (d *Decoder) decodeTile(ctx context.Context, tile int, result *Raster) error {
 	pool := d.borrowWaveletPool(d.options.Workers)
 	defer d.returnWaveletPool(pool)
-	return d.decodeTileWorkersReduce(ctx, tile, result, d.options.Reduce, limits, d.options.Workers, pool)
+	return d.decodeTileWorkersReduce(ctx, tile, result, d.options.Reduce, d.options.Workers, pool)
 }
 
 // decodeTileWorkersReduce 按指定缩减级数、并发上限与工作池解码单个瓦片并写入原始分量
-// 入参: ctx Context, tile 瓦片索引, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
+// 入参: ctx Context, tile 瓦片索引, result 目标图像, reduce 分辨率缩减级数, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) decodeTileWorkersReduce(ctx context.Context, tile int, result *Raster, reduce int, limits Limits, workers int, pool *waveletPool) error {
-	prepared, err := d.prepareTileReduce(ctx, tile, result.supportBounds(), reduce, limits)
+func (d *Decoder) decodeTileWorkersReduce(ctx context.Context, tile int, result *Raster, reduce int, workers int, pool *waveletPool) error {
+	prepared, err := d.prepareTileReduce(ctx, tile, result.supportBounds(), reduce)
 	if err != nil {
 		return err
 	}
-	if prepared.memory >= limits.MaxMemoryBytes {
-		return &LimitError{Resource: "tile memory", Limit: limits.MaxMemoryBytes, Required: prepared.memory + 1}
-	}
-	limits.MaxMemoryBytes -= prepared.memory
-	return d.reconstructTileWorkersReduce(ctx, prepared, result, reduce, limits, workers, pool)
+	return d.reconstructTileWorkersReduce(ctx, prepared, result, reduce, workers, pool)
 }
 
 // prepareTile 使用解码器默认Reduce选项建立可复用的瓦片解码索引
-// 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域, limits 资源限制
+// 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域
 // 返回: *tileDecoding 瓦片解码状态, error 错误信息
-func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectangle, limits Limits) (*tileDecoding, error) {
-	return d.prepareTileReduce(ctx, tile, region, d.options.Reduce, limits)
+func (d *Decoder) prepareTile(ctx context.Context, tile int, region image.Rectangle) (*tileDecoding, error) {
+	return d.prepareTileReduce(ctx, tile, region, d.options.Reduce)
 }
 
 // prepareTileReduce 按显式分辨率缩减级数建立可复用的瓦片解码索引，不分配整幅图像样本
-// 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域, reduce 分辨率缩减级数, limits 资源限制
+// 入参: ctx 上下文, tile 瓦片索引, region 降低分辨率后的参考网格区域, reduce 分辨率缩减级数
 // 返回: *tileDecoding 瓦片解码状态, error 错误信息
-func (d *Decoder) prepareTileReduce(ctx context.Context, tile int, region image.Rectangle, reduce int, limits Limits) (*tileDecoding, error) {
-	budget := layoutBudget{limit: limits.MaxMemoryBytes}
-	if err := budget.add(uint64(len(d.info.Components)), 256); err != nil {
-		return nil, err
-	}
-	if err := budget.add(1, 48); err != nil {
-		return nil, err
-	}
+func (d *Decoder) prepareTileReduce(ctx context.Context, tile int, region image.Rectangle, reduce int) (*tileDecoding, error) {
 	params, err := d.index.parameters(tile)
 	if err != nil {
 		return nil, err
@@ -2262,7 +2217,7 @@ func (d *Decoder) prepareTileReduce(ctx context.Context, tile int, region image.
 	layouts := make([]componentLayout, len(params.styles))
 	bounds := d.index.tileBounds(tile)
 	for c, style := range params.styles {
-		layouts[c], err = makeComponentLayout(ctx, bounds, d.info.Components[c], style, params.quant[c], &budget)
+		layouts[c], err = makeComponentLayout(ctx, bounds, d.info.Components[c], style, params.quant[c])
 		if err != nil {
 			return nil, err
 		}
@@ -2277,17 +2232,17 @@ func (d *Decoder) prepareTileReduce(ctx context.Context, tile int, region image.
 		}
 		selectRegionBlocks(&layouts[c], componentBounds(region, d.info.Components[c]), reduce)
 	}
-	truncated, err := d.readTilePackets(ctx, tile, params, layouts, reduce, limits, &budget)
+	truncated, err := d.readTilePackets(ctx, tile, params, layouts, reduce)
 	if err != nil {
 		return nil, err
 	}
-	return &tileDecoding{params: params, layouts: layouts, memory: budget.used, truncated: truncated}, nil
+	return &tileDecoding{params: params, layouts: layouts, truncated: truncated}, nil
 }
 
 // reconstructTileWorkersReduce 按显式缩减级数、并发上限和小波工作池合并多分量并发重建并写入原始分量
-// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, workers 瓦片内并发上限, pool 可复用小波工作池
+// 入参: ctx Context, tile 瓦片解码状态, result 目标图像, reduce 分辨率缩减级数, workers 瓦片内并发上限, pool 可复用小波工作池
 // 返回: error 错误信息
-func (d *Decoder) reconstructTileWorkersReduce(ctx context.Context, tile *tileDecoding, result *Raster, reduce int, limits Limits, workers int, pool *waveletPool) error {
+func (d *Decoder) reconstructTileWorkersReduce(ctx context.Context, tile *tileDecoding, result *Raster, reduce int, workers int, pool *waveletPool) error {
 	params, layouts := tile.params, tile.layouts
 	for first := 0; first < len(layouts); {
 		minCount := 1
@@ -2308,8 +2263,8 @@ func (d *Decoder) reconstructTileWorkersReduce(ctx context.Context, tile *tileDe
 		batch := d.prepareTileBatchLayoutsReduce(tile, first, minCount, maxCount, windows[:maxCount], precisions[:maxCount], reduce)
 		rolled := 0
 		for rCount := maxCount; rCount >= minCount; rCount-- {
-			if canUseRollingComponents(batch.compLayouts[:rCount], batch.areas[:rCount], batch.useCompact[:rCount], limits, workers) {
-				if err := reconstructRollingToRaster(ctx, d.source, batch.compLayouts[:rCount], batch.quants[:rCount], precisions[:rCount], result.components[first:first+rCount], minCount == 3, batch.useCompact[0], limits, workers, pool); err != nil {
+			if canUseRollingComponents(batch.compLayouts[:rCount], batch.areas[:rCount], batch.useCompact[:rCount], workers) {
+				if err := reconstructRollingToRaster(ctx, d.source, batch.compLayouts[:rCount], batch.quants[:rCount], precisions[:rCount], result.components[first:first+rCount], minCount == 3, batch.useCompact[0], workers, pool); err != nil {
 					return err
 				}
 				rolled = rCount
@@ -2320,7 +2275,7 @@ func (d *Decoder) reconstructTileWorkersReduce(ctx context.Context, tile *tileDe
 			first += rolled
 			continue
 		}
-		samples, count, err := d.reconstructTileBatch(ctx, tile, minCount, maxCount, precisions[:maxCount], &batch, limits, workers, pool)
+		samples, count, err := d.reconstructTileBatch(ctx, tile, minCount, maxCount, precisions[:maxCount], &batch, workers, pool)
 		if err != nil {
 			return err
 		}
@@ -2418,134 +2373,74 @@ func (d *Decoder) prepareTileBatchLayoutsReduce(tile *tileDecoding, first, minCo
 	return batch
 }
 
-// reconstructTileBatch 按内存预算合并同瓦片多分量，统一并发执行码块解码与小波逆变换
-// 入参: ctx Context, tile 瓦片解码状态, minCount 最小合批分量数, maxCount 最大合批分量数, precisions 各分量精度, batch 已计算的批次分区参数, limits 可用资源限制, workers 并发上限, pool 可复用工作池
+// reconstructTileBatch 合并同瓦片多分量，统一并发执行码块解码与小波逆变换
+// 入参: ctx Context, tile 瓦片解码状态, minCount 最小合批分量数, maxCount 最大合批分量数, precisions 各分量精度, batch 已计算的批次分区参数, workers 并发上限, pool 可复用工作池
 // 返回: [4]tileSamples 各分量重建样本, int 实际合批分量数, error 错误信息
-func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, minCount, maxCount int, precisions []uint8, batch *tileBatchLayouts, limits Limits, workers int, pool *waveletPool) ([4]tileSamples, int, error) {
-	var samples [4]tileSamples
+func (d *Decoder) reconstructTileBatch(ctx context.Context, tile *tileDecoding, minCount, maxCount int, precisions []uint8, batch *tileBatchLayouts, workers int, pool *waveletPool) ([4]tileSamples, int, error) {
 	compLayouts, areas, useCompact, quants := &batch.compLayouts, &batch.areas, &batch.useCompact, &batch.quants
 	count := maxCount
-	if count > minCount {
-		normLimits := limits.normalized()
-		for count > minCount {
-			var sampleMem, maxScratch uint64
-			overflow := false
-			for c := range count {
-				elem := uint64(8)
-				if useCompact[c] {
-					elem = 4
-				}
-				area := areas[c]
-				var n uint64
-				if area == compLayouts[c].bounds {
-					n = uint64(area.Dx()) * uint64(area.Dy())
-					sc := uint64(max(area.Dx(), area.Dy())) * 2 * elem
-					if sc > maxScratch {
-						maxScratch = sc
-					}
-				} else {
-					for cur, a := compLayouts[c].coding.levels, area; cur >= 0 && !a.Empty(); cur-- {
-						win := a
-						if cur > 0 {
-							win = waveletWindow(a, reduceBounds(compLayouts[c].bounds, compLayouts[c].coding.levels-cur), compLayouts[c].coding.reversible)
-						}
-						wn := uint64(win.Dx()) * uint64(win.Dy())
-						if wn > n {
-							n = wn
-						}
-						a = reduceBounds(win, 1)
-					}
-				}
-				mem := n * elem
-				if mem > normLimits.MaxMemoryBytes || sampleMem > normLimits.MaxMemoryBytes-mem {
-					overflow = true
-					break
-				}
-				sampleMem += mem
-			}
-			headroom := maxScratch + 262144
-			if !overflow && sampleMem < normLimits.MaxMemoryBytes && normLimits.MaxMemoryBytes-sampleMem > headroom {
+	if count >= 2 {
+		allFull := true
+		for c := range count {
+			if areas[c] != compLayouts[c].bounds {
+				allFull = false
 				break
 			}
-			count--
 		}
-	}
-	runBatch := func(n int) ([4]tileSamples, error) {
-		var out [4]tileSamples
-		releaseOut := func() {
-			for c := range n {
-				out[c].release()
+		if allFull {
+			samples, err := reconstructComponentsFull(ctx, d.source, compLayouts[:count], quants[:count], precisions[:count], useCompact[:count], workers, pool)
+			if err != nil {
+				return [4]tileSamples{}, 0, err
 			}
+			return samples, count, nil
 		}
-		if n >= 2 {
-			allFull := true
-			for c := range n {
-				if areas[c] != compLayouts[c].bounds {
-					allFull = false
+		sameWindow := areas[0] != compLayouts[0].bounds && !areas[0].Empty()
+		if sameWindow {
+			for c := 1; c < count; c++ {
+				if compLayouts[c].bounds != compLayouts[0].bounds || areas[c] != areas[0] ||
+					compLayouts[c].coding.levels != compLayouts[0].coding.levels ||
+					compLayouts[c].coding.reversible != compLayouts[0].coding.reversible ||
+					useCompact[c] != useCompact[0] {
+					sameWindow = false
 					break
 				}
 			}
-			if allFull {
-				return reconstructComponentsFull(ctx, d.source, compLayouts[:n], quants[:n], precisions[:n], useCompact[:n], limits, workers, pool)
-			}
-			sameWindow := areas[0] != compLayouts[0].bounds && !areas[0].Empty()
-			if sameWindow {
-				for c := 1; c < n; c++ {
-					if compLayouts[c].bounds != compLayouts[0].bounds || areas[c] != areas[0] ||
-						compLayouts[c].coding.levels != compLayouts[0].coding.levels ||
-						compLayouts[c].coding.reversible != compLayouts[0].coding.reversible ||
-						useCompact[c] != useCompact[0] {
-						sameWindow = false
-						break
-					}
-				}
-			}
-			if sameWindow {
-				return reconstructRegionsMulti(ctx, d.source, compLayouts[:n], quants[:n], precisions[:n], useCompact[0], areas[0], limits, workers, pool, tile.blockCache)
-			}
 		}
-		remaining := limits
-		var err error
-		for c := range n {
-			layout := &compLayouts[c]
-			area := areas[c]
-			if area == layout.bounds {
-				out[c], err = reconstructComponent(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], remaining, workers, pool)
-			} else {
-				out[c], err = reconstructRegion(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], area, remaining, workers, pool, tile.blockCache)
-			}
+		if sameWindow {
+			samples, err := reconstructRegionsMulti(ctx, d.source, compLayouts[:count], quants[:count], precisions[:count], useCompact[0], areas[0], workers, pool, tile.blockCache)
 			if err != nil {
-				releaseOut()
-				return out, err
+				return [4]tileSamples{}, 0, err
 			}
-			used := uint64(len(out[c].int32s)+len(out[c].float32s))*4 + uint64(len(out[c].integers)+len(out[c].floats))*8
-			if used >= remaining.MaxMemoryBytes {
-				releaseOut()
-				return out, &LimitError{Resource: "tile samples", Limit: remaining.MaxMemoryBytes, Required: used + 1}
-			}
-			remaining.MaxMemoryBytes -= used
+			return samples, count, nil
 		}
-		return out, nil
+	}
+	var samples [4]tileSamples
+	releaseOut := func() {
+		for c := range count {
+			samples[c].release()
+		}
 	}
 	var err error
-	samples, err = runBatch(count)
-	if err != nil && count > minCount {
-		var limitErr *LimitError
-		if errors.As(err, &limitErr) {
-			count = minCount
-			samples, err = runBatch(count)
+	for c := range count {
+		layout := &compLayouts[c]
+		area := areas[c]
+		if area == layout.bounds {
+			samples[c], err = reconstructComponent(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], workers, pool)
+		} else {
+			samples[c], err = reconstructRegion(ctx, d.source, layout, quants[c], precisions[c], useCompact[c], area, workers, pool, tile.blockCache)
 		}
-	}
-	if err != nil {
-		return [4]tileSamples{}, 0, err
+		if err != nil {
+			releaseOut()
+			return [4]tileSamples{}, 0, err
+		}
 	}
 	return samples, count, nil
 }
 
 // readTilePackets 顺序读取各瓦片分段的数据包，按分段复用流式缓冲和贡献切片
-// 入参: ctx 上下文, tile 瓦片索引, params 有效参数, layouts 分量分区, reduce 分辨率缩减级数, limits 资源限制, budget 累计预算
+// 入参: ctx 上下文, tile 瓦片索引, params 有效参数, layouts 分量分区, reduce 分辨率缩减级数
 // 返回: bool 是否发生数据包或码字尾部截断, error 错误信息
-func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tileParameters, layouts []componentLayout, reduce int, limits Limits, budget *layoutBudget) (bool, error) {
+func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tileParameters, layouts []componentLayout, reduce int) (bool, error) {
 	ppm := len(d.index.main.packed) > 0
 	tileParts := d.index.tiles[tile].parts
 	packed := ppm
@@ -2553,13 +2448,9 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 		packed = packed || len(part.packed) > 0
 	}
 	headers := &packedHeaders{ctx: ctx, source: d.source}
-	if !ppm {
-		defer func() { budget.used -= uint64(cap(headers.ranges)) * 16 }()
-	}
 	partBuf := acquirePacketBuf()
 	defer releasePacketBuf(partBuf)
 	var parts []packetContribution
-	defer func() { budget.used -= uint64(cap(parts)) * 24 }()
 	partArena := packetPartArena{initialCap: min(max(2, params.defaults.layers), 4)}
 	var stream packetByteReader
 	sequence := 0
@@ -2568,10 +2459,6 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 	var mainCache, tileCache, mergeCache *packetLengthBuffer
 	for _, part := range tileParts {
 		if part.plm != nil || len(part.plt) > 0 {
-			if err := budget.add(1, 1024); err != nil {
-				return false, err
-			}
-			defer func() { budget.used -= 1024 }()
 			mainCache, tileCache, mergeCache = &packetLengthBuffer{}, &packetLengthBuffer{}, &packetLengthBuffer{}
 			lengths.buffer = tileCache
 			break
@@ -2604,22 +2491,18 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 				headers.remaining += span.length
 			}
 		} else if len(part.packed) > 0 {
-			ranges, err := orderedPacked(part.packed, budget)
+			ranges, err := orderedPacked(part.packed)
 			if err != nil {
 				return false, err
 			}
-			err = headers.append(ranges, budget)
-			budget.used -= uint64(len(ranges)) * 16
-			if err != nil {
-				return false, err
-			}
+			headers.append(ranges)
 		}
 		position, end := part.data.offset, part.data.offset+part.data.length
 		stream.reset(ctx, d.source, position, end, partBuf[:])
 		trailing := int64(-1)
 		for _, volume := range params.volumes[:volumeCount] {
 			volume.layerEnd = min(volume.layerEnd, params.defaults.layers)
-			err := walkPacketVolumeBudget(ctx, layouts, volume, limits, budget, func(address packetAddress) error {
+			err := walkPacketVolume(ctx, layouts, volume, func(address packetAddress) error {
 				if (!packed && position == end) || (packed && headers.remaining == 0) {
 					if last && (d.options.MaxLayers == 0 || address.layer < d.options.MaxLayers) {
 						truncated = true
@@ -2632,8 +2515,8 @@ func (d *Decoder) readTilePackets(ctx context.Context, tile int, params tilePara
 					}
 					if trailing < 0 {
 						var err error
-						trailing, err = headers.trailingEmptyPackets(lengths, tileParts[partIndex+1:], params.defaults.eph, budget, func(current packedHeaders, future []*tilePart, limit int64) (int64, error) {
-							return zeroPacketPrefix(ctx, current, future, layouts, params, limits, budget, limit)
+						trailing, err = headers.trailingEmptyPackets(lengths, tileParts[partIndex+1:], params.defaults.eph, func(current packedHeaders, future []*tilePart, limit int64) (int64, error) {
+							return zeroPacketPrefix(ctx, current, future, layouts, params, limit)
 						})
 						if err != nil {
 							return err

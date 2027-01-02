@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"image"
+	"math/bits"
 	"unsafe"
 )
 
@@ -38,30 +39,63 @@ const (
 	rollingMinDim               = 16
 )
 
-// rollingBand 保存单个子带的按码块行带分桶索引及单槽复用系数缓冲
+// rollingBand 保存单个子带的按码块行带分桶索引及双槽复用系数缓冲
 type rollingBand[T waveletSample] struct {
 	bounds      image.Rectangle
 	orientation bandOrientation
 	cbH         int
+	cbHShift    uint
 	baseBy      int
+	numGroups   int
 	slotH       int
 	bandW       int
+	slotStride  int
+	slotCount   int
 	precision   int
 	scale       float64
 	blocks      []*packetBlock
 	groupOff    []int
-	loadedGroup int
-	slotMinY    int
+	loadedGroup [2]int
+	slotMinY    [2]int
 	slot        []T
 }
 
-// rollingBandTask 描述单个待解码并写入滚动子带单槽的码块任务
+// rollingBandTask 描述单个待解码并写入滚动子带槽位的码块任务
 type rollingBandTask[T waveletSample] struct {
 	block      *packetBlock
 	band       *rollingBand[T]
 	slotBounds image.Rectangle
 	comp       uint16
-	memory     uint64
+	slot       uint8
+}
+
+// rollingWaveRunner 保存跨波次复用的滚动逆小波执行上下文，消除波次循环内闭包与变量堆逃逸
+type rollingWaveRunner[T waveletSample] struct {
+	source         *inputSource
+	comps          []rollingComp[T]
+	hScratchBuf    []T
+	oScratchBuf    []T
+	oScratchStride int
+	tasksBuf       []rollingBandTask[T]
+	emit           rollingEmitFunc[T]
+	top0           *rollingStage[T]
+	w              int
+	levels         int
+	rev            bool
+	kind           uint8
+	needHoriz      bool
+	stripW         int
+	numStrips      int
+	baseL          int
+	baseH          int
+	cntL           int
+	cntH           int
+	yStart         int
+	yEnd           int
+	horizActive    int
+	horizAssemble  bool
+	cursor         rollingTopCursor
+	nextCursor     rollingTopCursor
 }
 
 // rollingStage 保存单个分量某一分解级的5/3或9/7行式滚动窗口逆小波状态
@@ -124,15 +158,18 @@ type rollingTopCursor struct {
 
 // rollingComp 保存单分量的多级滚动窗口树、顶层波次缓冲及编码元数据
 type rollingComp[T waveletSample] struct {
-	layout     componentLayout
-	style      CodeBlockStyle
-	roi        uint8
-	reversible bool
-	stages     []rollingStage[T]
-	top        rollingTopState[T]
-	waveL      []T
-	waveH      []T
-	lowScratch []T
+	layout       componentLayout
+	style        CodeBlockStyle
+	roi          uint8
+	reversible   bool
+	stages       []rollingStage[T]
+	top          rollingTopState[T]
+	waveL        []T
+	waveH        []T
+	lowScratch   []T
+	slab         []T
+	bandGroupOff []int
+	bandBlocks   []*packetBlock
 }
 
 // rollingRasterCompMeta 保存Raster融合写回所需的单分量裁剪偏移参数
@@ -216,10 +253,10 @@ func rollingF64[T waveletSample](s []T) []float64 {
 	return unsafe.Slice((*float64)(unsafe.Pointer(&s[0])), len(s))
 }
 
-// canUseRollingComponents 判断当前同构分量批是否满足行式滚动窗口逆DWT结构与内存触发条件
-// 入参: layouts 分量分区切片, areas 目标区域切片, useCompact 是否使用32位缓冲, limits 可用资源限制, workers 并发上限
+// canUseRollingComponents 判断当前同构分量批是否满足行式滚动窗口逆DWT结构与触发条件
+// 入参: layouts 分量分区切片, areas 目标区域切片, useCompact 是否使用32位缓冲, workers 并发上限
 // 返回: bool 是否启用行式滚动窗口融合路径
-func canUseRollingComponents(layouts []componentLayout, areas []image.Rectangle, useCompact []bool, limits Limits, workers int) bool {
+func canUseRollingComponents(layouts []componentLayout, areas []image.Rectangle, useCompact []bool, workers int) bool {
 	n := len(layouts)
 	if n == 0 || n > 4 {
 		return false
@@ -246,9 +283,7 @@ func canUseRollingComponents(layouts []componentLayout, areas []image.Rectangle,
 	}
 	fullSamples := uint64(w) * uint64(h)
 	fullMem := uint64(n) * fullSamples * elem
-	maxScratch := uint64(max(w, h)) * 2 * elem
-	limits = limits.normalized()
-	if fullMem < rollingMinPlaneBytes && fullMem+maxScratch < limits.MaxMemoryBytes {
+	if fullMem < rollingMinPlaneBytes {
 		return false
 	}
 	estMem, ok := estimateRollingMemory(layouts, elem, workers)
@@ -298,14 +333,16 @@ func estimateRollingMemory(layouts []componentLayout, elem uint64, workers int) 
 		if resLevel == 0 {
 			bb := subbandBounds(b0, shift, bandLL)
 			if !bb.Empty() {
-				perCompElems += uint64(min(cbH, bb.Dy())) * uint64(bb.Dx())
+				groups := (bb.Max.Y-1)/cbH - bb.Min.Y/cbH + 1
+				perCompElems += uint64(min(2, groups)) * uint64(min(cbH, bb.Dy())) * uint64(bb.Dx())
 			}
 			continue
 		}
 		for _, ori := range [3]bandOrientation{bandHL, bandLH, bandHH} {
 			bb := subbandBounds(b0, shift, ori)
 			if !bb.Empty() {
-				perCompElems += uint64(min(cbH, bb.Dy())) * uint64(bb.Dx())
+				groups := (bb.Max.Y-1)/cbH - bb.Min.Y/cbH + 1
+				perCompElems += uint64(min(2, groups)) * uint64(min(cbH, bb.Dy())) * uint64(bb.Dx())
 			}
 		}
 	}
@@ -313,7 +350,11 @@ func estimateRollingMemory(layouts []componentLayout, elem uint64, workers int) 
 	if nWorkers > 1 && n*uint64(w)*uint64(h) < 4096 {
 		nWorkers = 1
 	}
-	scratchElems := nWorkers * (uint64(w) + 4*rollingMaxStripWidth)
+	oScratchPerWorker := uint64(4 * rollingMaxStripWidth)
+	if !rev && elem == 4 && b0.Min.Y&1 == 0 {
+		oScratchPerWorker = max(oScratchPerWorker, n*16*64)
+	}
+	scratchElems := nWorkers * (uint64(w) + oScratchPerWorker)
 	maxElems := uint64(^uint(0)>>1) / elem
 	if perCompElems > maxElems/max(1, n) {
 		return 0, false
@@ -334,7 +375,7 @@ func chooseRollingWaveRows(numComps, w, h, topCbH int, elem uint64) int {
 	}
 	rowBytes := uint64(numComps) * uint64(max(1, w)) * elem
 	maxRows := int(rollingWaveMaxBytes / max(1, rowBytes))
-	capRows := min(128, max(16, topCbH*2))
+	capRows := min(256, max(16, topCbH*4))
 	wave := min(capRows, max(4, maxRows&^1))
 	return min(h, max(2, wave))
 }
@@ -552,20 +593,20 @@ func rollingHalfRow[T waveletSample](row []T, reversible bool) {
 	}
 }
 
-// buildRollingBand 按子带码块行带构建单槽按需加载器，仅保留非空码块指针
+// prepareRollingBand 计算单个子带的滚动单槽几何与量化参数并统计非空码块数
 // 入参: layout 分量分区, quant 量化参数, precision 分量精度, resLevel 分辨率级, orientation 子带方向
-// 返回: rollingBand[T] 子带加载器, error 错误信息
-func buildRollingBand[T waveletSample](layout *componentLayout, quant quantization, precision uint8, resLevel int, orientation bandOrientation) (rollingBand[T], error) {
+// 返回: rollingBand[T] 子带元信息, int 分组偏移切片长度, int 非空码块数, error 错误信息
+func prepareRollingBand[T waveletSample](layout *componentLayout, quant quantization, precision uint8, resLevel int, orientation bandOrientation) (rollingBand[T], int, int, error) {
 	levels := layout.coding.levels
 	shift := levels - resLevel
 	bounds := subbandBounds(layout.bounds, shift, orientation)
 	rb := rollingBand[T]{
 		bounds:      bounds,
 		orientation: orientation,
-		loadedGroup: -1,
+		loadedGroup: [2]int{-1, -1},
 	}
 	if bounds.Empty() {
-		return rb, nil
+		return rb, 0, 0, nil
 	}
 	index := 0
 	if resLevel > 0 {
@@ -573,7 +614,7 @@ func buildRollingBand[T waveletSample](layout *componentLayout, quant quantizati
 	}
 	step, err := quant.step(index, levels)
 	if err != nil {
-		return rb, err
+		return rb, 0, 0, err
 	}
 	rb.scale = quantizationScale(precision, orientation, step)
 	size := layout.coding.precincts[resLevel]
@@ -586,10 +627,13 @@ func buildRollingBand[T waveletSample](layout *componentLayout, quant quantizati
 	lastBy := (bounds.Max.Y - 1) / cbH
 	numGroups := lastBy - baseBy + 1
 	rb.cbH = cbH
+	rb.cbHShift = uint(bits.TrailingZeros(uint(cbH)))
 	rb.baseBy = baseBy
+	rb.numGroups = numGroups
 	rb.slotH = min(cbH, bounds.Dy())
 	rb.bandW = bounds.Dx()
-	rb.groupOff = make([]int, numGroups+1)
+	rb.slotStride = rb.slotH * rb.bandW
+	rb.slotCount = min(2, numGroups)
 	res := &layout.resolutions[resLevel]
 	total := 0
 	for p := range res.precincts {
@@ -604,66 +648,463 @@ func buildRollingBand[T waveletSample](layout *componentLayout, quant quantizati
 				if len(blk.segments) == 0 || blk.segments[0].retained == 0 {
 					continue
 				}
-				g := blk.bounds.Min.Y/cbH - baseBy
-				rb.groupOff[g+1]++
 				total++
 			}
 		}
 	}
-	for g := 1; g <= numGroups; g++ {
-		rb.groupOff[g] += rb.groupOff[g-1]
+	return rb, numGroups + 1, total, nil
+}
+
+// fillRollingBand 使用分量整块Slab与平坦索引切片填充单子带的码块行带索引与单槽视图
+// 入参: rb 子带状态指针, layout 分量分区, resLevel 分辨率级, groupOff 预分配清零分组偏移切片, blocksAvail 平坦码块切片剩余区, slot 单槽缓冲视图, cursorBuf 可复用大游标切片指针
+// 返回: int 实际写入的非空码块数
+func fillRollingBand[T waveletSample](rb *rollingBand[T], layout *componentLayout, resLevel int, groupOff []int, blocksAvail []*packetBlock, slot []T, cursorBuf *[]int) int {
+	if rb.bounds.Empty() {
+		return 0
 	}
-	if total > 0 {
-		rb.blocks = make([]*packetBlock, total)
-		cursor := make([]int, numGroups)
-		copy(cursor, rb.groupOff[:numGroups])
-		for p := range res.precincts {
-			for b := range res.precincts[p].bands {
-				band := &res.precincts[p].bands[b]
-				if band.orientation != orientation {
+	numGroups := len(groupOff) - 1
+	rb.groupOff = groupOff
+	rb.slot = slot
+	res := &layout.resolutions[resLevel]
+	for p := range res.precincts {
+		for b := range res.precincts[p].bands {
+			band := &res.precincts[p].bands[b]
+			if band.orientation != rb.orientation {
+				continue
+			}
+			for i := range band.blocks {
+				blk := &band.blocks[i]
+				if len(blk.segments) == 0 || blk.segments[0].retained == 0 {
 					continue
 				}
-				for i := range band.blocks {
-					blk := &band.blocks[i]
-					if len(blk.segments) == 0 || blk.segments[0].retained == 0 {
-						continue
-					}
-					g := blk.bounds.Min.Y/cbH - baseBy
-					rb.blocks[cursor[g]] = blk
-					cursor[g]++
-				}
+				g := blk.bounds.Min.Y/rb.cbH - rb.baseBy
+				groupOff[g+1]++
 			}
 		}
 	}
-	rb.slot = acquireWaveletWork[T](rb.slotH * rb.bandW)
-	return rb, nil
+	for g := 1; g <= numGroups; g++ {
+		groupOff[g] += groupOff[g-1]
+	}
+	total := groupOff[numGroups]
+	if total == 0 {
+		return 0
+	}
+	rb.blocks = blocksAvail[:total]
+	var cursorStack [64]int
+	var cursor []int
+	if numGroups <= len(cursorStack) {
+		cursor = cursorStack[:numGroups]
+	} else {
+		if cap(*cursorBuf) < numGroups {
+			*cursorBuf = make([]int, numGroups)
+		}
+		cursor = (*cursorBuf)[:numGroups]
+	}
+	copy(cursor, groupOff[:numGroups])
+	for p := range res.precincts {
+		for b := range res.precincts[p].bands {
+			band := &res.precincts[p].bands[b]
+			if band.orientation != rb.orientation {
+				continue
+			}
+			for i := range band.blocks {
+				blk := &band.blocks[i]
+				if len(blk.segments) == 0 || blk.segments[0].retained == 0 {
+					continue
+				}
+				g := blk.bounds.Min.Y/rb.cbH - rb.baseBy
+				rb.blocks[cursor[g]] = blk
+				cursor[g]++
+			}
+		}
+	}
+	return total
 }
 
-// storeRollingBandBlock 将解码后的码块系数写入子带单槽缓冲
-// 入参: decoded 已解码码块, blk 码块元信息, band 目标子带, slotBounds 当前单槽边界, reversible 是否可逆
-func storeRollingBandBlock[T waveletSample](decoded *codeBlock, blk *packetBlock, band *rollingBand[T], slotBounds image.Rectangle, reversible bool) {
+// storeRollingBandBlock 将解码后的码块系数写入子带指定槽位缓冲
+// 入参: decoded 已解码码块, blk 码块元信息, band 目标子带, slot 目标槽位号, slotBounds 当前槽位边界, reversible 是否可逆
+func storeRollingBandBlock[T waveletSample](decoded *codeBlock, blk *packetBlock, band *rollingBand[T], slot uint8, slotBounds image.Rectangle, reversible bool) {
 	var ts tileSamples
 	ts.bounds = slotBounds
+	buf := band.slotBuf(int(slot))
 	var zero T
 	compact := unsafe.Sizeof(zero) == 4
 	if reversible {
 		if compact {
-			ts.int32s = rollingI32(band.slot)
+			ts.int32s = rollingI32(buf)
 		} else {
-			ts.integers = rollingI64(band.slot)
+			ts.integers = rollingI64(buf)
 		}
 	} else if compact {
-		ts.float32s = rollingF32(band.slot)
+		ts.float32s = rollingF32(buf)
 	} else {
-		ts.floats = rollingF64(band.slot)
+		ts.floats = rollingF64(buf)
 	}
 	storeBlockCoefficients(decoded, blk.bounds, slotBounds, 0, 0, band.bandW, reversible, band.scale, ts)
 }
 
-// decodeRollingBandGroupMulti 合并多个待加载子带组的全部非空码块并在单次工作池调度中并发解码写回单槽
-// 入参: ctx Context, source 输入源, comps 分量状态切片, bandPtrs 待加载子带指针列表, compIdx 分量索引列表, groups 组号列表, tasksBuf 复用任务切片指针, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// decodeTask 执行单个滚动子带码块解码并写回目标槽位
+// 入参: wctx 上下文, idx 任务索引, scratch 工作槽复用缓冲, reuseBlock 是否复用码块
 // 返回: error 错误信息
-func decodeRollingBandGroupMulti[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], bandPtrs []*rollingBand[T], compIdx []uint16, groups []int, tasksBuf *[]rollingBandTask[T], budget uint64, workers int, pool *waveletPool) error {
+func (r *rollingWaveRunner[T]) decodeTask(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	task := &r.tasksBuf[idx]
+	comp := &r.comps[task.comp]
+	decoded, err := decodePacketBlockWithScratch(wctx, r.source, task.block, task.band.orientation, comp.style, comp.roi, task.band.precision, scratch, reuseBlock)
+	if err != nil {
+		return err
+	}
+	storeRollingBandBlock(decoded, task.block, task.band, task.slot, task.slotBounds, comp.reversible)
+	return nil
+}
+
+// runFastPrep 合并执行低级滚动逆小波展开、waveL与waveH组装及顶层水平逆小波，消除中间同步屏障
+// 入参: wctx 上下文, id 工作槽索引, start 起始任务索引, end 结束任务索引
+// 返回: error 错误信息
+func (r *rollingWaveRunner[T]) runFastPrep(wctx context.Context, id, start, end int) error {
+	numComps := len(r.comps)
+	w, lowW, highW, originX, rev := r.w, r.top0.lowW, r.top0.highW, r.top0.originX, r.rev
+	scratch := r.hScratchBuf[id*w : (id+1)*w]
+	if r.horizActive <= numComps {
+		for c := start; c < end; c++ {
+			comp := &r.comps[c]
+			st0 := &comp.stages[0]
+			for ri := range r.cntL {
+				if ri&15 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				i := r.baseL + ri
+				row := comp.waveL[ri*w : (ri+1)*w]
+				if lowW > 0 {
+					copy(row[:lowW], comp.getChildRowPreloaded(1, i))
+				}
+				if highW > 0 {
+					copy(row[lowW:w], st0.hlBand.row(i))
+				}
+				if r.needHoriz {
+					rollingHorizInverse(row, scratch, originX, rev)
+				}
+			}
+			for hi := range r.cntH {
+				if hi&31 == 0 {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+				}
+				j := r.baseH + hi
+				row := comp.waveH[hi*w : (hi+1)*w]
+				if lowW > 0 {
+					copy(row[:lowW], st0.lhBand.row(j))
+				}
+				if highW > 0 {
+					copy(row[lowW:w], st0.hhBand.row(j))
+				}
+				if r.needHoriz {
+					rollingHorizInverse(row, scratch, originX, rev)
+				}
+			}
+		}
+		return wctx.Err()
+	}
+	if id < numComps {
+		comp := &r.comps[id]
+		st0 := &comp.stages[0]
+		for ri := range r.cntL {
+			if ri&15 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			i := r.baseL + ri
+			row := comp.waveL[ri*w : (ri+1)*w]
+			if lowW > 0 {
+				copy(row[:lowW], comp.getChildRowPreloaded(1, i))
+			}
+			if highW > 0 {
+				copy(row[lowW:w], st0.hlBand.row(i))
+			}
+			if r.needHoriz {
+				rollingHorizInverse(row, scratch, originX, rev)
+			}
+		}
+		return wctx.Err()
+	}
+	totalH := numComps * r.cntH
+	hiN := r.horizActive - numComps
+	hiID := id - numComps
+	base, rem := totalH/hiN, totalH%hiN
+	hStart := hiID*base + min(hiID, rem)
+	hEnd := hStart + base
+	if hiID < rem {
+		hEnd++
+	}
+	c, hi := hStart/r.cntH, hStart%r.cntH
+	for remRows := hEnd - hStart; remRows > 0; {
+		take := min(remRows, r.cntH-hi)
+		comp := &r.comps[c]
+		st0 := &comp.stages[0]
+		for k := range take {
+			if k&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			hIdx := hi + k
+			j := r.baseH + hIdx
+			row := comp.waveH[hIdx*w : (hIdx+1)*w]
+			if lowW > 0 {
+				copy(row[:lowW], st0.lhBand.row(j))
+			}
+			if highW > 0 {
+				copy(row[lowW:w], st0.hhBand.row(j))
+			}
+			if r.needHoriz {
+				rollingHorizInverse(row, scratch, originX, rev)
+			}
+		}
+		remRows -= take
+		c++
+		hi = 0
+	}
+	return wctx.Err()
+}
+
+// runHorizStage 并发执行顶层行组装（可选）与水平逆小波变换
+// 入参: wctx 上下文, id 工作槽索引, start 起始行索引, end 结束行索引
+// 返回: error 错误信息
+func (r *rollingWaveRunner[T]) runHorizStage(wctx context.Context, id, start, end int) error {
+	w, lowW, highW, originX, rev := r.w, r.top0.lowW, r.top0.highW, r.top0.originX, r.rev
+	scratch := r.hScratchBuf[id*w : (id+1)*w]
+	perComp := r.cntL + r.cntH
+	c, idx := start/perComp, start%perComp
+	for rem := end - start; rem > 0; {
+		take := min(rem, perComp-idx)
+		comp := &r.comps[c]
+		st0 := &comp.stages[0]
+		for k := range take {
+			if k&31 == 0 {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+			}
+			ri := idx + k
+			var row []T
+			if ri < r.cntL {
+				row = comp.waveL[ri*w : (ri+1)*w]
+				if r.horizAssemble && r.levels == 1 {
+					i := r.baseL + ri
+					if lowW > 0 {
+						copy(row[:lowW], st0.llBand.row(i))
+					}
+					if highW > 0 {
+						copy(row[lowW:w], st0.hlBand.row(i))
+					}
+				}
+			} else {
+				hi := ri - r.cntL
+				row = comp.waveH[hi*w : (hi+1)*w]
+				if r.horizAssemble {
+					j := r.baseH + hi
+					if lowW > 0 {
+						copy(row[:lowW], st0.lhBand.row(j))
+					}
+					if highW > 0 {
+						copy(row[lowW:w], st0.hhBand.row(j))
+					}
+				}
+			}
+			if r.needHoriz {
+				rollingHorizInverse(row, scratch, originX, rev)
+			}
+		}
+		rem -= take
+		c++
+		idx = 0
+	}
+	return wctx.Err()
+}
+
+// runStrips97F32 在L1缓存内以64列子条带和8对融合Chunk执行float32 9/7顶层垂直逆小波并直接写出
+// 入参: wctx 上下文, id 工作槽索引, start 起始条带索引, end 结束条带索引
+// 返回: error 错误信息
+func (r *rollingWaveRunner[T]) runStrips97F32(wctx context.Context, id, start, end int) error {
+	workerTile := r.oScratchBuf[id*r.oScratchStride : (id+1)*r.oScratchStride]
+	oScratch := workerTile[:4*rollingMaxStripWidth]
+	numComps := len(r.comps)
+	top0 := r.top0
+	var state [4][4 * 64]float32
+	maxIn := min(min(top0.lowCount, top0.highCount), min(r.baseL+r.cntL, r.baseH+r.cntH))
+	for stripIdx := start; stripIdx < end; stripIdx++ {
+		if err := wctx.Err(); err != nil {
+			return err
+		}
+		x0 := stripIdx * r.stripW
+		cols := min(r.stripW, r.w-x0)
+		for sx := x0; sx < x0+cols; sx += 64 {
+			scols := min(64, x0+cols-sx)
+			cur := r.cursor
+			y := r.yStart
+			if y < r.yEnd && y&1 != 0 {
+				j := y >> 1
+				rollingTopComputeO2_97(r.comps, &cur, j, r.baseL, r.baseH, sx, scols, r.w, top0.lowCount, top0.highCount, 0, oScratch)
+				var rows [4][]T
+				for c := range numComps {
+					rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+scols]
+				}
+				if err := r.emit(y, sx, scols, rows); err != nil {
+					return err
+				}
+				y++
+			}
+			k := y >> 1
+			avail := min((r.yEnd-y)>>1, maxIn-k-2)
+			if avail >= 2 && k+2 >= r.baseL && k+2 >= r.baseH {
+				rollingTopEnsureE2_97(r.comps, &cur, k, r.baseL, r.baseH, sx, scols, r.w, top0.lowCount, top0.highCount, 0)
+				rollingTopEnsureO1_97(r.comps, &cur, k, r.baseL, r.baseH, sx, scols, r.w, top0.lowCount, top0.highCount, 0)
+				rollingTopEnsureE1_97(r.comps, &cur, k+1, r.baseL, r.baseH, sx, scols, r.w, top0.highCount, 0)
+				rollingTopEnsureO0_97(r.comps, &cur, k+1, r.baseH, sx, scols, r.w)
+				s1, s0 := (k+1)&1, k&1
+				for c := range numComps {
+					copy(state[c][0:scols], rollingF32(r.comps[c].top.o0Buf[s1])[sx:sx+scols])
+					copy(state[c][64:64+scols], rollingF32(r.comps[c].top.e1Buf[s1])[sx:sx+scols])
+					copy(state[c][128:128+scols], rollingF32(r.comps[c].top.o1Buf[s0])[sx:sx+scols])
+					copy(state[c][192:192+scols], rollingF32(r.comps[c].top.e2Buf[s0])[sx:sx+scols])
+				}
+				for avail > 0 {
+					bPairs := min(8, avail)
+					loOff := (k+2-r.baseL)*r.w + sx
+					hiOff := (k+2-r.baseH)*r.w + sx
+					for c := range numComps {
+						outC := rollingF32(workerTile[c*16*64 : (c+1)*16*64])
+						simdLift97ColInvChunkF32Rolling(outC, 64, rollingF32(r.comps[c].waveL)[loOff:], rollingF32(r.comps[c].waveH)[hiOff:], r.w, &state[c], scols, bPairs)
+					}
+					for rIdx := range bPairs * 2 {
+						var rows [4][]T
+						rowOff := rIdx * 64
+						for c := range numComps {
+							base := c*16*64 + rowOff
+							rows[c] = workerTile[base : base+scols]
+						}
+						if err := r.emit(y+rIdx, sx, scols, rows); err != nil {
+							return err
+						}
+					}
+					k += bPairs
+					y += bPairs * 2
+					avail -= bPairs
+				}
+				s1, s0 = (k+1)&1, k&1
+				for c := range numComps {
+					copy(rollingF32(r.comps[c].top.o0Buf[s1])[sx:sx+scols], state[c][0:scols])
+					copy(rollingF32(r.comps[c].top.e1Buf[s1])[sx:sx+scols], state[c][64:64+scols])
+					copy(rollingF32(r.comps[c].top.o1Buf[s0])[sx:sx+scols], state[c][128:128+scols])
+					copy(rollingF32(r.comps[c].top.e2Buf[s0])[sx:sx+scols], state[c][192:192+scols])
+				}
+				cur.o0Idx[s1], cur.o0Idx[s1^1] = k+1, -1
+				cur.e1Idx[s1], cur.e1Idx[s1^1] = k+1, -1
+				cur.o1Idx[s0], cur.o1Idx[s0^1] = k, -1
+				cur.e2Idx[s0], cur.e2Idx[s0^1] = k, -1
+			}
+			for ; y < r.yEnd; y++ {
+				var rows [4][]T
+				if y&1 == 0 {
+					i := y >> 1
+					rollingTopEnsureE2_97(r.comps, &cur, i, r.baseL, r.baseH, sx, scols, r.w, top0.lowCount, top0.highCount, 0)
+					slot := i & 1
+					for c := range numComps {
+						rows[c] = r.comps[c].top.e2Buf[slot][sx : sx+scols]
+					}
+				} else {
+					j := y >> 1
+					rollingTopComputeO2_97(r.comps, &cur, j, r.baseL, r.baseH, sx, scols, r.w, top0.lowCount, top0.highCount, 0, oScratch)
+					for c := range numComps {
+						rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+scols]
+					}
+				}
+				if err := r.emit(y, sx, scols, rows); err != nil {
+					return err
+				}
+			}
+			if stripIdx == 0 && sx == 0 {
+				r.nextCursor = cur
+			}
+		}
+	}
+	return wctx.Err()
+}
+
+// runStrips 并发执行顶层列条带垂直逆小波并在L1缓存内融合写出最终像素或样本
+// 入参: wctx 上下文, id 工作槽索引, start 起始条带索引, end 结束条带索引
+// 返回: error 错误信息
+func (r *rollingWaveRunner[T]) runStrips(wctx context.Context, id, start, end int) error {
+	if !r.rev && r.kind == rollingKindF32 && r.top0.evenY == 0 {
+		return r.runStrips97F32(wctx, id, start, end)
+	}
+	oScratch := r.oScratchBuf[id*r.oScratchStride : id*r.oScratchStride+4*rollingMaxStripWidth]
+	numComps := len(r.comps)
+	top0 := r.top0
+	for stripIdx := start; stripIdx < end; stripIdx++ {
+		if err := wctx.Err(); err != nil {
+			return err
+		}
+		x0 := stripIdx * r.stripW
+		cols := min(r.stripW, r.w-x0)
+		cur := r.cursor
+		if r.rev {
+			for y := r.yStart; y < r.yEnd; y++ {
+				var rows [4][]T
+				if (y & 1) == top0.evenY {
+					i := y >> 1
+					rollingTopEnsureE53(r.comps, &cur, i, r.baseL, r.baseH, x0, cols, r.w, top0.highCount, top0.evenY)
+					slot := i & 1
+					for c := range numComps {
+						rows[c] = r.comps[c].top.eBuf[slot][x0 : x0+cols]
+					}
+				} else {
+					j := y >> 1
+					rollingTopComputeO53(r.comps, &cur, j, r.baseL, r.baseH, x0, cols, r.w, top0.lowCount, top0.highCount, top0.evenY, oScratch)
+					for c := range numComps {
+						rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+cols]
+					}
+				}
+				if err := r.emit(y, x0, cols, rows); err != nil {
+					return err
+				}
+			}
+		} else {
+			for y := r.yStart; y < r.yEnd; y++ {
+				var rows [4][]T
+				if (y & 1) == top0.evenY {
+					i := y >> 1
+					rollingTopEnsureE2_97(r.comps, &cur, i, r.baseL, r.baseH, x0, cols, r.w, top0.lowCount, top0.highCount, top0.evenY)
+					slot := i & 1
+					for c := range numComps {
+						rows[c] = r.comps[c].top.e2Buf[slot][x0 : x0+cols]
+					}
+				} else {
+					j := y >> 1
+					rollingTopComputeO2_97(r.comps, &cur, j, r.baseL, r.baseH, x0, cols, r.w, top0.lowCount, top0.highCount, top0.evenY, oScratch)
+					for c := range numComps {
+						rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+cols]
+					}
+				}
+				if err := r.emit(y, x0, cols, rows); err != nil {
+					return err
+				}
+			}
+		}
+		if stripIdx == 0 {
+			r.nextCursor = cur
+		}
+	}
+	return wctx.Err()
+}
+
+// decodeRollingBandGroupMulti 合并多个待加载子带组的全部非空码块并在单次工作池调度中并发解码写回槽位
+// 入参: ctx Context, source 输入源, comps 分量状态切片, bandPtrs 待加载子带指针列表, compIdx 分量索引列表, groups 组号列表, tasksBuf 复用任务切片指针, workers 并发上限, pool 持久化工作池, taskFn 可选预绑定单任务函数
+// 返回: error 错误信息
+func decodeRollingBandGroupMulti[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], bandPtrs []*rollingBand[T], compIdx []uint16, groups []int, tasksBuf *[]rollingBandTask[T], workers int, pool *waveletPool, taskFn func(context.Context, int, *blockScratch, bool) error) error {
 	if len(bandPtrs) == 0 {
 		return ctx.Err()
 	}
@@ -671,11 +1112,12 @@ func decodeRollingBandGroupMulti[T waveletSample](ctx context.Context, source *i
 	totalBlocks := 0
 	for i, band := range bandPtrs {
 		g := groups[i]
+		slot := band.slotIndex(g)
 		slotMinY, slotMaxY := band.groupExtent(g)
 		slotH := slotMaxY - slotMinY
-		clear(band.slot[:slotH*band.bandW])
-		band.loadedGroup = g
-		band.slotMinY = slotMinY
+		clear(band.slotBuf(slot)[:slotH*band.bandW])
+		band.loadedGroup[slot] = g
+		band.slotMinY[slot] = slotMinY
 		totalBlocks += band.groupOff[g+1] - band.groupOff[g]
 	}
 	if totalBlocks == 0 {
@@ -687,12 +1129,12 @@ func decodeRollingBandGroupMulti[T waveletSample](ctx context.Context, source *i
 	}
 	for i, band := range bandPtrs {
 		g := groups[i]
+		slot := uint8(band.slotIndex(g))
 		slotMinY, slotMaxY := band.groupExtent(g)
 		slotBounds := image.Rect(band.bounds.Min.X, slotMinY, band.bounds.Max.X, slotMaxY)
 		c := compIdx[i]
 		for _, blk := range band.blocks[band.groupOff[g]:band.groupOff[g+1]] {
-			need, err := work.add(source, blk, budget)
-			if err != nil {
+			if err := work.add(source, blk); err != nil {
 				*tasksBuf = tasks[:0]
 				return err
 			}
@@ -701,27 +1143,30 @@ func decodeRollingBandGroupMulti[T waveletSample](ctx context.Context, source *i
 				band:       band,
 				slotBounds: slotBounds,
 				comp:       c,
-				memory:     need,
+				slot:       slot,
 			})
 		}
 	}
 	*tasksBuf = tasks
-	return work.runTasksWithPool(ctx, pool, workers, budget, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+	if taskFn != nil {
+		return work.runTasksWithPool(ctx, pool, workers, taskFn)
+	}
+	return work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
 		task := &tasks[idx]
 		comp := &comps[task.comp]
-		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.band.orientation, comp.style, comp.roi, task.band.precision, task.memory, scratch, reuseBlock)
+		decoded, err := decodePacketBlockWithScratch(wctx, source, task.block, task.band.orientation, comp.style, comp.roi, task.band.precision, scratch, reuseBlock)
 		if err != nil {
 			return err
 		}
-		storeRollingBandBlock(decoded, task.block, task.band, task.slotBounds, comp.reversible)
+		storeRollingBandBlock(decoded, task.block, task.band, task.slot, task.slotBounds, comp.reversible)
 		return nil
 	})
 }
 
 // runRollingWaveletMulti 对同构多分量执行行式滚动窗口多级逆小波并在末级列条带L1缓存内融合写出
-// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, limits 可用资源限制, workers 并发上限, pool 持久化工作池, emit L1行片段融合写出回调
+// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, workers 并发上限, pool 持久化工作池, emit L1行片段融合写出回调
 // 返回: error 错误信息
-func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, limits Limits, workers int, pool *waveletPool, emit rollingEmitFunc[T]) error {
+func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, workers int, pool *waveletPool, emit rollingEmitFunc[T]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -729,9 +1174,8 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 	if numComps == 0 {
 		return nil
 	}
-	limits = limits.normalized()
 	for c := range numComps {
-		if precisions[c] < 1 || precisions[c] > 38 || (layouts[c].coding.reversible && quants[c].kind != 0) {
+		if precisions[c] < 1 || precisions[c] > 62 || (layouts[c].coding.reversible && quants[c].kind != 0) {
 			return FormatError("component precision or quantization")
 		}
 	}
@@ -743,7 +1187,7 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 	levels := layouts[0].coding.levels
 	rev := layouts[0].coding.reversible
 	elemBytes := sampleElemBytes[T]()
-	if _, err := checkedProduct("samples", uint64(w), uint64(h), limits.MaxSamples); err != nil {
+	if _, err := checkedMul(uint64(w), uint64(h), uint64(^uint(0)>>1)/elemBytes); err != nil {
 		return err
 	}
 	topSize := layouts[0].coding.precincts[levels]
@@ -751,11 +1195,6 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 	waveOut := chooseRollingWaveRows(numComps, w, h, topCbH, elemBytes)
 	maxWaveL := waveOut/2 + 4
 	maxWaveH := waveOut/2 + 4
-	estWork, ok := estimateRollingMemory(layouts, elemBytes, workers)
-	if !ok || estWork >= limits.MaxMemoryBytes {
-		return &LimitError{Resource: "wavelet memory", Limit: limits.MaxMemoryBytes, Required: estWork + 1}
-	}
-	decodeBudget := limits.MaxMemoryBytes - estWork
 	nWorkers := resolveWorkers(workers)
 	if nWorkers > 1 && uint64(numComps)*uint64(w)*uint64(h) < 4096 {
 		nWorkers = 1
@@ -777,10 +1216,16 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 	}
 	hScratchBuf := acquireWaveletWork[T](max(1, nWorkers) * w)
 	defer releaseWaveletWork(hScratchBuf)
-	oScratchBuf := acquireWaveletWork[T](max(1, nWorkers) * 4 * rollingMaxStripWidth)
-	defer releaseWaveletWork(oScratchBuf)
-	var tasksBuf []rollingBandTask[T]
+	kind := rollingKindOf[T]()
 	top0 := &comps[0].stages[0]
+	oScratchStride := 4 * rollingMaxStripWidth
+	if !rev && kind == rollingKindF32 && top0.evenY == 0 {
+		oScratchStride = max(oScratchStride, numComps*16*64)
+	}
+	oScratchBuf := acquireWaveletWork[T](max(1, nWorkers) * oScratchStride)
+	defer releaseWaveletWork(oScratchBuf)
+	var tasksStack [256]rollingBandTask[T]
+	tasksBuf := tasksStack[:0]
 	if h == 1 {
 		var pBands []*rollingBand[T]
 		var pComps []uint16
@@ -799,7 +1244,7 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 					pGroups = append(pGroups, 0)
 				}
 			}
-			if err := decodeRollingBandGroupMulti(ctx, source, comps, pBands, pComps, pGroups, &tasksBuf, decodeBudget, nWorkers, pool); err != nil {
+			if err := decodeRollingBandGroupMulti(ctx, source, comps, pBands, pComps, pGroups, &tasksBuf, nWorkers, pool, nil); err != nil {
 				return err
 			}
 			for c := range numComps {
@@ -809,7 +1254,7 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 					if levels == 1 {
 						copy(row[:s0.lowW], s0.llBand.row(0))
 					} else {
-						llRow, err := comps[c].getChildRow(ctx, source, 1, 0, decodeBudget, nWorkers, pool)
+						llRow, err := comps[c].getChildRow(ctx, source, 1, 0, nWorkers, pool)
 						if err != nil {
 							return err
 						}
@@ -846,7 +1291,7 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 				pGroups = append(pGroups, 0)
 			}
 		}
-		if err := decodeRollingBandGroupMulti(ctx, source, comps, pBands, pComps, pGroups, &tasksBuf, decodeBudget, nWorkers, pool); err != nil {
+		if err := decodeRollingBandGroupMulti(ctx, source, comps, pBands, pComps, pGroups, &tasksBuf, nWorkers, pool, nil); err != nil {
 			return err
 		}
 		for c := range numComps {
@@ -873,226 +1318,159 @@ func runRollingWaveletMulti[T waveletSample](ctx context.Context, source *inputS
 		}
 		return nil
 	}
-	var cursor rollingTopCursor
-	cursor.reset()
-	nextL, nextH := 0, 0
-	stripW := min(rollingMaxStripWidth, max(rollingMinStripWidth, (w/max(1, nWorkers))&^63))
-	if w < rollingMinStripWidth {
-		stripW = w
+	stripW := w
+	if w > rollingMinStripWidth {
+		rounds := max(1, (w+max(1, nWorkers)*rollingMaxStripWidth-1)/(max(1, nWorkers)*rollingMaxStripWidth))
+		targetStrips := rounds * max(1, nWorkers)
+		stripW = ((w+targetStrips-1)/targetStrips + 63) &^ 63
+		stripW = min(rollingMaxStripWidth, max(rollingMinStripWidth, stripW))
 	}
-	numStrips := (w + stripW - 1) / stripW
-	needHoriz := w > 1 || top0.originX&1 != 0
-	var preBands []*rollingBand[T]
-	var preComps []uint16
-	var preGroups []int
+	runner := rollingWaveRunner[T]{
+		source:         source,
+		comps:          comps,
+		hScratchBuf:    hScratchBuf,
+		oScratchBuf:    oScratchBuf,
+		oScratchStride: oScratchStride,
+		tasksBuf:       tasksBuf,
+		emit:           emit,
+		top0:           top0,
+		w:              w,
+		levels:         levels,
+		rev:            rev,
+		kind:           kind,
+		needHoriz:      w > 1 || top0.originX&1 != 0,
+		stripW:         stripW,
+		numStrips:      (w + stripW - 1) / stripW,
+	}
+	runner.cursor.reset()
+	decodeTaskFn := runner.decodeTask
+	fastPrepFn := runner.runFastPrep
+	horizStageFn := runner.runHorizStage
+	stripsFn := runner.runStrips
+	nextL, nextH := 0, 0
+	var preBandsBuf [64]*rollingBand[T]
+	var preCompsBuf [64]uint16
+	var preGroupsBuf [64]int
+	preBands := preBandsBuf[:0]
+	preComps := preCompsBuf[:0]
+	preGroups := preGroupsBuf[:0]
 	for yStart := 0; yStart < h; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		yEnd, needLEnd, needHEnd, fastWave := planRollingWave(comps, yStart, min(h, yStart+waveOut), nextL, nextH, &preBands, &preComps, &preGroups)
-		baseL, baseH := nextL, nextH
-		cntL, cntH := needLEnd-baseL, needHEnd-baseH
+		runner.baseL, runner.baseH = nextL, nextH
+		runner.cntL, runner.cntH = needLEnd-nextL, needHEnd-nextH
+		runner.yStart, runner.yEnd = yStart, yEnd
 		if fastWave {
 			if len(preBands) > 0 {
-				if err := decodeRollingBandGroupMulti(ctx, source, comps, preBands, preComps, preGroups, &tasksBuf, decodeBudget, nWorkers, pool); err != nil {
+				if err := decodeRollingBandGroupMulti(ctx, source, comps, preBands, preComps, preGroups, &runner.tasksBuf, nWorkers, pool, decodeTaskFn); err != nil {
 					return err
 				}
 			}
-			if levels > 1 && cntL > 0 {
-				if err := pool.dispatchPure(ctx, min(nWorkers, numComps), numComps, func(wctx context.Context, _, start, end int) error {
-					lowW, highW := top0.lowW, top0.highW
-					for c := start; c < end; c++ {
-						comp := &comps[c]
-						st0 := &comp.stages[0]
-						for i := baseL; i < needLEnd; i++ {
-							if err := wctx.Err(); err != nil {
-								return err
-							}
-							row := comp.waveL[(i-baseL)*w : (i-baseL+1)*w]
-							if lowW > 0 {
-								copy(row[:lowW], comp.getChildRowPreloaded(1, i))
-							}
-							if highW > 0 {
-								copy(row[lowW:w], st0.hlBand.row(i))
-							}
-						}
-					}
-					return wctx.Err()
-				}); err != nil {
-					return err
-				}
-			}
-			totalRows := numComps * (cntL + cntH)
+			totalRows := numComps * (runner.cntL + runner.cntH)
 			if totalRows > 0 {
-				active := min(nWorkers, max(1, totalRows/2))
-				perComp := cntL + cntH
-				lowW, highW := top0.lowW, top0.highW
-				if err := pool.dispatchPure(ctx, active, totalRows, func(wctx context.Context, id, start, end int) error {
-					scratch := hScratchBuf[id*w : (id+1)*w]
-					c, idx := start/perComp, start%perComp
-					for rem := end - start; rem > 0; {
-						take := min(rem, perComp-idx)
-						comp := &comps[c]
-						st0 := &comp.stages[0]
-						for k := range take {
-							if k&31 == 0 {
-								if err := wctx.Err(); err != nil {
-									return err
-								}
-							}
-							ri := idx + k
-							var row []T
-							if ri < cntL {
-								row = comp.waveL[ri*w : (ri+1)*w]
-								if levels == 1 {
-									i := baseL + ri
-									if lowW > 0 {
-										copy(row[:lowW], st0.llBand.row(i))
-									}
-									if highW > 0 {
-										copy(row[lowW:w], st0.hlBand.row(i))
-									}
-								}
-							} else {
-								hi := ri - cntL
-								j := baseH + hi
-								row = comp.waveH[hi*w : (hi+1)*w]
-								if lowW > 0 {
-									copy(row[:lowW], st0.lhBand.row(j))
-								}
-								if highW > 0 {
-									copy(row[lowW:w], st0.hhBand.row(j))
-								}
-							}
-							if needHoriz {
-								rollingHorizInverse(row, scratch, top0.originX, rev)
-							}
-						}
-						rem -= take
-						c++
-						idx = 0
+				if levels > 1 && runner.cntL > 0 {
+					active := min(nWorkers, numComps)
+					if runner.cntH > 0 {
+						active = min(nWorkers, numComps+max(1, (numComps*runner.cntH)/8))
 					}
-					return wctx.Err()
-				}); err != nil {
-					return err
+					runner.horizActive = active
+					dispatchCount := active
+					if active <= numComps {
+						dispatchCount = numComps
+					}
+					if err := pool.dispatchPure(ctx, active, dispatchCount, fastPrepFn); err != nil {
+						return err
+					}
+				} else {
+					runner.horizAssemble = true
+					active := min(nWorkers, max(1, totalRows/4))
+					if err := pool.dispatchPure(ctx, active, totalRows, horizStageFn); err != nil {
+						return err
+					}
 				}
 			}
 		} else {
-			if cntL > 0 {
-				if err := fillRollingWaveL(ctx, source, comps, baseL, needLEnd, decodeBudget, nWorkers, pool, &preBands, &preComps, &preGroups, &tasksBuf); err != nil {
+			if runner.cntL > 0 {
+				if err := fillRollingWaveL(ctx, source, comps, runner.baseL, needLEnd, nWorkers, pool, &preBands, &preComps, &preGroups, &runner.tasksBuf, decodeTaskFn); err != nil {
 					return err
 				}
 			}
-			if cntH > 0 {
-				if err := fillRollingWaveH(ctx, source, comps, baseH, needHEnd, decodeBudget, nWorkers, pool, &preBands, &preComps, &preGroups, &tasksBuf); err != nil {
+			if runner.cntH > 0 {
+				if err := fillRollingWaveH(ctx, source, comps, runner.baseH, needHEnd, nWorkers, pool, &preBands, &preComps, &preGroups, &runner.tasksBuf, decodeTaskFn); err != nil {
 					return err
 				}
 			}
-			totalHoriz := numComps * (cntL + cntH)
-			if totalHoriz > 0 && needHoriz {
-				active := min(nWorkers, max(1, totalHoriz/2))
-				perComp := cntL + cntH
-				if err := pool.dispatchPure(ctx, active, totalHoriz, func(wctx context.Context, id, start, end int) error {
-					scratch := hScratchBuf[id*w : (id+1)*w]
-					c, idx := start/perComp, start%perComp
-					for rem := end - start; rem > 0; {
-						take := min(rem, perComp-idx)
-						comp := &comps[c]
-						for k := range take {
-							if k&31 == 0 {
-								if err := wctx.Err(); err != nil {
-									return err
-								}
-							}
-							ri := idx + k
-							var row []T
-							if ri < cntL {
-								row = comp.waveL[ri*w : (ri+1)*w]
-							} else {
-								hi := ri - cntL
-								row = comp.waveH[hi*w : (hi+1)*w]
-							}
-							rollingHorizInverse(row, scratch, top0.originX, rev)
-						}
-						rem -= take
-						c++
-						idx = 0
-					}
-					return wctx.Err()
-				}); err != nil {
+			totalHoriz := numComps * (runner.cntL + runner.cntH)
+			if totalHoriz > 0 && runner.needHoriz {
+				runner.horizAssemble = false
+				active := min(nWorkers, max(1, totalHoriz/4))
+				if err := pool.dispatchPure(ctx, active, totalHoriz, horizStageFn); err != nil {
 					return err
 				}
 			}
 		}
-		var nextCursor rollingTopCursor
-		if err := pool.dispatchPure(ctx, min(nWorkers, numStrips), numStrips, func(wctx context.Context, id, start, end int) error {
-			oScratch := oScratchBuf[id*4*rollingMaxStripWidth : (id+1)*4*rollingMaxStripWidth]
-			for stripIdx := start; stripIdx < end; stripIdx++ {
-				if err := wctx.Err(); err != nil {
-					return err
-				}
-				x0 := stripIdx * stripW
-				cols := min(stripW, w-x0)
-				cur := cursor
-				if rev {
-					for y := yStart; y < yEnd; y++ {
-						var rows [4][]T
-						if (y & 1) == top0.evenY {
-							i := y >> 1
-							rollingTopEnsureE53(comps, &cur, i, baseL, baseH, x0, cols, w, top0.highCount, top0.evenY)
-							slot := i & 1
-							for c := range numComps {
-								rows[c] = comps[c].top.eBuf[slot][x0 : x0+cols]
-							}
-						} else {
-							j := y >> 1
-							rollingTopComputeO53(comps, &cur, j, baseL, baseH, x0, cols, w, top0.lowCount, top0.highCount, top0.evenY, oScratch)
-							for c := range numComps {
-								rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+cols]
-							}
-						}
-						if err := emit(y, x0, cols, rows); err != nil {
-							return err
-						}
-					}
-				} else {
-					for y := yStart; y < yEnd; y++ {
-						var rows [4][]T
-						if (y & 1) == top0.evenY {
-							i := y >> 1
-							rollingTopEnsureE2_97(comps, &cur, i, baseL, baseH, x0, cols, w, top0.lowCount, top0.highCount, top0.evenY)
-							slot := i & 1
-							for c := range numComps {
-								rows[c] = comps[c].top.e2Buf[slot][x0 : x0+cols]
-							}
-						} else {
-							j := y >> 1
-							rollingTopComputeO2_97(comps, &cur, j, baseL, baseH, x0, cols, w, top0.lowCount, top0.highCount, top0.evenY, oScratch)
-							for c := range numComps {
-								rows[c] = oScratch[c*rollingMaxStripWidth : c*rollingMaxStripWidth+cols]
-							}
-						}
-						if err := emit(y, x0, cols, rows); err != nil {
-							return err
-						}
-					}
-				}
-				if stripIdx == 0 {
-					nextCursor = cur
-				}
-			}
-			return wctx.Err()
-		}); err != nil {
+		stripActive := min(nWorkers, runner.numStrips, max(1, (yEnd-yStart)*w*numComps/32768))
+		if err := pool.dispatchPure(ctx, stripActive, runner.numStrips, stripsFn); err != nil {
 			return err
 		}
-		cursor = nextCursor
+		runner.cursor = runner.nextCursor
 		nextL, nextH = needLEnd, needHEnd
 		yStart = yEnd
 	}
 	return nil
 }
 
-// planRollingWave 将当前波次结束行对齐至顶层与低级码块组安全边界，并一次性收集全部待合并并发解码子带组
+// rollingStageBand 按子带方向索引返回滚动分解级中对应的子带指针
+// 入参: st 分解级指针, which 子带编号（0=HL,1=LH,2=HH,3=LL）
+// 返回: *rollingBand[T] 子带指针
+func rollingStageBand[T waveletSample](st *rollingStage[T], which uint8) *rollingBand[T] {
+	switch which {
+	case 0:
+		return &st.hlBand
+	case 1:
+		return &st.lhBand
+	case 2:
+		return &st.hhBand
+	default:
+		return &st.llBand
+	}
+}
+
+// collectRollingBandRange 校验子带区间[lo,end)在双槽容量内并收集所有未装载的码块组，零闭包零分配
+// 入参: comps 分量状态切片, stageIdx 分解级索引, which 子带编号, lo 起始逻辑行, end 结束逻辑行, preBands 复用子带列表, preComps 复用分量索引列表, preGroups 复用组号列表
+// 返回: bool 是否完全位于槽位容量内
+func collectRollingBandRange[T waveletSample](comps []rollingComp[T], stageIdx int, which uint8, lo, end int, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int) bool {
+	if lo >= end {
+		return true
+	}
+	b0 := rollingStageBand(&comps[0].stages[stageIdx], which)
+	if b0.bounds.Empty() {
+		return true
+	}
+	g0 := b0.groupOf(lo)
+	g1 := b0.groupOf(end - 1)
+	if g1-g0 >= b0.slotCount {
+		return false
+	}
+	for g := g0; g <= g1; g++ {
+		slot := b0.slotIndex(g)
+		if b0.loadedGroup[slot] != g {
+			for c := range comps {
+				bc := rollingStageBand(&comps[c].stages[stageIdx], which)
+				if bc.loadedGroup[slot] != g {
+					*preBands = append(*preBands, bc)
+					*preComps = append(*preComps, uint16(c))
+					*preGroups = append(*preGroups, g)
+				}
+			}
+		}
+	}
+	return true
+}
+
+// planRollingWave 将当前波次结束行对齐至顶层与低级双槽码块组安全边界，并一次性收集全部待合并并发解码子带组
 // 入参: comps 分量状态切片, yStart 本波次起始输出行, maxYEnd 最大允许输出行, baseL 当前已消费低频行, baseH 当前已消费高频行, preBands 复用子带列表, preComps 复用分量列表, preGroups 复用组号列表
 // 返回: int 实际波次结束行, int 低频终点, int 高频终点, bool 是否满足单次合并预解码快速路径
 func planRollingWave[T waveletSample](comps []rollingComp[T], yStart, maxYEnd, baseL, baseH int, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int) (int, int, int, bool) {
@@ -1104,21 +1482,25 @@ func planRollingWave[T waveletSample](comps []rollingComp[T], yStart, maxYEnd, b
 	limL, limH := s0.lowCount, s0.highCount
 	if needL > baseL {
 		if !s0.hlBand.bounds.Empty() {
-			_, gMaxY := s0.hlBand.groupExtent(s0.hlBand.groupOf(baseL))
+			lastG := min(s0.hlBand.numGroups-1, s0.hlBand.groupOf(baseL)+s0.hlBand.slotCount-1)
+			_, gMaxY := s0.hlBand.groupExtent(lastG)
 			limL = min(limL, gMaxY-s0.hlBand.bounds.Min.Y)
 		}
 		if levels == 1 && !s0.llBand.bounds.Empty() {
-			_, gMaxY := s0.llBand.groupExtent(s0.llBand.groupOf(baseL))
+			lastG := min(s0.llBand.numGroups-1, s0.llBand.groupOf(baseL)+s0.llBand.slotCount-1)
+			_, gMaxY := s0.llBand.groupExtent(lastG)
 			limL = min(limL, gMaxY-s0.llBand.bounds.Min.Y)
 		}
 	}
 	if needH > baseH {
 		if !s0.lhBand.bounds.Empty() {
-			_, gMaxY := s0.lhBand.groupExtent(s0.lhBand.groupOf(baseH))
+			lastG := min(s0.lhBand.numGroups-1, s0.lhBand.groupOf(baseH)+s0.lhBand.slotCount-1)
+			_, gMaxY := s0.lhBand.groupExtent(lastG)
 			limH = min(limH, gMaxY-s0.lhBand.bounds.Min.Y)
 		}
 		if !s0.hhBand.bounds.Empty() {
-			_, gMaxY := s0.hhBand.groupExtent(s0.hhBand.groupOf(baseH))
+			lastG := min(s0.hhBand.numGroups-1, s0.hhBand.groupOf(baseH)+s0.hhBand.slotCount-1)
+			_, gMaxY := s0.hhBand.groupExtent(lastG)
 			limH = min(limH, gMaxY-s0.hhBand.bounds.Min.Y)
 		}
 	}
@@ -1178,52 +1560,29 @@ func planRollingWave[T waveletSample](comps []rollingComp[T], yStart, maxYEnd, b
 			}
 		}
 	}
-	for c := range comps {
-		st0 := &comps[c].stages[0]
-		if needL > baseL {
-			if !st0.hlBand.bounds.Empty() {
-				g := st0.hlBand.groupOf(baseL)
-				if st0.hlBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.hlBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
-			if levels == 1 && !st0.llBand.bounds.Empty() {
-				g := st0.llBand.groupOf(baseL)
-				if st0.llBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.llBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
+	if needL > baseL {
+		if !collectRollingBandRange(comps, 0, 0, baseL, needL, preBands, preComps, preGroups) {
+			return yEnd, needL, needH, false
 		}
-		if needH > baseH {
-			if !st0.lhBand.bounds.Empty() {
-				g := st0.lhBand.groupOf(baseH)
-				if st0.lhBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.lhBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
-			if !st0.hhBand.bounds.Empty() {
-				g := st0.hhBand.groupOf(baseH)
-				if st0.hhBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.hhBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
+		if levels == 1 && !collectRollingBandRange(comps, 0, 3, baseL, needL, preBands, preComps, preGroups) {
+			return yEnd, needL, needH, false
+		}
+	}
+	if needH > baseH {
+		if !collectRollingBandRange(comps, 0, 1, baseH, needH, preBands, preComps, preGroups) {
+			return yEnd, needL, needH, false
+		}
+		if !collectRollingBandRange(comps, 0, 2, baseH, needH, preBands, preComps, preGroups) {
+			return yEnd, needL, needH, false
 		}
 	}
 	return yEnd, needL, needH, true
 }
 
 // fillRollingWaveL 填充本波次全部同构分量的顶层低频输入行（LL1+HL1）并合并预解码码块
-// 入参: ctx Context, source 输入源, comps 分量状态切片, baseL 起始低频行, endL 结束低频行, budget 可用解码内存, workers 并发上限, pool 持久化工作池, preBands 复用子带列表, preComps 复用分量索引列表, preGroups 复用组号列表, tasksBuf 复用任务切片
+// 入参: ctx Context, source 输入源, comps 分量状态切片, baseL 起始低频行, endL 结束低频行, workers 并发上限, pool 持久化工作池, preBands 复用子带列表, preComps 复用分量索引列表, preGroups 复用组号列表, tasksBuf 复用任务切片, taskFn 可选预绑定单任务函数
 // 返回: error 错误信息
-func fillRollingWaveL[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], baseL, endL int, budget uint64, workers int, pool *waveletPool, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int, tasksBuf *[]rollingBandTask[T]) error {
+func fillRollingWaveL[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], baseL, endL int, workers int, pool *waveletPool, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int, tasksBuf *[]rollingBandTask[T], taskFn func(context.Context, int, *blockScratch, bool) error) error {
 	numComps := len(comps)
 	s0 := &comps[0].stages[0]
 	w, lowW, highW := s0.w, s0.lowW, s0.highW
@@ -1231,43 +1590,28 @@ func fillRollingWaveL[T waveletSample](ctx context.Context, source *inputSource,
 	for cur := baseL; cur < endL; {
 		segEnd := endL
 		if !s0.hlBand.bounds.Empty() {
-			g := s0.hlBand.groupOf(cur)
-			_, gMaxY := s0.hlBand.groupExtent(g)
+			lastG := min(s0.hlBand.numGroups-1, s0.hlBand.groupOf(cur)+s0.hlBand.slotCount-1)
+			_, gMaxY := s0.hlBand.groupExtent(lastG)
 			segEnd = min(segEnd, gMaxY-s0.hlBand.bounds.Min.Y)
 		}
 		if levels == 1 && !s0.llBand.bounds.Empty() {
-			g := s0.llBand.groupOf(cur)
-			_, gMaxY := s0.llBand.groupExtent(g)
+			lastG := min(s0.llBand.numGroups-1, s0.llBand.groupOf(cur)+s0.llBand.slotCount-1)
+			_, gMaxY := s0.llBand.groupExtent(lastG)
 			segEnd = min(segEnd, gMaxY-s0.llBand.bounds.Min.Y)
 		}
 		*preBands = (*preBands)[:0]
 		*preComps = (*preComps)[:0]
 		*preGroups = (*preGroups)[:0]
-		for c := range numComps {
-			st0 := &comps[c].stages[0]
-			if !st0.hlBand.bounds.Empty() {
-				g := st0.hlBand.groupOf(cur)
-				if st0.hlBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.hlBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
-			if levels == 1 && !st0.llBand.bounds.Empty() {
-				g := st0.llBand.groupOf(cur)
-				if st0.llBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.llBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
+		collectRollingBandRange(comps, 0, 0, cur, segEnd, preBands, preComps, preGroups)
+		if levels == 1 {
+			collectRollingBandRange(comps, 0, 3, cur, segEnd, preBands, preComps, preGroups)
 		}
 		childParallel := levels > 1 && lowW > 0
 		if childParallel {
 			childParallel = canPreloadChildStages(comps, cur, segEnd, preBands, preComps, preGroups)
 		}
 		if len(*preBands) > 0 {
-			if err := decodeRollingBandGroupMulti(ctx, source, comps, *preBands, *preComps, *preGroups, tasksBuf, budget, workers, pool); err != nil {
+			if err := decodeRollingBandGroupMulti(ctx, source, comps, *preBands, *preComps, *preGroups, tasksBuf, workers, pool, taskFn); err != nil {
 				return err
 			}
 		}
@@ -1315,7 +1659,7 @@ func fillRollingWaveL[T waveletSample](ctx context.Context, source *inputSource,
 				for i := cur; i < segEnd; i++ {
 					row := comp.waveL[(i-baseL)*w : (i-baseL+1)*w]
 					if lowW > 0 {
-						llRow, err := comp.getChildRow(ctx, source, 1, i, budget, workers, pool)
+						llRow, err := comp.getChildRow(ctx, source, 1, i, workers, pool)
 						if err != nil {
 							return err
 						}
@@ -1332,18 +1676,12 @@ func fillRollingWaveL[T waveletSample](ctx context.Context, source *inputSource,
 	return nil
 }
 
-// canPreloadChildStages 逐级正向推算所有低级分解级在本低频段内的新增子带行范围，若全程不跨多组则收集全部待预解码组
+// canPreloadChildStages 逐级正向推算所有低级分解级在本低频段内的新增子带行范围，若全程落在双槽容量内则收集全部待预解码组
 // 入参: comps 分量状态切片, cur 本段起始低频行, segEnd 本段结束低频行, preBands 待解码子带列表, preComps 待解码分量索引列表, preGroups 待解码组号列表
 // 返回: bool 是否可全部预解码以支持多分量并发推进
 func canPreloadChildStages[T waveletSample](comps []rollingComp[T], cur, segEnd int, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int) bool {
 	levels := len(comps[0].stages)
 	saved := len(*preBands)
-	rollback := func() bool {
-		*preBands = (*preBands)[:saved]
-		*preComps = (*preComps)[:saved]
-		*preGroups = (*preGroups)[:saved]
-		return false
-	}
 	prevY, endY := cur-1, segEnd-1
 	for s := 1; s < levels; s++ {
 		if endY < 0 {
@@ -1355,44 +1693,14 @@ func canPreloadChildStages[T waveletSample](comps []rollingComp[T], cur, segEnd 
 		}
 		lPrev, hPrev := rollingStageRowNeed(st, prevY)
 		lEnd, hEnd := rollingStageRowNeed(st, endY)
-		checkBand := func(getBand func(*rollingStage[T]) *rollingBand[T], lo, end int) bool {
-			if lo >= end {
-				return true
-			}
-			b0 := getBand(st)
-			if b0.bounds.Empty() {
-				return true
-			}
-			g0 := b0.groupOf(lo)
-			g1 := b0.groupOf(end - 1)
-			if g0 != g1 {
-				return false
-			}
-			if b0.loadedGroup != g0 {
-				for c := range comps {
-					bc := getBand(&comps[c].stages[s])
-					if bc.loadedGroup != g0 {
-						*preBands = append(*preBands, bc)
-						*preComps = append(*preComps, uint16(c))
-						*preGroups = append(*preGroups, g0)
-					}
-				}
-			}
-			return true
-		}
-		if !checkBand(func(st *rollingStage[T]) *rollingBand[T] { return &st.hlBand }, lPrev, lEnd) {
-			return rollback()
-		}
-		if !checkBand(func(st *rollingStage[T]) *rollingBand[T] { return &st.lhBand }, hPrev, hEnd) {
-			return rollback()
-		}
-		if !checkBand(func(st *rollingStage[T]) *rollingBand[T] { return &st.hhBand }, hPrev, hEnd) {
-			return rollback()
-		}
-		if s == levels-1 {
-			if !checkBand(func(st *rollingStage[T]) *rollingBand[T] { return &st.llBand }, lPrev, lEnd) {
-				return rollback()
-			}
+		if !collectRollingBandRange(comps, s, 0, lPrev, lEnd, preBands, preComps, preGroups) ||
+			!collectRollingBandRange(comps, s, 1, hPrev, hEnd, preBands, preComps, preGroups) ||
+			!collectRollingBandRange(comps, s, 2, hPrev, hEnd, preBands, preComps, preGroups) ||
+			(s == levels-1 && !collectRollingBandRange(comps, s, 3, lPrev, lEnd, preBands, preComps, preGroups)) {
+			*preBands = (*preBands)[:saved]
+			*preComps = (*preComps)[:saved]
+			*preGroups = (*preGroups)[:saved]
+			return false
 		}
 		if lPrev >= lEnd || st.lowW == 0 {
 			break
@@ -1403,48 +1711,31 @@ func canPreloadChildStages[T waveletSample](comps []rollingComp[T], cur, segEnd 
 }
 
 // fillRollingWaveH 填充本波次全部同构分量的顶层高频输入行（LH1+HH1）并合并预解码码块
-// 入参: ctx Context, source 输入源, comps 分量状态切片, baseH 起始高频行, endH 结束高频行, budget 可用解码内存, workers 并发上限, pool 持久化工作池, preBands 复用子带列表, preComps 复用分量索引列表, preGroups 复用组号列表, tasksBuf 复用任务切片
+// 入参: ctx Context, source 输入源, comps 分量状态切片, baseH 起始高频行, endH 结束高频行, workers 并发上限, pool 持久化工作池, preBands 复用子带列表, preComps 复用分量索引列表, preGroups 复用组号列表, tasksBuf 复用任务切片, taskFn 可选预绑定单任务函数
 // 返回: error 错误信息
-func fillRollingWaveH[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], baseH, endH int, budget uint64, workers int, pool *waveletPool, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int, tasksBuf *[]rollingBandTask[T]) error {
+func fillRollingWaveH[T waveletSample](ctx context.Context, source *inputSource, comps []rollingComp[T], baseH, endH int, workers int, pool *waveletPool, preBands *[]*rollingBand[T], preComps *[]uint16, preGroups *[]int, tasksBuf *[]rollingBandTask[T], taskFn func(context.Context, int, *blockScratch, bool) error) error {
 	numComps := len(comps)
 	s0 := &comps[0].stages[0]
 	w, lowW, highW := s0.w, s0.lowW, s0.highW
 	for cur := baseH; cur < endH; {
 		segEnd := endH
 		if !s0.lhBand.bounds.Empty() {
-			g := s0.lhBand.groupOf(cur)
-			_, gMaxY := s0.lhBand.groupExtent(g)
+			lastG := min(s0.lhBand.numGroups-1, s0.lhBand.groupOf(cur)+s0.lhBand.slotCount-1)
+			_, gMaxY := s0.lhBand.groupExtent(lastG)
 			segEnd = min(segEnd, gMaxY-s0.lhBand.bounds.Min.Y)
 		}
 		if !s0.hhBand.bounds.Empty() {
-			g := s0.hhBand.groupOf(cur)
-			_, gMaxY := s0.hhBand.groupExtent(g)
+			lastG := min(s0.hhBand.numGroups-1, s0.hhBand.groupOf(cur)+s0.hhBand.slotCount-1)
+			_, gMaxY := s0.hhBand.groupExtent(lastG)
 			segEnd = min(segEnd, gMaxY-s0.hhBand.bounds.Min.Y)
 		}
 		*preBands = (*preBands)[:0]
 		*preComps = (*preComps)[:0]
 		*preGroups = (*preGroups)[:0]
-		for c := range numComps {
-			st0 := &comps[c].stages[0]
-			if !st0.lhBand.bounds.Empty() {
-				g := st0.lhBand.groupOf(cur)
-				if st0.lhBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.lhBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
-			if !st0.hhBand.bounds.Empty() {
-				g := st0.hhBand.groupOf(cur)
-				if st0.hhBand.loadedGroup != g {
-					*preBands = append(*preBands, &st0.hhBand)
-					*preComps = append(*preComps, uint16(c))
-					*preGroups = append(*preGroups, g)
-				}
-			}
-		}
+		collectRollingBandRange(comps, 0, 1, cur, segEnd, preBands, preComps, preGroups)
+		collectRollingBandRange(comps, 0, 2, cur, segEnd, preBands, preComps, preGroups)
 		if len(*preBands) > 0 {
-			if err := decodeRollingBandGroupMulti(ctx, source, comps, *preBands, *preComps, *preGroups, tasksBuf, budget, workers, pool); err != nil {
+			if err := decodeRollingBandGroupMulti(ctx, source, comps, *preBands, *preComps, *preGroups, tasksBuf, workers, pool, taskFn); err != nil {
 				return err
 			}
 		}
@@ -1605,25 +1896,25 @@ func rollingTopComputeO2_97[T waveletSample](comps []rollingComp[T], cur *rollin
 }
 
 // reconstructRollingToRaster 对同构多分量执行行式滚动窗口逆DWT并融合分量逆变换直写Raster分量平面
-// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, targets 目标分量切片, mct 是否启用分量变换, useCompact 是否32位样本, limits 可用资源限制, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, targets 目标分量切片, mct 是否启用分量变换, useCompact 是否32位样本, workers 并发上限, pool 持久化工作池
 // 返回: error 错误信息
-func reconstructRollingToRaster(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, targets []Component, mct, useCompact bool, limits Limits, workers int, pool *waveletPool) error {
+func reconstructRollingToRaster(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, targets []Component, mct, useCompact bool, workers int, pool *waveletPool) error {
 	if layouts[0].coding.reversible {
 		if useCompact {
-			return reconstructRollingToRasterTyped[int32](ctx, source, layouts, quants, precisions, targets, mct, true, limits, workers, pool)
+			return reconstructRollingToRasterTyped[int32](ctx, source, layouts, quants, precisions, targets, mct, true, workers, pool)
 		}
-		return reconstructRollingToRasterTyped[int64](ctx, source, layouts, quants, precisions, targets, mct, true, limits, workers, pool)
+		return reconstructRollingToRasterTyped[int64](ctx, source, layouts, quants, precisions, targets, mct, true, workers, pool)
 	}
 	if useCompact {
-		return reconstructRollingToRasterTyped[float32](ctx, source, layouts, quants, precisions, targets, mct, false, limits, workers, pool)
+		return reconstructRollingToRasterTyped[float32](ctx, source, layouts, quants, precisions, targets, mct, false, workers, pool)
 	}
-	return reconstructRollingToRasterTyped[float64](ctx, source, layouts, quants, precisions, targets, mct, false, limits, workers, pool)
+	return reconstructRollingToRasterTyped[float64](ctx, source, layouts, quants, precisions, targets, mct, false, workers, pool)
 }
 
 // reconstructRollingToRasterTyped 泛型执行行式滚动窗口逆DWT并将L1列条带融合MCT直写Raster分量
-// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, targets 目标分量切片, mct 是否启用分量变换, reversible 是否可逆变换, limits 可用资源限制, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, targets 目标分量切片, mct 是否启用分量变换, reversible 是否可逆变换, workers 并发上限, pool 持久化工作池
 // 返回: error 错误信息
-func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, targets []Component, mct, reversible bool, limits Limits, workers int, pool *waveletPool) error {
+func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, targets []Component, mct, reversible bool, workers int, pool *waveletPool) error {
 	count := len(layouts)
 	tileBounds := layouts[0].bounds
 	var metas [4]rollingRasterCompMeta
@@ -1727,7 +2018,7 @@ func reconstructRollingToRasterTyped[T waveletSample](ctx context.Context, sourc
 		}
 		return nil
 	}
-	return runRollingWaveletMulti[T](ctx, source, layouts, quants, precisions, limits, workers, pool, emit)
+	return runRollingWaveletMulti[T](ctx, source, layouts, quants, precisions, workers, pool, emit)
 }
 
 // storeRollingRasterSpan 将单分量L1行片段裁剪并偏移写入目标Raster分量存储
@@ -1865,29 +2156,25 @@ func storeRollingRasterSpan[T waveletSample](meta *rollingRasterCompMeta, absY, 
 }
 
 // reconstructRollingToDirect 对同构多分量执行行式滚动窗口逆DWT并单趟融合色彩变换与像素打包直出标准图像
-// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, target 直写目标, mct 是否启用分量变换, useCompact 是否32位样本, limits 可用资源限制, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, target 直写目标, mct 是否启用分量变换, useCompact 是否32位样本, workers 并发上限, pool 持久化工作池
 // 返回: error 错误信息
-func reconstructRollingToDirect(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, target *directDisplayTarget, mct, useCompact bool, limits Limits, workers int, pool *waveletPool) error {
-	var precisions [4]uint8
-	for c := range len(layouts) {
-		precisions[c] = 8
-	}
+func reconstructRollingToDirect(ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, target *directDisplayTarget, mct, useCompact bool, workers int, pool *waveletPool) error {
 	if layouts[0].coding.reversible {
 		if useCompact {
-			return reconstructRollingToDirectTyped[int32](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, true, limits, workers, pool)
+			return reconstructRollingToDirectTyped[int32](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, true, workers, pool)
 		}
-		return reconstructRollingToDirectTyped[int64](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, true, limits, workers, pool)
+		return reconstructRollingToDirectTyped[int64](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, true, workers, pool)
 	}
 	if useCompact {
-		return reconstructRollingToDirectTyped[float32](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, false, limits, workers, pool)
+		return reconstructRollingToDirectTyped[float32](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, false, workers, pool)
 	}
-	return reconstructRollingToDirectTyped[float64](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, false, limits, workers, pool)
+	return reconstructRollingToDirectTyped[float64](ctx, source, layouts, quants, precisions[:len(layouts)], target, mct, false, workers, pool)
 }
 
-// reconstructRollingToDirectTyped 泛型执行行式滚动窗口逆DWT并将L1列条带单趟融合直写8位标准图像缓冲
-// 入参: ctx 上下文, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, target 直写目标, mct 是否启用分量变换, reversible 是否可逆变换, limits 可用资源限制, workers 并发上限, pool 持久化工作池
+// reconstructRollingToDirectTyped 泛型执行行式滚动窗口逆DWT并将L1列条带单趟融合直写标准图像缓冲
+// 入参: ctx 上下文, source 输入源, layouts 同构分量分区, quants 各分量量化参数, precisions 各分量精度, target 直写目标, mct 是否启用分量变换, reversible 是否可逆变换, workers 并发上限, pool 持久化工作池
 // 返回: error 错误信息
-func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, target *directDisplayTarget, mct, reversible bool, limits Limits, workers int, pool *waveletPool) error {
+func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, source *inputSource, layouts []componentLayout, quants []quantization, precisions []uint8, target *directDisplayTarget, mct, reversible bool, workers int, pool *waveletPool) error {
 	count := len(layouts)
 	tileBounds := layouts[0].bounds
 	grid := target.grid
@@ -1896,9 +2183,36 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 		return ctx.Err()
 	}
 	space := target.plan.space
+	icc := target.plan.icc
 	hasAlpha := target.plan.alpha >= 0 && count == 2
 	premul := target.plan.premultiplied
+	wide := target.plan.wide
+	bpp := target.plan.bytesPerPixel
 	kind := rollingKindOf[T]()
+	var iccMat [9]float64
+	var p0, p1, p2, pa uint8
+	var inv0, inv1, inv2 float64
+	var grayLUT8 []byte
+	var grayLUT16 []uint16
+	var lutA []uint16
+	if icc != nil {
+		p0 = target.plan.precisions[0]
+		inv0 = 1.0 / float64(int64(1)<<p0-1)
+		pa = target.plan.alphaPrec
+		lutA = target.scaleLUTs[3]
+		if target.plan.count == 1 {
+			grayLUT8, grayLUT16 = makeICCGrayLUT(icc, p0, wide)
+		} else {
+			p1, p2 = target.plan.precisions[1], target.plan.precisions[2]
+			inv1 = 1.0 / float64(int64(1)<<p1-1)
+			inv2 = 1.0 / float64(int64(1)<<p2-1)
+			iccMat = [9]float64{
+				icc.matrix[0][0], icc.matrix[0][1], icc.matrix[0][2],
+				icc.matrix[1][0], icc.matrix[1][1], icc.matrix[1][2],
+				icc.matrix[2][0], icc.matrix[2][1], icc.matrix[2][2],
+			}
+		}
+	}
 	emit := func(y, x0, cols int, rows [4][]T) error {
 		absY := tileBounds.Min.Y + y
 		if absY < bounds.Min.Y || absY >= bounds.Max.Y {
@@ -1915,6 +2229,15 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 		n := cx1 - cx0
 		dstY := absY - grid.Min.Y
 		dstX := cx0 - grid.Min.X
+		if icc != nil {
+			dstOff := dstY*target.stride + dstX*bpp
+			dstRow := target.pix[dstOff : dstOff+n*bpp]
+			if target.plan.count == 1 {
+				rollingEmitICCGray(dstRow, rows, loOff, n, target.plan.alpha >= 0, wide, p0, pa, icc, inv0, grayLUT8, grayLUT16, lutA, kind)
+				return nil
+			}
+			return rollingEmitICCRGB(dstRow, rows, loOff, n, count == 4, mct, wide, p0, p1, p2, pa, icc, &iccMat, inv0, inv1, inv2, lutA, kind)
+		}
 		switch space {
 		case ColorGray:
 			if !hasAlpha {
@@ -1983,7 +2306,311 @@ func reconstructRollingToDirectTyped[T waveletSample](ctx context.Context, sourc
 		}
 		return nil
 	}
-	return runRollingWaveletMulti[T](ctx, source, layouts, quants, precisions, limits, workers, pool, emit)
+	return runRollingWaveletMulti[T](ctx, source, layouts, quants, precisions, workers, pool, emit)
+}
+
+// rollingSpanToU16Direct 将单分量L1行片段直接裁剪偏移为无符号uint16数组，零字节中转
+// 入参: dst 目标uint16切片, src 样本切片, prec 通道精度, kind 样本类型枚举
+func rollingSpanToU16Direct[T waveletSample](dst []uint16, src []T, prec uint8, kind uint8) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	offset := int64(1) << (prec - 1)
+	maxVal := int64(1)<<prec - 1
+	loAdj, hiAdj := -offset, maxVal-offset
+	_ = dst[n-1]
+	switch kind {
+	case rollingKindI32:
+		s := rollingI32(src)
+		lo32, hi32, off32 := int32(loAdj), int32(hiAdj), int32(offset)
+		for i, v := range s {
+			if v < lo32 {
+				v = lo32
+			} else if v > hi32 {
+				v = hi32
+			}
+			dst[i] = uint16(v + off32)
+		}
+	case rollingKindF32:
+		s := rollingF32(src)
+		fHi, fOff := float32(maxVal), float32(offset)
+		for i, v := range s {
+			val := v + fOff
+			if val <= 0 {
+				dst[i] = 0
+			} else if val >= fHi {
+				dst[i] = uint16(maxVal)
+			} else {
+				dst[i] = uint16(int32(val + 0.5))
+			}
+		}
+	case rollingKindI64:
+		s := rollingI64(src)
+		for i, v := range s {
+			if v < loAdj {
+				v = loAdj
+			} else if v > hiAdj {
+				v = hiAdj
+			}
+			dst[i] = uint16(v + offset)
+		}
+	default:
+		s := rollingF64(src)
+		fHi, fOff := float64(maxVal), float64(offset)
+		for i, v := range s {
+			val := v + fOff
+			if val <= 0 {
+				dst[i] = 0
+			} else if val >= fHi {
+				dst[i] = uint16(maxVal)
+			} else {
+				dst[i] = uint16(int64(val + 0.5))
+			}
+		}
+	}
+}
+
+// rollingLookupICC 将单分量L1行片段直接映射为线性ICC强度
+// 入参: dst 目标float64切片, src 样本切片, prec 通道精度, lut 可选输入查表, curve 曲线参数, inv 归一化倒数, kind 样本类型枚举
+func rollingLookupICC[T waveletSample](dst []float64, src []T, prec uint8, lut []float64, curve iccCurve, inv float64, kind uint8) {
+	switch kind {
+	case rollingKindI32:
+		iccLookupFromI32(dst, rollingI32(src), prec, lut, curve, inv)
+	case rollingKindF32:
+		iccLookupFromF32(dst, rollingF32(src), prec, lut, curve, inv)
+	case rollingKindI64:
+		iccLookupFromI64(dst, rollingI64(src), prec, lut, curve, inv)
+	default:
+		iccLookupFromF64(dst, rollingF64(src), prec, lut, curve, inv)
+	}
+}
+
+// rollingEmitICCGray 在L1列条带内单趟执行灰度ICC转换并直写Gray/Gray16/NRGBA/NRGBA64目标行
+// 入参: dstRow 目标像素行, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, wide 是否16位输出, p0 灰度精度, pa Alpha精度, icc ICC转换参数, inv0 灰度倒数, grayLUT8 8位端到端查表, grayLUT16 16位端到端查表, lutA Alpha缩放查表, kind 样本类型枚举
+func rollingEmitICCGray[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, wide bool, p0, pa uint8, icc *iccTransform, inv0 float64, grayLUT8 []byte, grayLUT16 []uint16, lutA []uint16, kind uint8) {
+	var gBuf, aBuf [rollingMaxStripWidth]uint16
+	rollingSpanToU16Direct(gBuf[:n], rows[0][loOff:loOff+n], p0, kind)
+	if hasAlpha {
+		rollingSpanToU16Direct(aBuf[:n], rows[1][loOff:loOff+n], pa, kind)
+	}
+	lut0, curve0 := icc.input[0], icc.curves[0]
+	if !hasAlpha {
+		if !wide {
+			_ = dstRow[n-1]
+			if grayLUT8 != nil {
+				for i := range n {
+					dstRow[i] = grayLUT8[gBuf[i]]
+				}
+				return
+			}
+			for i := range n {
+				v0 := int(gBuf[i])
+				var lin float64
+				if len(lut0) > 0 {
+					lin = lut0[min(v0, len(lut0)-1)]
+				} else {
+					lin = curve0.value(float64(v0) * inv0)
+				}
+				dstRow[i] = byte(quantizeSRGB8(lin))
+			}
+			return
+		}
+		_ = dstRow[n*2-1]
+		if grayLUT16 != nil {
+			for i := range n {
+				binary.BigEndian.PutUint16(dstRow[i*2:], grayLUT16[gBuf[i]])
+			}
+			return
+		}
+		for i := range n {
+			v0 := int(gBuf[i])
+			var lin float64
+			if len(lut0) > 0 {
+				lin = lut0[min(v0, len(lut0)-1)]
+			} else {
+				lin = curve0.value(float64(v0) * inv0)
+			}
+			binary.BigEndian.PutUint16(dstRow[i*2:], uint16(srgbTransferQuant(lin, 65535)))
+		}
+		return
+	}
+	if !wide {
+		_ = dstRow[n*4-1]
+		alphaScale := int64(1)<<pa - 1
+		for i := range n {
+			var q uint32
+			if grayLUT8 != nil {
+				q = uint32(grayLUT8[gBuf[i]])
+			} else {
+				v0 := int(gBuf[i])
+				var lin float64
+				if len(lut0) > 0 {
+					lin = lut0[min(v0, len(lut0)-1)]
+				} else {
+					lin = curve0.value(float64(v0) * inv0)
+				}
+				q = quantizeSRGB8(lin)
+			}
+			a := int64(aBuf[i])
+			if alphaScale != 255 {
+				a = (a*255 + alphaScale/2) / alphaScale
+			}
+			binary.LittleEndian.PutUint32(dstRow[i*4:], q*0x00010101|uint32(a)<<24)
+		}
+		return
+	}
+	_ = dstRow[n*8-1]
+	for i := range n {
+		var g16 uint16
+		if grayLUT16 != nil {
+			g16 = grayLUT16[gBuf[i]]
+		} else {
+			v0 := int(gBuf[i])
+			var lin float64
+			if len(lut0) > 0 {
+				lin = lut0[min(v0, len(lut0)-1)]
+			} else {
+				lin = curve0.value(float64(v0) * inv0)
+			}
+			g16 = uint16(srgbTransferQuant(lin, 65535))
+		}
+		off := i * 8
+		binary.BigEndian.PutUint16(dstRow[off:], g16)
+		binary.BigEndian.PutUint16(dstRow[off+2:], g16)
+		binary.BigEndian.PutUint16(dstRow[off+4:], g16)
+		binary.BigEndian.PutUint16(dstRow[off+6:], scaleU16Prec(aBuf[i], pa, lutA))
+	}
+}
+
+// rollingEmitICCRGB 在L1列条带内单趟执行可选MCT、矩阵+TRC ICC转换与批量sRGB量化直写RGBA/RGBA64/NRGBA/NRGBA64目标行
+// 入参: dstRow 目标像素行, rows 多分量样本行, loOff 起始偏移, n 像素数, hasAlpha 是否含Alpha分量, mct 是否启用分量变换, wide 是否16位输出, p0 R精度, p1 G精度, p2 B精度, pa Alpha精度, icc ICC转换参数, mat 3x3转换矩阵, inv0 R倒数, inv1 G倒数, inv2 B倒数, lutA Alpha缩放查表, kind 样本类型枚举
+// 返回: error 错误信息
+func rollingEmitICCRGB[T waveletSample](dstRow []byte, rows [4][]T, loOff, n int, hasAlpha, mct, wide bool, p0, p1, p2, pa uint8, icc *iccTransform, mat *[9]float64, inv0, inv1, inv2 float64, lutA []uint16, kind uint8) error {
+	bpp := 4
+	if wide {
+		bpp = 8
+	}
+	if p0 == 8 && p1 == 8 && p2 == 8 && len(icc.input[0]) >= 256 && len(icc.input[1]) >= 256 && len(icc.input[2]) >= 256 {
+		var rU8, gU8, bU8 [64]byte
+		var inR, inG, inB, outR, outG, outB [64]float64
+		var aBuf [64]uint16
+		lut0 := (*[256]float64)(icc.input[0])
+		lut1 := (*[256]float64)(icc.input[1])
+		lut2 := (*[256]float64)(icc.input[2])
+		for x := 0; x < n; x += 64 {
+			m := min(64, n-x)
+			off := loOff + x
+			if mct {
+				if err := rollingEmitMCTToU8(rU8[:m], gU8[:m], bU8[:m], rows, off, m, kind); err != nil {
+					return err
+				}
+			} else {
+				rollingSpanToU8(rU8[:m], rows[0][off:off+m], kind)
+				rollingSpanToU8(gU8[:m], rows[1][off:off+m], kind)
+				rollingSpanToU8(bU8[:m], rows[2][off:off+m], kind)
+			}
+			i := 0
+			for ; i+4 <= m; i += 4 {
+				inR[i], inR[i+1], inR[i+2], inR[i+3] = lut0[rU8[i]], lut0[rU8[i+1]], lut0[rU8[i+2]], lut0[rU8[i+3]]
+				inG[i], inG[i+1], inG[i+2], inG[i+3] = lut1[gU8[i]], lut1[gU8[i+1]], lut1[gU8[i+2]], lut1[gU8[i+3]]
+				inB[i], inB[i+1], inB[i+2], inB[i+3] = lut2[bU8[i]], lut2[bU8[i+1]], lut2[bU8[i+2]], lut2[bU8[i+3]]
+			}
+			for ; i < m; i++ {
+				inR[i] = lut0[rU8[i]]
+				inG[i] = lut1[gU8[i]]
+				inB[i] = lut2[bU8[i]]
+			}
+			simdICCMatrix3x3F64(outR[:m], outG[:m], outB[:m], inR[:m], inG[:m], inB[:m], mat)
+			out := dstRow[x*bpp : (x+m)*bpp]
+			if !wide {
+				if !hasAlpha {
+					quantizeSRGBChunk255(out, outR[:m], outG[:m], outB[:m])
+					continue
+				}
+				rollingSpanToU16Direct(aBuf[:m], rows[3][off:off+m], pa, kind)
+				quantizeSRGBChunk255Alpha(out, outR[:m], outG[:m], outB[:m], aBuf[:m], pa)
+				continue
+			}
+			if !hasAlpha {
+				quantizeSRGBChunk65535(out, outR[:m], outG[:m], outB[:m])
+				continue
+			}
+			rollingSpanToU16Direct(aBuf[:m], rows[3][off:off+m], pa, kind)
+			quantizeSRGBChunk65535Alpha(out, outR[:m], outG[:m], outB[:m], aBuf[:m], pa, lutA)
+		}
+		return nil
+	}
+	var inR, inG, inB, outR, outG, outB [64]float64
+	var aBuf [64]uint16
+	for x := 0; x < n; x += 64 {
+		m := min(64, n-x)
+		off := loOff + x
+		if mct {
+			switch kind {
+			case rollingKindI32:
+				var b0, b1, b2 [64]int32
+				copy(b0[:m], rollingI32(rows[0])[off:off+m])
+				copy(b1[:m], rollingI32(rows[1])[off:off+m])
+				copy(b2[:m], rollingI32(rows[2])[off:off+m])
+				simdRCTInverseI32(b0[:m], b1[:m], b2[:m])
+				iccLookupFromI32(inR[:m], b0[:m], p0, icc.input[0], icc.curves[0], inv0)
+				iccLookupFromI32(inG[:m], b1[:m], p1, icc.input[1], icc.curves[1], inv1)
+				iccLookupFromI32(inB[:m], b2[:m], p2, icc.input[2], icc.curves[2], inv2)
+			case rollingKindF32:
+				var b0, b1, b2 [64]float32
+				copy(b0[:m], rollingF32(rows[0])[off:off+m])
+				copy(b1[:m], rollingF32(rows[1])[off:off+m])
+				copy(b2[:m], rollingF32(rows[2])[off:off+m])
+				simdICTInverseF32(b0[:m], b1[:m], b2[:m])
+				iccLookupFromF32(inR[:m], b0[:m], p0, icc.input[0], icc.curves[0], inv0)
+				iccLookupFromF32(inG[:m], b1[:m], p1, icc.input[1], icc.curves[1], inv1)
+				iccLookupFromF32(inB[:m], b2[:m], p2, icc.input[2], icc.curves[2], inv2)
+			case rollingKindI64:
+				var b0, b1, b2 [64]int64
+				copy(b0[:m], rollingI64(rows[0])[off:off+m])
+				copy(b1[:m], rollingI64(rows[1])[off:off+m])
+				copy(b2[:m], rollingI64(rows[2])[off:off+m])
+				if !simdRCTInverseI64(b0[:m], b1[:m], b2[:m]) {
+					return FormatError("component transform arithmetic range")
+				}
+				iccLookupFromI64(inR[:m], b0[:m], p0, icc.input[0], icc.curves[0], inv0)
+				iccLookupFromI64(inG[:m], b1[:m], p1, icc.input[1], icc.curves[1], inv1)
+				iccLookupFromI64(inB[:m], b2[:m], p2, icc.input[2], icc.curves[2], inv2)
+			default:
+				var b0, b1, b2 [64]float64
+				copy(b0[:m], rollingF64(rows[0])[off:off+m])
+				copy(b1[:m], rollingF64(rows[1])[off:off+m])
+				copy(b2[:m], rollingF64(rows[2])[off:off+m])
+				simdICTInverseF64(b0[:m], b1[:m], b2[:m])
+				iccLookupFromF64(inR[:m], b0[:m], p0, icc.input[0], icc.curves[0], inv0)
+				iccLookupFromF64(inG[:m], b1[:m], p1, icc.input[1], icc.curves[1], inv1)
+				iccLookupFromF64(inB[:m], b2[:m], p2, icc.input[2], icc.curves[2], inv2)
+			}
+		} else {
+			rollingLookupICC(inR[:m], rows[0][off:off+m], p0, icc.input[0], icc.curves[0], inv0, kind)
+			rollingLookupICC(inG[:m], rows[1][off:off+m], p1, icc.input[1], icc.curves[1], inv1, kind)
+			rollingLookupICC(inB[:m], rows[2][off:off+m], p2, icc.input[2], icc.curves[2], inv2, kind)
+		}
+		simdICCMatrix3x3F64(outR[:m], outG[:m], outB[:m], inR[:m], inG[:m], inB[:m], mat)
+		out := dstRow[x*bpp : (x+m)*bpp]
+		if !wide {
+			if !hasAlpha {
+				quantizeSRGBChunk255(out, outR[:m], outG[:m], outB[:m])
+				continue
+			}
+			rollingSpanToU16Direct(aBuf[:m], rows[3][off:off+m], pa, kind)
+			quantizeSRGBChunk255Alpha(out, outR[:m], outG[:m], outB[:m], aBuf[:m], pa)
+			continue
+		}
+		if !hasAlpha {
+			quantizeSRGBChunk65535(out, outR[:m], outG[:m], outB[:m])
+			continue
+		}
+		rollingSpanToU16Direct(aBuf[:m], rows[3][off:off+m], pa, kind)
+		quantizeSRGBChunk65535Alpha(out, outR[:m], outG[:m], outB[:m], aBuf[:m], pa, lutA)
+	}
+	return nil
 }
 
 // rollingSpanToU8 将单分量L1行片段裁剪偏移为8位无符号字节
@@ -2240,7 +2867,25 @@ func rollingEmitMCTToU8[T waveletSample](d0, d1, d2 []byte, rows [4][]T, loOff, 
 // 入参: y 子带逻辑行号
 // 返回: int 组号
 func (b *rollingBand[T]) groupOf(y int) int {
-	return (b.bounds.Min.Y+y)/b.cbH - b.baseBy
+	return ((b.bounds.Min.Y + y) >> b.cbHShift) - b.baseBy
+}
+
+// slotIndex 返回码块组对应的双槽槽位编号
+// 入参: g 组号
+// 返回: int 槽位编号（0或1）
+func (b *rollingBand[T]) slotIndex(g int) int {
+	if b.slotCount <= 1 {
+		return 0
+	}
+	return g & 1
+}
+
+// slotBuf 返回指定槽位对应的子带样本切片
+// 入参: slot 槽位编号
+// 返回: []T 槽位样本切片
+func (b *rollingBand[T]) slotBuf(slot int) []T {
+	off := slot * b.slotStride
+	return b.slot[off : off+b.slotStride]
 }
 
 // groupExtent 返回指定码块行带组对应的子带绝对纵坐标区间[minY,maxY)
@@ -2253,20 +2898,17 @@ func (b *rollingBand[T]) groupExtent(g int) (int, int) {
 	return minY, maxY
 }
 
-// row 返回已装载单槽内对应子带逻辑行的样本切片
+// row 返回已装载槽位内对应子带逻辑行的样本切片
 // 入参: y 子带逻辑行号
 // 返回: []T 行样本切片
 func (b *rollingBand[T]) row(y int) []T {
-	off := (b.bounds.Min.Y + y - b.slotMinY) * b.bandW
-	return b.slot[off : off+b.bandW]
-}
-
-// release 归还子带单槽切片至分桶池
-func (b *rollingBand[T]) release() {
-	if b.slot != nil {
-		releaseWaveletWork(b.slot)
-		b.slot = nil
+	absY := b.bounds.Min.Y + y
+	slot := 0
+	if b.slotCount > 1 {
+		slot = ((absY >> b.cbHShift) - b.baseBy) & 1
 	}
+	off := slot*b.slotStride + (absY-b.slotMinY[slot])*b.bandW
+	return b.slot[off : off+b.bandW]
 }
 
 // reset 将顶层列条带垂直滚动游标重置为未缓存状态
@@ -2279,7 +2921,7 @@ func (c *rollingTopCursor) reset() {
 	c.e2Idx = [2]int{-1, -1}
 }
 
-// init 初始化单分量的全部滚动分解级、子带单槽及顶层波次工作缓冲
+// init 初始化单分量的全部滚动分解级、子带单槽及顶层波次工作缓冲，整块Slab单次借用消除碎片分配
 // 入参: layout 分量分区, quant 量化参数, precision 分量精度, maxWaveL 顶层低频波次最大行数, maxWaveH 顶层高频波次最大行数
 // 返回: error 错误信息
 func (rc *rollingComp[T]) init(layout *componentLayout, quant quantization, precision uint8, maxWaveL, maxWaveH int) error {
@@ -2289,6 +2931,15 @@ func (rc *rollingComp[T]) init(layout *componentLayout, quant quantization, prec
 	rc.roi = layout.roi
 	rc.reversible = layout.coding.reversible
 	rc.stages = make([]rollingStage[T], levels)
+	stageRows := 9
+	topRows := 8
+	if rc.reversible {
+		stageRows = 5
+		topRows = 4
+	}
+	totalSlabElems := 0
+	totalGroupOffs := 0
+	totalBlocks := 0
 	for s := range levels {
 		resLevel := levels - s
 		sb := reduceBounds(layout.bounds, s)
@@ -2317,31 +2968,85 @@ func (rc *rollingComp[T]) init(layout *componentLayout, quant quantization, prec
 		st.o1Idx = [2]int{-1, -1}
 		st.e2Idx = [2]int{-1, -1}
 		st.o2Idx = -1
+		var offLen, blkLen int
 		var err error
-		if st.hlBand, err = buildRollingBand[T](layout, quant, precision, resLevel, bandHL); err != nil {
+		if st.hlBand, offLen, blkLen, err = prepareRollingBand[T](layout, quant, precision, resLevel, bandHL); err != nil {
 			return err
 		}
-		if st.lhBand, err = buildRollingBand[T](layout, quant, precision, resLevel, bandLH); err != nil {
+		totalGroupOffs += offLen
+		totalBlocks += blkLen
+		totalSlabElems += st.hlBand.slotCount * st.hlBand.slotStride
+		if st.lhBand, offLen, blkLen, err = prepareRollingBand[T](layout, quant, precision, resLevel, bandLH); err != nil {
 			return err
 		}
-		if st.hhBand, err = buildRollingBand[T](layout, quant, precision, resLevel, bandHH); err != nil {
+		totalGroupOffs += offLen
+		totalBlocks += blkLen
+		totalSlabElems += st.lhBand.slotCount * st.lhBand.slotStride
+		if st.hhBand, offLen, blkLen, err = prepareRollingBand[T](layout, quant, precision, resLevel, bandHH); err != nil {
 			return err
 		}
+		totalGroupOffs += offLen
+		totalBlocks += blkLen
+		totalSlabElems += st.hhBand.slotCount * st.hhBand.slotStride
 		if s == levels-1 {
-			if st.llBand, err = buildRollingBand[T](layout, quant, precision, 0, bandLL); err != nil {
+			if st.llBand, offLen, blkLen, err = prepareRollingBand[T](layout, quant, precision, 0, bandLL); err != nil {
 				return err
 			}
+			totalGroupOffs += offLen
+			totalBlocks += blkLen
+			totalSlabElems += st.llBand.slotCount * st.llBand.slotStride
 		}
 		if s > 0 && w > 0 {
+			totalSlabElems += stageRows * w
+		}
+	}
+	w0 := rc.stages[0].w
+	totalSlabElems += (topRows + maxWaveL + maxWaveH) * w0
+	if levels > 1 && rc.stages[1].w > 0 {
+		totalSlabElems += rc.stages[1].w
+	}
+	if totalSlabElems > 0 {
+		rc.slab = acquireWaveletWork[T](totalSlabElems)
+	}
+	if totalGroupOffs > 0 {
+		rc.bandGroupOff = make([]int, totalGroupOffs)
+	}
+	if totalBlocks > 0 {
+		rc.bandBlocks = make([]*packetBlock, totalBlocks)
+	}
+	slabPos, offPos, blkPos := 0, 0, 0
+	var cursorBuf []int
+	bindBand := func(rb *rollingBand[T], resLevel int) {
+		if rb.bounds.Empty() {
+			return
+		}
+		offLen := rb.numGroups + 1
+		slotLen := rb.slotCount * rb.slotStride
+		used := fillRollingBand(rb, layout, resLevel, rc.bandGroupOff[offPos:offPos+offLen], rc.bandBlocks[blkPos:], rc.slab[slabPos:slabPos+slotLen], &cursorBuf)
+		offPos += offLen
+		blkPos += used
+		slabPos += slotLen
+	}
+	for s := range levels {
+		resLevel := levels - s
+		st := &rc.stages[s]
+		bindBand(&st.hlBand, resLevel)
+		bindBand(&st.lhBand, resLevel)
+		bindBand(&st.hhBand, resLevel)
+		if s == levels-1 {
+			bindBand(&st.llBand, 0)
+		}
+		if s > 0 && st.w > 0 {
+			w := st.w
+			st.buf = rc.slab[slabPos : slabPos+stageRows*w]
+			slabPos += stageRows * w
 			if rc.reversible {
-				st.buf = acquireWaveletWork[T](5 * w)
 				st.hBuf[0] = st.buf[0:w]
 				st.hBuf[1] = st.buf[w : 2*w]
 				st.eBuf[0] = st.buf[2*w : 3*w]
 				st.eBuf[1] = st.buf[3*w : 4*w]
 				st.oBuf = st.buf[4*w : 5*w]
 			} else {
-				st.buf = acquireWaveletWork[T](9 * w)
 				st.o0Buf[0] = st.buf[0:w]
 				st.o0Buf[1] = st.buf[w : 2*w]
 				st.e1Buf[0] = st.buf[2*w : 3*w]
@@ -2357,15 +3062,14 @@ func (rc *rollingComp[T]) init(layout *componentLayout, quant quantization, prec
 	for s := 0; s+1 < levels; s++ {
 		rc.stages[s].child = &rc.stages[s+1]
 	}
-	w0 := rc.stages[0].w
+	rc.top.buf = rc.slab[slabPos : slabPos+topRows*w0]
+	slabPos += topRows * w0
 	if rc.reversible {
-		rc.top.buf = acquireWaveletWork[T](4 * w0)
 		rc.top.hBuf[0] = rc.top.buf[0:w0]
 		rc.top.hBuf[1] = rc.top.buf[w0 : 2*w0]
 		rc.top.eBuf[0] = rc.top.buf[2*w0 : 3*w0]
 		rc.top.eBuf[1] = rc.top.buf[3*w0 : 4*w0]
 	} else {
-		rc.top.buf = acquireWaveletWork[T](8 * w0)
 		rc.top.o0Buf[0] = rc.top.buf[0:w0]
 		rc.top.o0Buf[1] = rc.top.buf[w0 : 2*w0]
 		rc.top.e1Buf[0] = rc.top.buf[2*w0 : 3*w0]
@@ -2375,64 +3079,54 @@ func (rc *rollingComp[T]) init(layout *componentLayout, quant quantization, prec
 		rc.top.e2Buf[0] = rc.top.buf[6*w0 : 7*w0]
 		rc.top.e2Buf[1] = rc.top.buf[7*w0 : 8*w0]
 	}
-	rc.waveL = acquireWaveletWork[T](maxWaveL * w0)
-	rc.waveH = acquireWaveletWork[T](maxWaveH * w0)
+	rc.waveL = rc.slab[slabPos : slabPos+maxWaveL*w0]
+	slabPos += maxWaveL * w0
+	rc.waveH = rc.slab[slabPos : slabPos+maxWaveH*w0]
+	slabPos += maxWaveH * w0
 	if levels > 1 && rc.stages[1].w > 0 {
-		rc.lowScratch = acquireWaveletWork[T](rc.stages[1].w)
+		rc.lowScratch = rc.slab[slabPos : slabPos+rc.stages[1].w]
 	}
 	return nil
 }
 
-// release 归还单分量全部分解级、子带单槽及波次缓冲至分桶池
+// release 归还单分量整块工作Slab至分桶池
 func (rc *rollingComp[T]) release() {
-	for i := range rc.stages {
-		st := &rc.stages[i]
-		st.hlBand.release()
-		st.lhBand.release()
-		st.hhBand.release()
-		st.llBand.release()
-		releaseWaveletWork(st.buf)
-		st.buf = nil
-	}
-	releaseWaveletWork(rc.top.buf)
-	rc.top.buf = nil
-	releaseWaveletWork(rc.waveL)
-	releaseWaveletWork(rc.waveH)
-	releaseWaveletWork(rc.lowScratch)
+	releaseWaveletWork(rc.slab)
+	rc.slab = nil
+	rc.bandGroupOff = nil
+	rc.bandBlocks = nil
 }
 
-// ensureBandRow 确保单分量某子带逻辑行所在码块组已装载至单槽缓冲
-// 入参: ctx Context, source 输入源, band 目标子带, y 子带逻辑行号, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// ensureBandRow 确保单分量某子带逻辑行所在码块组已装载至对应槽位缓冲
+// 入参: ctx Context, source 输入源, band 目标子带, y 子带逻辑行号, workers 并发上限, pool 持久化工作池
 // 返回: []T 行样本切片, error 错误信息
-func (rc *rollingComp[T]) ensureBandRow(ctx context.Context, source *inputSource, band *rollingBand[T], y int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureBandRow(ctx context.Context, source *inputSource, band *rollingBand[T], y int, workers int, pool *waveletPool) ([]T, error) {
 	if band.bounds.Empty() {
 		return nil, nil
 	}
 	g := band.groupOf(y)
-	if band.loadedGroup != g {
+	slot := band.slotIndex(g)
+	if band.loadedGroup[slot] != g {
 		slotMinY, slotMaxY := band.groupExtent(g)
 		slotH := slotMaxY - slotMinY
-		clear(band.slot[:slotH*band.bandW])
-		band.loadedGroup = g
-		band.slotMinY = slotMinY
+		clear(band.slotBuf(slot)[:slotH*band.bandW])
+		band.loadedGroup[slot] = g
+		band.slotMinY[slot] = slotMinY
 		blks := band.blocks[band.groupOff[g]:band.groupOff[g+1]]
 		if len(blks) > 0 {
 			var work decodeWork
 			slotBounds := image.Rect(band.bounds.Min.X, slotMinY, band.bounds.Max.X, slotMaxY)
-			memories := make([]uint64, len(blks))
-			for i, blk := range blks {
-				need, err := work.add(source, blk, budget)
-				if err != nil {
+			for _, blk := range blks {
+				if err := work.add(source, blk); err != nil {
 					return nil, err
 				}
-				memories[i] = need
 			}
-			if err := work.runTasksWithPool(ctx, pool, workers, budget, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
-				decoded, err := decodePacketBlockWithScratch(wctx, source, blks[idx], band.orientation, rc.style, rc.roi, band.precision, memories[idx], scratch, reuseBlock)
+			if err := work.runTasksWithPool(ctx, pool, workers, func(wctx context.Context, idx int, scratch *blockScratch, reuseBlock bool) error {
+				decoded, err := decodePacketBlockWithScratch(wctx, source, blks[idx], band.orientation, rc.style, rc.roi, band.precision, scratch, reuseBlock)
 				if err != nil {
 					return err
 				}
-				storeRollingBandBlock(decoded, blks[idx], band, slotBounds, rc.reversible)
+				storeRollingBandBlock(decoded, blks[idx], band, uint8(slot), slotBounds, rc.reversible)
 				return nil
 			}); err != nil {
 				return nil, err
@@ -2443,9 +3137,9 @@ func (rc *rollingComp[T]) ensureBandRow(ctx context.Context, source *inputSource
 }
 
 // getChildRow 按需递归推进低级滚动窗并产出指定逻辑行（跨组时自动安全调度多核解码）
-// 入参: ctx Context, source 输入源, s 分解级索引, y 目标行号, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, y 目标行号, workers 并发上限, pool 持久化工作池
 // 返回: []T 行样本切片, error 错误信息
-func (rc *rollingComp[T]) getChildRow(ctx context.Context, source *inputSource, s, y int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) getChildRow(ctx context.Context, source *inputSource, s, y int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	if st.h <= 1 {
 		if st.evenY == 0 {
@@ -2453,13 +3147,13 @@ func (rc *rollingComp[T]) getChildRow(ctx context.Context, source *inputSource, 
 			if !st.reversible {
 				dst = st.e1Buf[0]
 			}
-			return rc.buildChildLowRow(ctx, source, s, 0, dst, budget, workers, pool)
+			return rc.buildChildLowRow(ctx, source, s, 0, dst, workers, pool)
 		}
 		dst := st.hBuf[0]
 		if !st.reversible {
 			dst = st.o0Buf[0]
 		}
-		row, err := rc.buildChildHighRow(ctx, source, s, 0, dst, budget, workers, pool)
+		row, err := rc.buildChildHighRow(ctx, source, s, 0, dst, workers, pool)
 		if err != nil {
 			return nil, err
 		}
@@ -2468,28 +3162,28 @@ func (rc *rollingComp[T]) getChildRow(ctx context.Context, source *inputSource, 
 	}
 	if st.reversible {
 		if (y & 1) == st.evenY {
-			return rc.ensureChildE53(ctx, source, s, y>>1, budget, workers, pool)
+			return rc.ensureChildE53(ctx, source, s, y>>1, workers, pool)
 		}
-		return rc.ensureChildO53(ctx, source, s, y>>1, budget, workers, pool)
+		return rc.ensureChildO53(ctx, source, s, y>>1, workers, pool)
 	}
 	if (y & 1) == st.evenY {
-		return rc.ensureChildE2_97(ctx, source, s, y>>1, budget, workers, pool)
+		return rc.ensureChildE2_97(ctx, source, s, y>>1, workers, pool)
 	}
-	return rc.ensureChildO2_97(ctx, source, s, y>>1, budget, workers, pool)
+	return rc.ensureChildO2_97(ctx, source, s, y>>1, workers, pool)
 }
 
 // buildChildLowRow 组装低级分解级的LL+HL单行并执行水平逆小波变换
-// 入参: ctx Context, source 输入源, s 分解级索引, i 低频行号, dst 目标行缓冲, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, i 低频行号, dst 目标行缓冲, workers 并发上限, pool 持久化工作池
 // 返回: []T 水平逆变换后行切片, error 错误信息
-func (rc *rollingComp[T]) buildChildLowRow(ctx context.Context, source *inputSource, s, i int, dst []T, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) buildChildLowRow(ctx context.Context, source *inputSource, s, i int, dst []T, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	if st.lowW > 0 {
 		var llRow []T
 		var err error
 		if st.child == nil {
-			llRow, err = rc.ensureBandRow(ctx, source, &st.llBand, i, budget, workers, pool)
+			llRow, err = rc.ensureBandRow(ctx, source, &st.llBand, i, workers, pool)
 		} else {
-			llRow, err = rc.getChildRow(ctx, source, s+1, i, budget, workers, pool)
+			llRow, err = rc.getChildRow(ctx, source, s+1, i, workers, pool)
 		}
 		if err != nil {
 			return nil, err
@@ -2497,7 +3191,7 @@ func (rc *rollingComp[T]) buildChildLowRow(ctx context.Context, source *inputSou
 		copy(dst[:st.lowW], llRow)
 	}
 	if st.highW > 0 {
-		hlRow, err := rc.ensureBandRow(ctx, source, &st.hlBand, i, budget, workers, pool)
+		hlRow, err := rc.ensureBandRow(ctx, source, &st.hlBand, i, workers, pool)
 		if err != nil {
 			return nil, err
 		}
@@ -2508,19 +3202,19 @@ func (rc *rollingComp[T]) buildChildLowRow(ctx context.Context, source *inputSou
 }
 
 // buildChildHighRow 组装低级分解级的LH+HH单行并执行水平逆小波变换
-// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, dst 目标行缓冲, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, dst 目标行缓冲, workers 并发上限, pool 持久化工作池
 // 返回: []T 水平逆变换后行切片, error 错误信息
-func (rc *rollingComp[T]) buildChildHighRow(ctx context.Context, source *inputSource, s, j int, dst []T, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) buildChildHighRow(ctx context.Context, source *inputSource, s, j int, dst []T, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	if st.lowW > 0 {
-		lhRow, err := rc.ensureBandRow(ctx, source, &st.lhBand, j, budget, workers, pool)
+		lhRow, err := rc.ensureBandRow(ctx, source, &st.lhBand, j, workers, pool)
 		if err != nil {
 			return nil, err
 		}
 		copy(dst[:st.lowW], lhRow)
 	}
 	if st.highW > 0 {
-		hhRow, err := rc.ensureBandRow(ctx, source, &st.hhBand, j, budget, workers, pool)
+		hhRow, err := rc.ensureBandRow(ctx, source, &st.hhBand, j, workers, pool)
 		if err != nil {
 			return nil, err
 		}
@@ -2531,15 +3225,15 @@ func (rc *rollingComp[T]) buildChildHighRow(ctx context.Context, source *inputSo
 }
 
 // ensureChildH53 推进低级5/3滚动窗高频行H(j)
-// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, workers 并发上限, pool 持久化工作池
 // 返回: []T 高频行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildH53(ctx context.Context, source *inputSource, s, j int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildH53(ctx context.Context, source *inputSource, s, j int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := j & 1
 	if st.hIdx[slot] == j {
 		return st.hBuf[slot], nil
 	}
-	row, err := rc.buildChildHighRow(ctx, source, s, j, st.hBuf[slot], budget, workers, pool)
+	row, err := rc.buildChildHighRow(ctx, source, s, j, st.hBuf[slot], workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2548,9 +3242,9 @@ func (rc *rollingComp[T]) ensureChildH53(ctx context.Context, source *inputSourc
 }
 
 // ensureChildE53 推进低级5/3滚动窗偶输出行E(i)
-// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 偶行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildE53(ctx context.Context, source *inputSource, s, i int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildE53(ctx context.Context, source *inputSource, s, i int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := i & 1
 	if st.eIdx[slot] == i {
@@ -2558,15 +3252,15 @@ func (rc *rollingComp[T]) ensureChildE53(ctx context.Context, source *inputSourc
 	}
 	hA := max(0, min(st.highCount-1, i-1+st.evenY))
 	hB := max(0, min(st.highCount-1, i+st.evenY))
-	rHA, err := rc.ensureChildH53(ctx, source, s, hA, budget, workers, pool)
+	rHA, err := rc.ensureChildH53(ctx, source, s, hA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rHB, err := rc.ensureChildH53(ctx, source, s, hB, budget, workers, pool)
+	rHB, err := rc.ensureChildH53(ctx, source, s, hB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	dst, err := rc.buildChildLowRow(ctx, source, s, i, st.eBuf[slot], budget, workers, pool)
+	dst, err := rc.buildChildLowRow(ctx, source, s, i, st.eBuf[slot], workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2576,24 +3270,24 @@ func (rc *rollingComp[T]) ensureChildE53(ctx context.Context, source *inputSourc
 }
 
 // ensureChildO53 推进低级5/3滚动窗奇输出行O(j)
-// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 奇行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildO53(ctx context.Context, source *inputSource, s, j int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildO53(ctx context.Context, source *inputSource, s, j int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	if st.oIdx == j {
 		return st.oBuf, nil
 	}
 	eA := max(0, min(st.lowCount-1, j-st.evenY))
 	eB := max(0, min(st.lowCount-1, j+1-st.evenY))
-	rEA, err := rc.ensureChildE53(ctx, source, s, eA, budget, workers, pool)
+	rEA, err := rc.ensureChildE53(ctx, source, s, eA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rEB, err := rc.ensureChildE53(ctx, source, s, eB, budget, workers, pool)
+	rEB, err := rc.ensureChildE53(ctx, source, s, eB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rH, err := rc.ensureChildH53(ctx, source, s, j, budget, workers, pool)
+	rH, err := rc.ensureChildH53(ctx, source, s, j, workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2603,15 +3297,15 @@ func (rc *rollingComp[T]) ensureChildO53(ctx context.Context, source *inputSourc
 }
 
 // ensureChildO0_97 推进低级9/7滚动窗缩放高频行O0(j)
-// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 高频行号, workers 并发上限, pool 持久化工作池
 // 返回: []T 行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildO0_97(ctx context.Context, source *inputSource, s, j int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildO0_97(ctx context.Context, source *inputSource, s, j int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := j & 1
 	if st.o0Idx[slot] == j {
 		return st.o0Buf[slot], nil
 	}
-	row, err := rc.buildChildHighRow(ctx, source, s, j, st.o0Buf[slot], budget, workers, pool)
+	row, err := rc.buildChildHighRow(ctx, source, s, j, st.o0Buf[slot], workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2621,9 +3315,9 @@ func (rc *rollingComp[T]) ensureChildO0_97(ctx context.Context, source *inputSou
 }
 
 // ensureChildE1_97 推进低级9/7滚动窗第一阶段偶行E1(i)
-// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildE1_97(ctx context.Context, source *inputSource, s, i int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildE1_97(ctx context.Context, source *inputSource, s, i int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := i & 1
 	if st.e1Idx[slot] == i {
@@ -2631,15 +3325,15 @@ func (rc *rollingComp[T]) ensureChildE1_97(ctx context.Context, source *inputSou
 	}
 	hA := max(0, min(st.highCount-1, i-1+st.evenY))
 	hB := max(0, min(st.highCount-1, i+st.evenY))
-	rHA, err := rc.ensureChildO0_97(ctx, source, s, hA, budget, workers, pool)
+	rHA, err := rc.ensureChildO0_97(ctx, source, s, hA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rHB, err := rc.ensureChildO0_97(ctx, source, s, hB, budget, workers, pool)
+	rHB, err := rc.ensureChildO0_97(ctx, source, s, hB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	dst, err := rc.buildChildLowRow(ctx, source, s, i, st.e1Buf[slot], budget, workers, pool)
+	dst, err := rc.buildChildLowRow(ctx, source, s, i, st.e1Buf[slot], workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2650,9 +3344,9 @@ func (rc *rollingComp[T]) ensureChildE1_97(ctx context.Context, source *inputSou
 }
 
 // ensureChildO1_97 推进低级9/7滚动窗第二阶段奇行O1(j)
-// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildO1_97(ctx context.Context, source *inputSource, s, j int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildO1_97(ctx context.Context, source *inputSource, s, j int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := j & 1
 	if st.o1Idx[slot] == j {
@@ -2660,15 +3354,15 @@ func (rc *rollingComp[T]) ensureChildO1_97(ctx context.Context, source *inputSou
 	}
 	eA := max(0, min(st.lowCount-1, j-st.evenY))
 	eB := max(0, min(st.lowCount-1, j+1-st.evenY))
-	rEA, err := rc.ensureChildE1_97(ctx, source, s, eA, budget, workers, pool)
+	rEA, err := rc.ensureChildE1_97(ctx, source, s, eA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rEB, err := rc.ensureChildE1_97(ctx, source, s, eB, budget, workers, pool)
+	rEB, err := rc.ensureChildE1_97(ctx, source, s, eB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rO0, err := rc.ensureChildO0_97(ctx, source, s, j, budget, workers, pool)
+	rO0, err := rc.ensureChildO0_97(ctx, source, s, j, workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2678,9 +3372,9 @@ func (rc *rollingComp[T]) ensureChildO1_97(ctx context.Context, source *inputSou
 }
 
 // ensureChildE2_97 推进低级9/7滚动窗最终偶输出行E2(i)
-// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, i 偶行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildE2_97(ctx context.Context, source *inputSource, s, i int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildE2_97(ctx context.Context, source *inputSource, s, i int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	slot := i & 1
 	if st.e2Idx[slot] == i {
@@ -2688,15 +3382,15 @@ func (rc *rollingComp[T]) ensureChildE2_97(ctx context.Context, source *inputSou
 	}
 	hA := max(0, min(st.highCount-1, i-1+st.evenY))
 	hB := max(0, min(st.highCount-1, i+st.evenY))
-	rHA, err := rc.ensureChildO1_97(ctx, source, s, hA, budget, workers, pool)
+	rHA, err := rc.ensureChildO1_97(ctx, source, s, hA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rHB, err := rc.ensureChildO1_97(ctx, source, s, hB, budget, workers, pool)
+	rHB, err := rc.ensureChildO1_97(ctx, source, s, hB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rE1, err := rc.ensureChildE1_97(ctx, source, s, i, budget, workers, pool)
+	rE1, err := rc.ensureChildE1_97(ctx, source, s, i, workers, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -2706,24 +3400,24 @@ func (rc *rollingComp[T]) ensureChildE2_97(ctx context.Context, source *inputSou
 }
 
 // ensureChildO2_97 推进低级9/7滚动窗最终奇输出行O2(j)
-// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, budget 可用解码内存, workers 并发上限, pool 持久化工作池
+// 入参: ctx Context, source 输入源, s 分解级索引, j 奇行索引, workers 并发上限, pool 持久化工作池
 // 返回: []T 行切片, error 错误信息
-func (rc *rollingComp[T]) ensureChildO2_97(ctx context.Context, source *inputSource, s, j int, budget uint64, workers int, pool *waveletPool) ([]T, error) {
+func (rc *rollingComp[T]) ensureChildO2_97(ctx context.Context, source *inputSource, s, j int, workers int, pool *waveletPool) ([]T, error) {
 	st := &rc.stages[s]
 	if st.o2Idx == j {
 		return st.o2Buf, nil
 	}
 	eA := max(0, min(st.lowCount-1, j-st.evenY))
 	eB := max(0, min(st.lowCount-1, j+1-st.evenY))
-	rEA, err := rc.ensureChildE2_97(ctx, source, s, eA, budget, workers, pool)
+	rEA, err := rc.ensureChildE2_97(ctx, source, s, eA, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rEB, err := rc.ensureChildE2_97(ctx, source, s, eB, budget, workers, pool)
+	rEB, err := rc.ensureChildE2_97(ctx, source, s, eB, workers, pool)
 	if err != nil {
 		return nil, err
 	}
-	rO1, err := rc.ensureChildO1_97(ctx, source, s, j, budget, workers, pool)
+	rO1, err := rc.ensureChildO1_97(ctx, source, s, j, workers, pool)
 	if err != nil {
 		return nil, err
 	}

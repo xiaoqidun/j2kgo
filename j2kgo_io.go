@@ -47,12 +47,6 @@ const (
 	packetStreamBuf     = 8192
 )
 
-// 并行解码的调度器和单个工作Goroutine预留内存，单位为字节
-const (
-	decodePoolMemory   = 1024
-	decodeWorkerMemory = 256
-)
-
 // 分桶切片池与工作缓冲池
 var (
 	int32SlicePool   = tieredSlicePool[int32]{buckets: make([]sync.Pool, pool32Buckets), maxElems: poolMax32Elems}
@@ -99,7 +93,6 @@ type contextReaderAt struct {
 type tileDecoding struct {
 	params     tileParameters
 	layouts    []componentLayout
-	memory     uint64
 	truncated  bool
 	blockCache *regionBlockCache
 }
@@ -134,7 +127,6 @@ type codestreamWriter struct {
 	tileLengths   *tileLengthEncoding
 	packetLengths *mainPacketLengthEncoding
 	packetHeaders *mainPacketHeaderEncoding
-	measureOnly   bool
 	markerBuffer  [16]byte
 }
 
@@ -158,14 +150,12 @@ type blockTask struct {
 	comp         uint16
 	precision    int
 	scale        float64
-	memory       uint64
 }
 
 // decodeWork 记录码块任务数量、待处理样本数及最大工作缓冲大小
 type decodeWork struct {
 	count     int
 	samples   uint64
-	largest   uint64
 	blockSize int
 }
 
@@ -198,15 +188,11 @@ func borrowBytesReader(br *bytes.Reader) ([]byte, bool) {
 }
 
 // newBytesInputSource 基于只读字节切片创建零拷贝输入源
-// 入参: ctx 上下文, data 输入字节切片, limits 资源限制
+// 入参: ctx 上下文, data 输入字节切片
 // 返回: *inputSource 输入源, error 错误信息
-func newBytesInputSource(ctx context.Context, data []byte, limits Limits) (*inputSource, error) {
+func newBytesInputSource(ctx context.Context, data []byte) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	limits = limits.normalized()
-	if uint64(len(data)) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(len(data))}
 	}
 	view := emptyBytes
 	if len(data) > 0 {
@@ -216,9 +202,9 @@ func newBytesInputSource(ctx context.Context, data []byte, limits Limits) (*inpu
 }
 
 // newReaderAtInputSource 基于随机读取接口创建输入源，实现Bytes接口走零拷贝快路，其余仅通过ReadAt只读并发读取
-// 入参: ctx 上下文, r 随机读取输入流, size 输入字节长度, limits 资源限制
+// 入参: ctx 上下文, r 随机读取输入流, size 输入字节长度
 // 返回: *inputSource 输入源, error 错误信息
-func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limits Limits) (*inputSource, error) {
+func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -230,10 +216,6 @@ func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limi
 	}
 	if size < 0 {
 		return nil, FormatError("input extent")
-	}
-	limits = limits.normalized()
-	if uint64(size) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
 	}
 	if raw, ok := r.(interface{ Bytes() []byte }); ok {
 		b := raw.Bytes()
@@ -250,16 +232,15 @@ func newReaderAtInputSource(ctx context.Context, r io.ReaderAt, size int64, limi
 
 // newInputSource 创建输入源，不关闭调用方的输入流
 // 输入支持随机读取且能确定长度时直接使用，查询后恢复读取位置；否则缓存顺序输入
-// 入参: ctx 上下文, r 输入流, limits 资源限制
+// 入参: ctx 上下文, r 输入流
 // 返回: *inputSource 输入源, error 错误信息
-func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSource, error) {
+func newInputSource(ctx context.Context, r io.Reader) (*inputSource, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if r == nil {
 		return nil, fmt.Errorf("nil reader")
 	}
-	limits = limits.normalized()
 	if br, ok := r.(*bytes.Reader); ok {
 		if br == nil {
 			return nil, fmt.Errorf("nil reader")
@@ -268,9 +249,6 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		base := br.Size() - size
 		if base < 0 || size < 0 {
 			return nil, FormatError("input extent")
-		}
-		if uint64(size) > limits.MaxInputBytes {
-			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
 		}
 		if view, ok := borrowBytesReader(br); ok {
 			return &inputSource{data: view, size: size}, nil
@@ -283,9 +261,6 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		}
 		b := buf.Bytes()
 		size := int64(len(b))
-		if uint64(size) > limits.MaxInputBytes {
-			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(size)}
-		}
 		view := emptyBytes
 		if size > 0 {
 			view = b[:size:size]
@@ -298,7 +273,7 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 	}); ok {
 		base, err := random.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return bufferInput(ctx, r, limits)
+			return bufferInput(ctx, r)
 		}
 		end, endErr := random.Seek(0, io.SeekEnd)
 		_, restoreErr := random.Seek(base, io.SeekStart)
@@ -306,16 +281,13 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 			return nil, restoreErr
 		}
 		if endErr != nil {
-			return bufferInput(ctx, r, limits)
+			return bufferInput(ctx, r)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if base < 0 || end < base {
 			return nil, FormatError("input extent")
-		}
-		if uint64(end-base) > limits.MaxInputBytes {
-			return nil, &LimitError{Resource: "input", Limit: limits.MaxInputBytes, Required: uint64(end - base)}
 		}
 		if raw, ok := r.(interface{ Bytes() []byte }); ok {
 			b := raw.Bytes()
@@ -329,15 +301,14 @@ func newInputSource(ctx context.Context, r io.Reader, limits Limits) (*inputSour
 		}
 		return &inputSource{r: random, base: base, size: end - base}, nil
 	}
-	return bufferInput(ctx, r, limits)
+	return bufferInput(ctx, r)
 }
 
 // bufferInput 按固定块缓存顺序输入，避免扩容时复制全部已读内容
-// 入参: ctx 上下文, r 输入流, limits 资源限制
+// 入参: ctx 上下文, r 输入流
 // 返回: *inputSource 输入缓存, error 错误信息
-func bufferInput(ctx context.Context, r io.Reader, limits Limits) (*inputSource, error) {
-	source := &inputSource{chunkSize: int(min(inputChunkSize, limits.MaxInputBytes, limits.MaxMemoryBytes))}
-	budget := &layoutBudget{limit: limits.MaxMemoryBytes}
+func bufferInput(ctx context.Context, r io.Reader) (*inputSource, error) {
+	source := &inputSource{chunkSize: inputChunkSize}
 	for {
 		var first [1]byte
 		if err := readFullContext(ctx, r, first[:]); err != nil {
@@ -346,25 +317,14 @@ func bufferInput(ctx context.Context, r io.Reader, limits Limits) (*inputSource,
 			}
 			return nil, err
 		}
-		if _, err := checkTotal("input", uint64(source.size), 1, limits.MaxInputBytes); err != nil {
-			return nil, err
-		}
-		length := min(uint64(source.chunkSize), limits.MaxInputBytes-uint64(source.size))
-		if err := budget.add(length, 1); err != nil {
-			return nil, err
-		}
-		block := make([]byte, int(length))
+		block := make([]byte, inputChunkSize)
 		block[0] = first[0]
 		n, err := readIntoContext(ctx, r, block[1:])
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return nil, err
 		}
 		block = block[:n+1]
-		var allocationErr error
-		source.chunks, allocationErr = appendBudgeted(source.chunks, block, budget, 24)
-		if allocationErr != nil {
-			return nil, allocationErr
-		}
+		source.chunks = append(source.chunks, block)
 		source.size += int64(len(block))
 		if err != nil {
 			return source, nil
@@ -732,48 +692,28 @@ func resolveWorkers(requested int) int {
 	return min(maximum, requested)
 }
 
-// packetBlockMemory 估算码块解码所需内存，包含码字和工作缓冲
-// 入参: source 输入源, block 码块, limit 内存上限
-// 返回: uint64 所需内存, error 错误信息
-func packetBlockMemory(source *inputSource, block *packetBlock, limit uint64) (uint64, error) {
-	memory, err := checkedProduct("code-block memory", uint64(block.bounds.Dx()*block.bounds.Dy()), 11, limit)
-	if err != nil {
-		return 0, err
-	}
-	memory, err = checkTotal("code-block memory", memory, 512, limit)
-	if err != nil {
-		return 0, err
-	}
+// validatePacketBlockExtents 校验码块所有码字片段是否位于输入范围内
+// 入参: source 输入源, block 码块
+// 返回: error 错误信息
+func validatePacketBlockExtents(source *inputSource, block *packetBlock) error {
 	for _, segment := range block.segments {
 		if segment.retained == 0 {
 			break
 		}
-		memory, err = checkTotal("codeword memory", memory, 32, limit)
-		if err != nil {
-			return 0, err
-		}
 		for _, part := range segment.parts {
 			if part.offset < 0 || part.length < 0 || part.offset > source.size || part.length > source.size-part.offset {
-				return 0, FormatError("codeword input extent")
-			}
-			memory, err = checkTotal("codeword memory", memory, uint64(part.length), limit)
-			if err != nil {
-				return 0, err
+				return FormatError("codeword input extent")
 			}
 		}
 	}
-	return memory, nil
+	return nil
 }
 
-// decodePacketBlockWithScratch 在独立任务预算内复用工作缓冲读取并解码码块
-// 入参: ctx 上下文, source 输入源, block 码块, band 子带方向, coding 编码方式, roi ROI移位量, precision 量化幅度位数, memory 任务内存预算, scratch 工作复用缓冲, reuseBlock 是否复用码块缓冲
+// decodePacketBlockWithScratch 复用工作缓冲读取并解码单个码块
+// 入参: ctx 上下文, source 输入源, block 码块, band 子带方向, coding 编码方式, roi ROI移位量, precision 量化幅度位数, scratch 工作复用缓冲, reuseBlock 是否复用码块缓冲
 // 返回: *codeBlock 解码系数, error 错误信息
-func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, block *packetBlock, band bandOrientation, coding CodeBlockStyle, roi uint8, precision int, memory uint64, scratch *blockScratch, reuseBlock bool) (*codeBlock, error) {
-	work := uint64(block.bounds.Dx()*block.bounds.Dy())*11 + 512
-	if work >= memory {
-		return nil, &LimitError{Resource: "code-block memory", Limit: memory, Required: work + 1}
-	}
-	encoded, cwBuf, segBuf, err := loadPacketBlockInto(ctx, source, block, Limits{MaxMemoryBytes: memory - work}, scratch.codewordBuf, scratch.segmentsBuf)
+func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, block *packetBlock, band bandOrientation, coding CodeBlockStyle, roi uint8, precision int, scratch *blockScratch, reuseBlock bool) (*codeBlock, error) {
+	encoded, cwBuf, segBuf, err := loadPacketBlockInto(ctx, source, block, scratch.codewordBuf, scratch.segmentsBuf)
 	scratch.codewordBuf = cwBuf
 	scratch.segmentsBuf = segBuf
 	if err != nil {
@@ -783,11 +723,7 @@ func decodePacketBlockWithScratch(ctx context.Context, source *inputSource, bloc
 	if reuseBlock {
 		buffer = scratch.block
 	}
-	decoded, err := decodeCodeBlockBuffer(ctx, encoded, roi, precision, block.bounds.Dx(), block.bounds.Dy(), band, coding, Limits{MaxMemoryBytes: work}, buffer)
-	if err != nil {
-		return nil, err
-	}
-	return decoded, nil
+	return decodeCodeBlockBuffer(ctx, encoded, roi, precision, block.bounds.Dx(), block.bounds.Dy(), band, coding, buffer)
 }
 
 // Write 捕获bytes.Reader.WriteTo单次直出的只读切片
@@ -809,7 +745,7 @@ func (r contextReaderAt) ReadAt(data []byte, offset int64) (int, error) {
 }
 
 // DecodeBlocks 按瓦片顺序解码图块，各瓦片内按行遍历
-// 回调依次执行，返回的图块互相独立；后续解码失败不影响已返回的图块，其内存不计入后续解码预算
+// 回调依次执行，返回的图块互相独立；后续解码失败不影响已返回的图块
 // 入参: ctx 上下文, size 降低分辨率后的最大块尺寸，以参考网格点计，零值使用256×256, visit 图块回调，返回错误时停止解码
 // 返回: error 错误信息
 func (d *Decoder) DecodeBlocks(ctx context.Context, size image.Point, visit func(*Raster) error) error {
@@ -834,16 +770,6 @@ func (d *Decoder) DecodeBlocks(ctx context.Context, size image.Point, visit func
 		}
 	}
 	return nil
-}
-
-// memory 计算输入缓存及切片描述信息占用的内存
-// 返回: uint64 内存字节数
-func (s *inputSource) memory() uint64 {
-	used := uint64(cap(s.chunks)) * 24
-	for _, chunk := range s.chunks {
-		used += uint64(cap(chunk))
-	}
-	return used
 }
 
 // reader 返回绑定单次操作上下文的顺序读取器
@@ -928,16 +854,7 @@ func (s *inputSource) readAt(ctx context.Context, data []byte, offset int64) (in
 	return n, nil
 }
 
-// totalMemory 返回瓦片包索引与低频码块缓存的总内存占用
-// 返回: uint64 总字节数
-func (t *tileDecoding) totalMemory() uint64 {
-	if t == nil {
-		return 0
-	}
-	return t.memory + t.blockCache.memory()
-}
-
-// decodeTileBlocks 逐块重建单个瓦片，回调执行期间保留索引的内存占用
+// decodeTileBlocks 逐块重建单个瓦片
 // 入参: ctx 上下文, index 瓦片索引, size 最大图块尺寸, visit 图块回调
 // 返回: error 解码、回调或取消错误
 func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Point, visit func(*Raster) error) error {
@@ -945,27 +862,12 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 	if bounds.Empty() {
 		return nil
 	}
-	limits, err := d.decodeLimits(d.options.Limits)
-	if err != nil {
-		return err
-	}
-	tile, err := d.prepareTile(ctx, index, bounds, limits)
+	tile, err := d.prepareTile(ctx, index, bounds)
 	if err != nil {
 		return fmt.Errorf("tile %d: %w", index, err)
 	}
-	if tile.memory >= limits.MaxMemoryBytes {
-		return &LimitError{Resource: "tile memory", Limit: limits.MaxMemoryBytes, Required: tile.memory + 1}
-	}
-	if rem := limits.MaxMemoryBytes - tile.memory; rem > 32768 {
-		tile.blockCache = newRegionBlockCache(min(uint64(4<<20), rem/8))
-	}
-	d.stateMu.Lock()
-	d.inFlightMem += tile.memory
-	d.stateMu.Unlock()
+	tile.blockCache = newRegionBlockCache(4 << 20)
 	defer func() {
-		d.stateMu.Lock()
-		d.inFlightMem -= tile.memory
-		d.stateMu.Unlock()
 		if tile.blockCache != nil {
 			tile.blockCache.clear()
 			tile.blockCache = nil
@@ -975,11 +877,7 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 		bottom := y + min(size.Y, bounds.Max.Y-y)
 		for x := bounds.Min.X; x < bounds.Max.X; {
 			right := x + min(size.X, bounds.Max.X-x)
-			available, err := d.decodeLimits(d.options.Limits)
-			if err != nil {
-				return err
-			}
-			block, err := d.decodeBlock(ctx, index, tile, image.Rect(x, y, right, bottom), available)
+			block, err := d.decodeBlock(ctx, index, tile, image.Rect(x, y, right, bottom))
 			if err != nil {
 				return fmt.Errorf("tile %d block (%d,%d): %w", index, x, y, err)
 			}
@@ -1001,43 +899,26 @@ func (d *Decoder) decodeTileBlocks(ctx context.Context, index int, size image.Po
 	return nil
 }
 
-// decodeBlock 在剩余资源限制内重建图块及显示所需的相邻样本
-// 入参: ctx 上下文, index 瓦片索引, tile 瓦片解码状态, bounds 图块边界, limits 剩余资源限制
+// decodeBlock 重建图块及显示所需的相邻样本
+// 入参: ctx 上下文, index 瓦片索引, tile 瓦片解码状态, bounds 图块边界
 // 返回: *Raster 图块, error 错误信息
-func (d *Decoder) decodeBlock(ctx context.Context, index int, tile *tileDecoding, bounds image.Rectangle, limits Limits) (*Raster, error) {
+func (d *Decoder) decodeBlock(ctx context.Context, index int, tile *tileDecoding, bounds image.Rectangle) (*Raster, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	info := d.info
 	info.Bounds = bounds
 	info = reduceResolution(info, d.options.Reduce)
-	result, err := newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce, limits)
+	result, err := newRasterExtent(ctx, info, reduceBounds(d.info.Bounds, d.options.Reduce), d.options.Reduce)
 	if err != nil {
 		return nil, err
 	}
-	live := rasterMetadataSize(info)
-	for _, c := range result.components {
-		live += uint64(len(c.data))
-	}
-	if live >= limits.MaxMemoryBytes {
-		return nil, &LimitError{Resource: "block memory", Limit: limits.MaxMemoryBytes, Required: live + 1}
-	}
-	limits.MaxMemoryBytes -= live
-	if tile.blockCache != nil {
-		cacheLimit := min(uint64(4<<20), limits.MaxMemoryBytes/8)
-		tile.blockCache.setLimit(cacheLimit)
-		if cm := tile.blockCache.memory(); cm < limits.MaxMemoryBytes {
-			limits.MaxMemoryBytes -= cm
-		} else {
-			tile.blockCache.setLimit(0)
-		}
-	}
 	pool := d.borrowWaveletPool(d.options.Workers)
 	defer d.returnWaveletPool(pool)
-	if err := d.reconstructTileWorkersReduce(ctx, tile, result, d.options.Reduce, limits, d.options.Workers, pool); err != nil {
+	if err := d.reconstructTileWorkersReduce(ctx, tile, result, d.options.Reduce, d.options.Workers, pool); err != nil {
 		return nil, err
 	}
-	if err := d.decodeSupportingTiles(ctx, result, d.options.Reduce, limits, index, pool); err != nil {
+	if err := d.decodeSupportingTiles(ctx, result, d.options.Reduce, index, pool); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -1492,7 +1373,7 @@ func (w *codestreamWriter) shortMarker(code uint16, data []byte) error {
 // 返回: error 错误信息
 func (w *codestreamWriter) header(plan encodingPlan) error {
 	if plan.format == FormatJP2 {
-		if err := w.jp2Header(plan.info, plan.limits, plan.metadata); err != nil {
+		if err := w.jp2Header(plan.info, plan.metadata); err != nil {
 			return err
 		}
 	}
@@ -1511,7 +1392,7 @@ func (w *codestreamWriter) header(plan encodingPlan) error {
 	if err := w.marker(markerSIZ, siz); err != nil {
 		return err
 	}
-	if err := w.registration(info, plan.limits); err != nil {
+	if err := w.registration(info); err != nil {
 		return err
 	}
 	return w.codingHeader(plan)
@@ -1573,12 +1454,9 @@ func (w *codestreamWriter) codingHeader(plan encodingPlan) error {
 }
 
 // jp2Header 写入JP2文件头，将码流框长度设为零，表示延伸至文件末尾
-// 入参: info 图像信息, limits 资源限制, metadata 显式指定的元数据
+// 入参: info 图像信息, metadata 显式指定的元数据
 // 返回: error 错误信息
-func (w *codestreamWriter) jp2Header(info Info, limits Limits, metadata []MetadataBox) error {
-	if metadata := rasterMetadataSize(info); metadata > min(limits.MaxMemoryBytes/4, (uint64(^uint32(0))-1024)/4) {
-		return &LimitError{Resource: "JP2 header memory", Limit: limits.MaxMemoryBytes / 4, Required: metadata}
-	}
+func (w *codestreamWriter) jp2Header(info Info, metadata []MetadataBox) error {
 	bpc := encodedPrecision(info.Components[0])
 	for _, c := range info.Components {
 		if encodedPrecision(c) != bpc {
@@ -1688,71 +1566,51 @@ func (p *tieredSlicePool[T]) release(s []T) {
 	p.buckets[idx].Put(box)
 }
 
-// add 汇总待解码码块并提前检查输入范围及任务预算
-// 入参: source 输入源, block 码块, memory 可用内存
-// 返回: uint64 该码块所需内存, error 错误信息
-func (w *decodeWork) add(source *inputSource, block *packetBlock, memory uint64) (uint64, error) {
-	need, err := packetBlockMemory(source, block, memory)
-	if err != nil {
-		return 0, err
+// add 汇总待解码码块并提前检查输入范围
+// 入参: source 输入源, block 码块
+// 返回: error 错误信息
+func (w *decodeWork) add(source *inputSource, block *packetBlock) error {
+	if err := validatePacketBlockExtents(source, block); err != nil {
+		return err
 	}
 	n := block.bounds.Dx() * block.bounds.Dy()
 	w.count++
 	w.samples = min(16384, w.samples+uint64(n))
-	w.largest = max(w.largest, need)
 	w.blockSize = max(w.blockSize, n)
-	return need, nil
+	return nil
 }
 
-// addEncode 汇总待编码码块的样本规模与基础内存需求
-// 入参: samples 码块样本数, memory 可用内存
-// 返回: uint64 该码块所需内存, error 错误信息
-func (w *decodeWork) addEncode(samples int, memory uint64) (uint64, error) {
-	need, err := checkedProduct("code-block memory", uint64(samples), 11, memory)
-	if err != nil {
-		return 0, err
-	}
-	need, err = checkTotal("code-block memory", need, 512, memory)
-	if err != nil {
-		return 0, err
-	}
+// addEncode 汇总待编码码块的样本规模
+// 入参: samples 码块样本数
+func (w *decodeWork) addEncode(samples int) {
 	w.count++
 	w.samples = min(16384, w.samples+uint64(samples))
-	w.largest = max(w.largest, need)
 	w.blockSize = max(w.blockSize, samples)
-	return need, nil
 }
 
-// workers 根据计算量、GOMAXPROCS和可用内存确定并发上限，保证无锁并发总内存不超预算
-// 入参: requested 请求并发上限，零值自动选择, memory 可用内存
+// workers 根据计算量与GOMAXPROCS确定并发上限
+// 入参: requested 请求并发上限，零值自动选择
 // 返回: int 实际并发上限
-func (w decodeWork) workers(requested int, memory uint64) int {
-	if requested == 1 || w.count < 2 || w.samples < 16384 || memory <= w.largest || memory-w.largest <= decodePoolMemory {
+func (w decodeWork) workers(requested int) int {
+	if requested == 1 || w.count < 2 || w.samples < 16384 {
 		return 1
 	}
-	maximum := resolveWorkers(requested)
-	limitByTask := (memory - decodePoolMemory) / (w.largest + decodeWorkerMemory)
-	return max(1, min(maximum, w.count, int(min(uint64(maximum), limitByTask))))
+	return max(1, min(resolveWorkers(requested), w.count))
 }
 
 // runTasksWithPool 优先复用持久化工作池及其专属缓冲执行平坦索引码块任务，消除重复创建Goroutine
-// 入参: ctx Context, pool 持久化工作池，可为nil, workers 并发上限, memory 可用内存, run 按索引执行任务的函数
+// 入参: ctx Context, pool 持久化工作池，可为nil, workers 并发上限, run 按索引执行任务的函数
 // 返回: error 取消或任务执行错误
-func (w decodeWork) runTasksWithPool(ctx context.Context, pool *waveletPool, workers int, memory uint64, run func(context.Context, int, *blockScratch, bool) error) error {
+func (w decodeWork) runTasksWithPool(ctx context.Context, pool *waveletPool, workers int, run func(context.Context, int, *blockScratch, bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if w.count == 0 {
 		return nil
 	}
-	workers = w.workers(workers, memory)
-	available := memory
-	if workers > 1 {
-		available -= decodePoolMemory + uint64(workers)*decodeWorkerMemory
-	}
+	workers = w.workers(workers)
 	blockSize := 0
-	perWorker := available / uint64(workers)
-	if w.blockSize > 0 && w.blockSize <= 4096 && perWorker >= w.largest && uint64(w.blockSize)*11 <= perWorker-w.largest {
+	if w.blockSize > 0 && w.blockSize <= 4096 {
 		blockSize = w.blockSize
 	}
 	reuseBlock := blockSize > 0
@@ -1775,25 +1633,7 @@ func (w decodeWork) runTasksWithPool(ctx context.Context, pool *waveletPool, wor
 		return ctx.Err()
 	}
 	if pool != nil && pool.capacity() >= 2 {
-		count := w.count
-		var next atomic.Int64
-		return pool.dispatchWorkers(ctx, min(workers, pool.capacity()), func(wctx context.Context, id int) error {
-			scratch := pool.scratchFor(id, blockSize)
-			for {
-				idx := int(next.Add(1) - 1)
-				if idx >= count {
-					return nil
-				}
-				if err := wctx.Err(); err != nil {
-					next.Add(int64(count))
-					return err
-				}
-				if err := run(wctx, idx, scratch, reuseBlock); err != nil {
-					next.Add(int64(count))
-					return err
-				}
-			}
-		})
+		return pool.dispatchTasks(ctx, min(workers, pool.capacity()), w.count, blockSize, reuseBlock, run)
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()

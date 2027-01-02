@@ -61,7 +61,6 @@ type packetBlock struct {
 	encodeIndex    int32
 	segments       []packetSegment
 	inlineSeg      [1]packetSegment
-	budget         *layoutBudget
 	discard        bool
 }
 
@@ -185,11 +184,10 @@ type packetStreamCursor struct {
 	precincts  []precinctLayout
 }
 
-// tileCache 保存区域读取的瓦片索引及建立索引时的预算
+// tileCache 保存区域读取的瓦片索引
 type tileCache struct {
-	index  int
-	budget uint64
-	tile   *tileDecoding
+	index int
+	tile  *tileDecoding
 }
 
 // readPacketHeader 解析数据包头并原地追加到复用贡献切片，码字仍留在输入源中
@@ -267,28 +265,18 @@ func readBlockPlanes(r *packetBits, band *packetBand, index int) error {
 
 // appendBlockSegment 为码块追加空白编码段，首段优先使用内联槽位，扩容时修正内联区间引用
 // 入参: block 码块
-// 返回: error 内存预算错误
-func appendBlockSegment(block *packetBlock) error {
+func appendBlockSegment(block *packetBlock) {
 	if len(block.segments) == 0 {
 		block.inlineSeg[0] = packetSegment{}
 		block.segments = block.inlineSeg[:1]
-		return nil
+		return
 	}
 	if len(block.segments) < cap(block.segments) {
 		block.segments = append(block.segments, packetSegment{})
-		return nil
+		return
 	}
 	old := block.segments
-	isInline := &old[0] == &block.inlineSeg[0]
 	newCap := max(len(old)+1, cap(old)*2)
-	if block.budget != nil {
-		if err := block.budget.add(uint64(newCap), 48); err != nil {
-			newCap = len(old) + 1
-			if err := block.budget.add(uint64(newCap), 48); err != nil {
-				return err
-			}
-		}
-	}
 	next := make([]packetSegment, len(old)+1, newCap)
 	copy(next, old)
 	for i := range old {
@@ -296,69 +284,42 @@ func appendBlockSegment(block *packetBlock) error {
 			next[i].parts = next[i].inlinePart[:1]
 		}
 	}
-	if !isInline && block.budget != nil {
-		block.budget.used -= uint64(cap(old)) * 48
-	}
 	block.segments = next
-	return nil
 }
 
 // appendSegmentPart 向编码段追加码字区间，相邻区间原地合并，首项内联，多段走瓦片Arena
-// 入参: segment 编码段, span 码字区间, budget 内存预算, arena 瓦片连续区间分配器
-// 返回: error 内存预算错误
-func appendSegmentPart(segment *packetSegment, span inputRange, budget *layoutBudget, arena *packetPartArena) error {
+// 入参: segment 编码段, span 码字区间, arena 瓦片连续区间分配器
+func appendSegmentPart(segment *packetSegment, span inputRange, arena *packetPartArena) {
 	if n := len(segment.parts); n > 0 {
 		prev := &segment.parts[n-1]
 		if prev.offset+prev.length == span.offset {
 			prev.length += span.length
-			return nil
+			return
 		}
 	}
 	if len(segment.parts) == 0 {
 		segment.inlinePart[0] = span
 		segment.parts = segment.inlinePart[:1]
-		return nil
+		return
 	}
 	if len(segment.parts) < cap(segment.parts) {
 		segment.parts = append(segment.parts, span)
-		return nil
+		return
 	}
 	old := segment.parts
-	isInline := &old[0] == &segment.inlinePart[0]
-	if isInline && arena != nil {
+	if &old[0] == &segment.inlinePart[0] && arena != nil {
 		slotCap := max(2, arena.initialCap)
-		buf, err := arena.alloc(slotCap, budget)
-		if err != nil {
-			if slotCap > 2 {
-				slotCap = 2
-				buf, err = arena.alloc(2, budget)
-			}
-			if err != nil {
-				return err
-			}
-		}
+		buf := arena.alloc(slotCap)
 		buf[0] = segment.inlinePart[0]
 		buf[1] = span
 		segment.parts = buf[:2:slotCap]
-		return nil
+		return
 	}
 	newCap := max(len(old)+1, cap(old)*2)
-	if budget != nil {
-		if err := budget.add(uint64(newCap), 16); err != nil {
-			newCap = len(old) + 1
-			if err := budget.add(uint64(newCap), 16); err != nil {
-				return err
-			}
-		}
-	}
 	next := make([]inputRange, len(old)+1, newCap)
 	copy(next, old)
 	next[len(old)] = span
-	if !isInline && budget != nil && (arena == nil || cap(old) > max(2, arena.initialCap)) {
-		budget.used -= uint64(cap(old)) * 16
-	}
 	segment.parts = next
-	return nil
 }
 
 // readBlockContribution 读取码块新增的编码遍数及各编码段的数据长度，原地追加到复用贡献切片
@@ -386,9 +347,7 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 		}
 		capacity := blockSegmentPasses(first, total, style)
 		if len(block.segments) == 0 || used == capacity {
-			if err := appendBlockSegment(block); err != nil {
-				return dst, err
-			}
+			appendBlockSegment(block)
 			used = 0
 			capacity = blockSegmentPasses(int(block.passes), total, style)
 		}
@@ -401,10 +360,7 @@ func readBlockContribution(ctx context.Context, r *packetBits, block *packetBloc
 		block.segments[segment].passes += int32(added)
 		block.passes += int32(added)
 		count -= added
-		dst, err = appendBudgeted(dst, packetContribution{block: block, segment: segment, passes: added, length: length}, block.budget, 24)
-		if err != nil {
-			return dst, err
-		}
+		dst = append(dst, packetContribution{block: block, segment: segment, passes: added, length: length})
 	}
 	return dst, nil
 }
@@ -422,7 +378,7 @@ func readCodewordLength(ctx context.Context, r *packetBits, width int) (uint64, 
 			return 0, err
 		}
 		if value != 0 {
-			return 0, &LimitError{Resource: "codeword length", Limit: math.MaxInt64, Required: math.MaxUint64}
+			return 0, FormatError("codeword length overflow")
 		}
 		width--
 	}
@@ -451,9 +407,7 @@ func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, t
 				segment := &part.block.segments[part.segment]
 				segment.retained = segment.passes
 				if part.length > 0 {
-					if err := appendSegmentPart(segment, inputRange{offset: offset, length: int64(part.length)}, part.block.budget, arena); err != nil {
-						return 0, false, err
-					}
+					appendSegmentPart(segment, inputRange{offset: offset, length: int64(part.length)}, arena)
 				}
 			}
 		}
@@ -463,22 +417,19 @@ func locatePacketPrefix(parts []packetContribution, offset, end int64, retain, t
 }
 
 // loadPacketBlockInto 合并相邻码字读取并复用工作缓冲，底层连续内存单段直接零拷贝引用
-// 入参: ctx 上下文, source 输入源, block 码块, limits 资源限制, codewordBuf 复用码字缓冲, segmentsBuf 复用编码段缓冲
+// 入参: ctx 上下文, source 输入源, block 码块, codewordBuf 复用码字缓冲, segmentsBuf 复用编码段缓冲
 // 返回: encodedBlock 已编码的码块, []byte 更新后的码字缓冲, []blockSegment 更新后的编码段缓冲, error 错误信息
-func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packetBlock, limits Limits, codewordBuf []byte, segmentsBuf []blockSegment) (encodedBlock, []byte, []blockSegment, error) {
+func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packetBlock, codewordBuf []byte, segmentsBuf []blockSegment) (encodedBlock, []byte, []blockSegment, error) {
 	if err := ctx.Err(); err != nil {
 		return encodedBlock{}, codewordBuf, segmentsBuf, err
 	}
-	limits = limits.normalized()
 	count := 0
 	for count < len(block.segments) && block.segments[count].retained > 0 {
 		count++
 	}
-	memory, err := checkedProduct("codeword memory", uint64(count), 32, limits.MaxMemoryBytes)
-	if err != nil {
-		return encodedBlock{}, codewordBuf, segmentsBuf, err
-	}
+	maxInt := uint64(^uint(0) >> 1)
 	var length uint64
+	var err error
 	for _, segment := range block.segments[:count] {
 		for i, part := range segment.parts {
 			if i&1023 == 1023 {
@@ -489,11 +440,7 @@ func loadPacketBlockInto(ctx context.Context, source *inputSource, block *packet
 			if part.offset < 0 || part.length < 0 || part.offset > source.size || part.length > source.size-part.offset {
 				return encodedBlock{}, codewordBuf, segmentsBuf, FormatError("codeword input extent")
 			}
-			length, err = checkTotal("codeword memory", length, uint64(part.length), min(limits.MaxMemoryBytes, uint64(^uint(0)>>1)))
-			if err != nil {
-				return encodedBlock{}, codewordBuf, segmentsBuf, err
-			}
-			memory, err = checkTotal("codeword memory", memory, uint64(part.length), limits.MaxMemoryBytes)
+			length, err = checkedAdd(length, uint64(part.length), maxInt)
 			if err != nil {
 				return encodedBlock{}, codewordBuf, segmentsBuf, err
 			}
@@ -586,21 +533,22 @@ func initTagTree(tree *tagTree, nodes []tagNode, width, height int) {
 	}
 }
 
-// tagTreeNodeCount 按各层实际尺寸计算节点数并检查预算
-// 入参: width 叶层宽度, height 叶层高度, limit 节点上限
+// tagTreeNodeCount 按各层实际尺寸计算节点数
+// 入参: width 叶层宽度, height 叶层高度
 // 返回: int 节点数, error 错误信息
-func tagTreeNodeCount(width, height int, limit uint64) (int, error) {
+func tagTreeNodeCount(width, height int) (int, error) {
 	if width < 1 || height < 1 {
 		return 0, FormatError("tag tree dimensions")
 	}
+	maxInt := uint64(^uint(0) >> 1)
 	w, h := width, height
 	var total uint64
 	for {
-		n, err := checkedProduct("tag tree nodes", uint64(w), uint64(h), min(uint64(^uint(0)>>1), limit))
+		n, err := checkedMul(uint64(w), uint64(h), maxInt)
 		if err != nil {
 			return 0, err
 		}
-		total, err = checkTotal("tag tree nodes", total, n, min(uint64(^uint(0)>>1), limit))
+		total, err = checkedAdd(total, n, maxInt)
 		if err != nil {
 			return 0, err
 		}
@@ -670,49 +618,37 @@ func checkPacketLengths(ctx context.Context, source *inputSource, main, tile *pa
 	return ctx.Err()
 }
 
-// zeroPacketPrefix 解析连续的零包体数据包，不保留对包头状态和内存预算的修改
-// 入参: ctx 上下文, headers 当前集中包头, future 后续分段, layouts 分量分区, params 瓦片参数, limits 资源限制, budget 内存预算, limit 最多预读的数据包数
+// zeroPacketPrefix 解析连续的零包体数据包，不保留对包头状态的修改
+// 入参: ctx 上下文, headers 当前集中包头, future 后续分段, layouts 分量分区, params 瓦片参数, limit 最多预读的数据包数
 // 返回: int64 零包体数据包数, error 读取或解析错误
-func zeroPacketPrefix(ctx context.Context, headers packedHeaders, future []*tilePart, layouts []componentLayout, params tileParameters, limits Limits, budget *layoutBudget, limit int64) (int64, error) {
-	used := budget.used
+func zeroPacketPrefix(ctx context.Context, headers packedHeaders, future []*tilePart, layouts []componentLayout, params tileParameters, limit int64) (int64, error) {
 	var states map[*precinctLayout]packetProbeState
 	defer func() {
 		for area, state := range states {
 			area.bands, area.nextLayer = state.bands, state.layer
 		}
-		budget.used = used
 	}()
-	if err := budget.add(uint64(len(headers.ranges)), 16); err != nil {
-		return 0, err
-	}
 	headers.ranges = slices.Clone(headers.ranges)
 	for _, part := range future {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		ranges, err := orderedPacked(part.packed, budget)
+		ranges, err := orderedPacked(part.packed)
 		if err != nil {
 			return 0, err
 		}
-		err = headers.append(ranges, budget)
-		budget.used -= uint64(len(ranges)) * 16
-		if err != nil {
-			return 0, err
-		}
+		headers.append(ranges)
 	}
 	count := int64(0)
 	var parts []packetContribution
 	for _, volume := range params.volumes {
 		volume.layerEnd = min(volume.layerEnd, params.defaults.layers)
-		err := walkPacketVolumeBudget(ctx, layouts, volume, limits, budget, func(address packetAddress) error {
+		err := walkPacketVolume(ctx, layouts, volume, func(address packetAddress) error {
 			if count == limit || headers.remaining == 0 {
 				return errTilePartEnd
 			}
 			if _, exists := states[address.area]; !exists {
-				if err := budget.add(1, 256); err != nil {
-					return err
-				}
-				bands, err := clonePacketProbeBands(ctx, address.area.bands, budget)
+				bands, err := clonePacketProbeBands(ctx, address.area.bands)
 				if err != nil {
 					return err
 				}
@@ -761,21 +697,15 @@ func zeroPacketPrefix(ctx context.Context, headers packedHeaders, future []*tile
 }
 
 // clonePacketProbeBands 复制包头解析会修改的码块和标签树状态，码字位置仍引用原数据
-// 入参: ctx 上下文, bands 子带状态, budget 内存预算
-// 返回: []packetBand 独立包头状态, error 资源或取消错误
-func clonePacketProbeBands(ctx context.Context, bands []packetBand, budget *layoutBudget) ([]packetBand, error) {
-	if err := budget.add(uint64(len(bands)), 128); err != nil {
-		return nil, err
-	}
+// 入参: ctx 上下文, bands 子带状态
+// 返回: []packetBand 独立包头状态, error 取消错误
+func clonePacketProbeBands(ctx context.Context, bands []packetBand) ([]packetBand, error) {
 	result := slices.Clone(bands)
 	for i := range result {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		band := &result[i]
-		if err := budget.add(uint64(len(band.blocks)), 128); err != nil {
-			return nil, err
-		}
 		origBlocks := band.blocks
 		band.blocks = slices.Clone(origBlocks)
 		for b := range band.blocks {
@@ -790,9 +720,6 @@ func clonePacketProbeBands(ctx context.Context, bands []packetBand, budget *layo
 				}
 				block.segments = block.inlineSeg[:1]
 			} else if len(orig.segments) > 0 {
-				if err := budget.add(uint64(len(orig.segments)), 48); err != nil {
-					return nil, err
-				}
 				segs := slices.Clone(orig.segments)
 				for k := range segs {
 					if len(orig.segments[k].parts) == 1 && &orig.segments[k].parts[0] == &orig.segments[k].inlinePart[0] {
@@ -801,14 +728,10 @@ func clonePacketProbeBands(ctx context.Context, bands []packetBand, budget *layo
 				}
 				block.segments = segs
 			}
-			block.budget = budget
 		}
 		for _, target := range []**tagTree{&band.inclusion, &band.zeroPlanes} {
 			if *target == nil {
 				continue
-			}
-			if err := budget.add(uint64(len((*target).nodes))+1, 32); err != nil {
-				return nil, err
 			}
 			*target = &tagTree{nodes: slices.Clone((*target).nodes), leaves: (*target).leaves}
 		}
@@ -817,16 +740,13 @@ func clonePacketProbeBands(ctx context.Context, bands []packetBand, budget *layo
 }
 
 // orderedPacked 检查并按序排列集中包头标记
-// 入参: packed 标记索引与区间, budget 元数据预算
+// 入参: packed 标记索引与区间
 // 返回: []inputRange 有序区间, error 错误信息
-func orderedPacked(packed map[byte]inputRange, budget *layoutBudget) ([]inputRange, error) {
+func orderedPacked(packed map[byte]inputRange) ([]inputRange, error) {
 	for i := range len(packed) {
 		if _, ok := packed[byte(i)]; !ok {
 			return nil, FormatError("packed header marker sequence")
 		}
-	}
-	if err := budget.add(uint64(len(packed)), 16); err != nil {
-		return nil, err
 	}
 	result := make([]inputRange, len(packed))
 	for i := range result {
@@ -835,11 +755,11 @@ func orderedPacked(packed map[byte]inputRange, budget *layoutBudget) ([]inputRan
 	return result, nil
 }
 
-// walkPacketVolumeBudget 按渐进顺序访问数据包，标准五种渐进顺序优先走零排序直出迭代器
-// 入参: ctx 上下文, components 分量分区, volume 渐进范围, limits 资源限制, budget 累计预算, visit 数据包回调
+// walkPacketVolume 按渐进顺序访问数据包，标准五种渐进顺序优先走零排序直出迭代器
+// 入参: ctx 上下文, components 分量分区, volume 渐进范围, visit 数据包回调
 // 返回: error 错误信息
-func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, volume progressionVolume, limits Limits, budget *layoutBudget, visit func(packetAddress) error) error {
-	if volume.order > CPRL || volume.componentStart < 0 || volume.componentEnd > 16384 || volume.componentStart >= volume.componentEnd || volume.resolutionStart < 0 || volume.resolutionEnd > 33 || volume.resolutionStart >= volume.resolutionEnd || volume.layerEnd < 1 || volume.layerEnd > 65535 || visit == nil {
+func walkPacketVolume(ctx context.Context, components []componentLayout, volume progressionVolume, visit func(packetAddress) error) error {
+	if volume.order > CPRL || volume.componentStart < 0 || volume.componentStart >= volume.componentEnd || volume.resolutionStart < 0 || volume.resolutionEnd > 33 || volume.resolutionStart >= volume.resolutionEnd || volume.layerEnd < 1 || volume.layerEnd > 65535 || visit == nil {
 		return FormatError("progression volume")
 	}
 	volume.componentEnd = min(volume.componentEnd, len(components))
@@ -956,22 +876,16 @@ func walkPacketVolumeBudget(ctx context.Context, components []componentLayout, v
 			return walkMergedPacketCursors(ctx, cursors, volume.layerEnd, &checked, visit)
 		}
 	}
-	limits = limits.normalized()
+	maxInt := uint64(^uint(0) >> 1)
 	var count uint64
 	for c := volume.componentStart; c < volume.componentEnd; c++ {
 		for r := volume.resolutionStart; r < min(volume.resolutionEnd, len(components[c].resolutions)); r++ {
 			var err error
-			count, err = checkTotal("packet index", count, uint64(len(components[c].resolutions[r].precincts)), min(limits.MaxMemoryBytes/40, uint64(^uint(0)>>1)))
+			count, err = checkedAdd(count, uint64(len(components[c].resolutions[r].precincts)), maxInt)
 			if err != nil {
 				return err
 			}
 		}
-	}
-	if budget != nil {
-		if err := budget.add(count, 40); err != nil {
-			return err
-		}
-		defer func() { budget.used -= count * 40 }()
 	}
 	entries := make([]packetAddress, 0, int(count))
 	for c := volume.componentStart; c < volume.componentEnd; c++ {
@@ -1160,18 +1074,15 @@ func (b *cachedBlock) unref() {
 }
 
 // add 检查标记编号并保存不含编号的参数区间
-// 入参: segment 标记段, budget 索引预算
+// 入参: segment 标记段
 // 返回: error 错误信息
-func (t *packetLengthTable) add(segment markerSegment, budget *layoutBudget) error {
+func (t *packetLengthTable) add(segment markerSegment) error {
 	if len(segment.data) < 2 {
 		return FormatError("packet length marker size")
 	}
 	index := segment.data[0]
 	if _, exists := (*t)[index]; exists {
 		return FormatError("duplicate packet length marker index")
-	}
-	if err := budget.add(1, 128); err != nil {
-		return err
 	}
 	if *t == nil {
 		*t = make(packetLengthTable)
@@ -1180,20 +1091,16 @@ func (t *packetLengthTable) add(segment markerSegment, budget *layoutBudget) err
 	return nil
 }
 
-// ordered 按标记编号排列数据区间，分配前检查峰值内存
-// 入参: budget 索引预算
-// 返回: []inputRange 有序区间, error 错误信息
-func (t packetLengthTable) ordered(budget *layoutBudget) ([]inputRange, error) {
-	if err := budget.add(uint64(len(t)), 16); err != nil {
-		return nil, err
-	}
+// ordered 按标记编号排列数据区间
+// 返回: []inputRange 有序区间
+func (t packetLengthTable) ordered() []inputRange {
 	ranges := make([]inputRange, 0, len(t))
 	for index := range 256 {
 		if span, ok := t[byte(index)]; ok {
 			ranges = append(ranges, span)
 		}
 	}
-	return ranges, nil
+	return ranges
 }
 
 // advance 跳过已读完的区间，保留当前标记内的读取边界
@@ -1288,9 +1195,9 @@ func (r *packetLengthReader) next(ctx context.Context, source *inputSource) (int
 }
 
 // indexPacketLengths 校验PLM和PLT长度表，并建立可重复读取的区间索引
-// 入参: ctx 上下文, source 输入源, budget 索引预算
+// 入参: ctx 上下文, source 输入源
 // 返回: error 错误信息
-func (s *streamIndex) indexPacketLengths(ctx context.Context, source *inputSource, budget *layoutBudget) error {
+func (s *streamIndex) indexPacketLengths(ctx context.Context, source *inputSource) error {
 	present := len(s.packetLengths) != 0
 	for _, part := range s.parts {
 		present = present || len(part.lengths) != 0
@@ -1298,13 +1205,9 @@ func (s *streamIndex) indexPacketLengths(ctx context.Context, source *inputSourc
 	if !present {
 		return ctx.Err()
 	}
-	if err := budget.add(1, 512); err != nil {
-		return err
-	}
-	defer func() { budget.used -= 512 }()
 	buffer := &packetLengthBuffer{}
 	if len(s.packetLengths) != 0 {
-		if err := s.indexMainPacketLengths(ctx, source, budget, buffer); err != nil {
+		if err := s.indexMainPacketLengths(ctx, source, buffer); err != nil {
 			return err
 		}
 	}
@@ -1312,31 +1215,23 @@ func (s *streamIndex) indexPacketLengths(ctx context.Context, source *inputSourc
 		if len(part.lengths) == 0 {
 			continue
 		}
-		ranges, err := part.lengths.ordered(budget)
-		if err != nil {
-			return err
-		}
+		ranges := part.lengths.ordered()
 		for _, span := range ranges {
 			if err := validatePacketLengthRange(ctx, source, span, buffer); err != nil {
 				return err
 			}
 		}
 		part.plt = ranges
-		budget.used -= uint64(len(part.lengths)) * 128
 		part.lengths = nil
 	}
 	return ctx.Err()
 }
 
 // indexMainPacketLengths 按瓦片分段顺序拆分PLM，每组包长编码最多255字节
-// 入参: ctx 上下文, source 输入源, budget 索引预算, buffer 复用缓存
+// 入参: ctx 上下文, source 输入源, buffer 复用缓存
 // 返回: error 错误信息
-func (s *streamIndex) indexMainPacketLengths(ctx context.Context, source *inputSource, budget *layoutBudget, buffer *packetLengthBuffer) error {
-	ranges, err := s.packetLengths.ordered(budget)
-	if err != nil {
-		return err
-	}
-	defer func() { budget.used -= uint64(len(ranges)) * 16 }()
+func (s *streamIndex) indexMainPacketLengths(ctx context.Context, source *inputSource, buffer *packetLengthBuffer) error {
+	ranges := s.packetLengths.ordered()
 	r := packetLengthReader{ranges: ranges, buffer: buffer}
 	for _, part := range s.parts {
 		if err := ctx.Err(); err != nil {
@@ -1363,10 +1258,7 @@ func (s *streamIndex) indexMainPacketLengths(ctx context.Context, source *inputS
 			if err := validatePacketLengthRange(ctx, source, span, buffer); err != nil {
 				return err
 			}
-			part.plm, err = appendBudgeted(part.plm, span, budget, 16)
-			if err != nil {
-				return err
-			}
+			part.plm = append(part.plm, span)
 			remaining -= length
 			r.position += length
 		}
@@ -1374,7 +1266,6 @@ func (s *streamIndex) indexMainPacketLengths(ctx context.Context, source *inputS
 	if r.advance() {
 		return FormatError("extra PLM tile-part")
 	}
-	budget.used -= uint64(len(s.packetLengths)) * 128
 	s.packetLengths = nil
 	return ctx.Err()
 }
@@ -1392,19 +1283,13 @@ func (r *packedHeaders) ReadByte() (byte, error) {
 	return value, err
 }
 
-// append 追加包头区间并预留索引内存
-// 入参: ranges 包头区间, budget 元数据预算
-// 返回: error 错误信息
-func (r *packedHeaders) append(ranges []inputRange, budget *layoutBudget) error {
-	var err error
-	r.ranges, err = appendBudgetedSlice(r.ranges, ranges, budget, 16)
-	if err != nil {
-		return err
-	}
+// append 追加包头区间
+// 入参: ranges 包头区间
+func (r *packedHeaders) append(ranges []inputRange) {
+	r.ranges = append(r.ranges, ranges...)
 	for _, part := range ranges {
 		r.remaining += part.length
 	}
-	return nil
 }
 
 // beginPacket 定位下一个集中存储的包头，单个包头不得跨越标记边界
@@ -1469,9 +1354,9 @@ func (r packedHeaders) emptyPrefix(eph bool, limit int64) (int64, error) {
 }
 
 // trailingEmptyPackets 根据集中包头和后续长度表确定分段末尾的零包体数据包数量
-// 入参: lengths 未读长度表, future 后续瓦片分段, eph 是否包含EPH, budget 索引内存预算, probe 非空包头的预读回调，可为nil
+// 入参: lengths 未读长度表, future 后续瓦片分段, eph 是否包含EPH, probe 非空包头的预读回调，可为nil
 // 返回: int64 零包体数据包数量, error 错误信息
-func (r packedHeaders) trailingEmptyPackets(lengths packetLengthReader, future []*tilePart, eph bool, budget *layoutBudget, probe func(packedHeaders, []*tilePart, int64) (int64, error)) (int64, error) {
+func (r packedHeaders) trailingEmptyPackets(lengths packetLengthReader, future []*tilePart, eph bool, probe func(packedHeaders, []*tilePart, int64) (int64, error)) (int64, error) {
 	count, err := lengths.leadingZeros(r.ctx, r.source)
 	if err != nil || count == 0 {
 		return count, err
@@ -1509,7 +1394,7 @@ func (r packedHeaders) trailingEmptyPackets(lengths packetLengthReader, future [
 			break
 		}
 		if len(part.packed) > 0 {
-			ranges, err := orderedPacked(part.packed, budget)
+			ranges, err := orderedPacked(part.packed)
 			if err != nil {
 				return 0, err
 			}
@@ -1518,7 +1403,6 @@ func (r packedHeaders) trailingEmptyPackets(lengths packetLengthReader, future [
 				next.remaining += span.length
 			}
 			additional, err := next.emptyPrefix(eph, target-empty)
-			budget.used -= uint64(len(ranges)) * 16
 			if err != nil {
 				return 0, err
 			}
@@ -1536,17 +1420,16 @@ func (r packedHeaders) trailingEmptyPackets(lengths packetLengthReader, future [
 }
 
 // indexPackedHeaders 按码流中的瓦片分段顺序拆分PPM包头
-// 入参: ctx 上下文, source 输入源, budget 元数据预算
+// 入参: ctx 上下文, source 输入源
 // 返回: error 错误信息
-func (s *streamIndex) indexPackedHeaders(ctx context.Context, source *inputSource, budget *layoutBudget) error {
+func (s *streamIndex) indexPackedHeaders(ctx context.Context, source *inputSource) error {
 	if len(s.main.packed) == 0 {
 		return nil
 	}
-	ranges, err := orderedPacked(s.main.packed, budget)
+	ranges, err := orderedPacked(s.main.packed)
 	if err != nil {
 		return err
 	}
-	defer func() { budget.used -= uint64(len(ranges)) * 16 }()
 	index, offset := 0, int64(0)
 	for _, part := range s.parts {
 		for index < len(ranges) && offset == ranges[index].length {
@@ -1568,10 +1451,7 @@ func (s *streamIndex) indexPackedHeaders(ctx context.Context, source *inputSourc
 			}
 			length := min(remaining, ranges[index].length-offset)
 			if length > 0 {
-				part.headers, err = appendBudgeted(part.headers, inputRange{offset: ranges[index].offset + offset, length: length}, budget, 16)
-				if err != nil {
-					return err
-				}
+				part.headers = append(part.headers, inputRange{offset: ranges[index].offset + offset, length: length})
 				offset += length
 				remaining -= length
 			}
@@ -1983,27 +1863,6 @@ func (d *Decoder) clearTileCache() {
 	d.stateMu.Unlock()
 }
 
-// tileCacheMemoryLocked 在持有stateMu状态下统计缓存条目、瓦片索引及低频码块缓存占用
-// 返回: uint64 缓存内存字节数
-func (d *Decoder) tileCacheMemoryLocked() uint64 {
-	memory := uint64(cap(d.cache)) * 32
-	for _, entry := range d.cache {
-		if entry.tile != nil {
-			memory += entry.tile.totalMemory()
-		}
-	}
-	return memory
-}
-
-// tileCacheMemory 统计缓存条目、瓦片索引及低频码块缓存占用
-// 返回: uint64 缓存内存字节数
-func (d *Decoder) tileCacheMemory() uint64 {
-	d.stateMu.Lock()
-	memory := d.tileCacheMemoryLocked()
-	d.stateMu.Unlock()
-	return memory
-}
-
 // hasTileCache 检查当前是否存在瓦片缓存条目
 // 返回: bool 是否有缓存
 func (d *Decoder) hasTileCache() bool {
@@ -2030,10 +1889,10 @@ func (d *Decoder) cachedTile(index, reduce int) *tileDecoding {
 	return nil
 }
 
-// prepareTileCache 保留当前区域的局部瓦片索引，缓存不超过64项及可用内存的八分之一；多并发解码在途时跳过缓存改写
-// 入参: ctx 上下文, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制
+// prepareTileCache 保留当前区域的局部瓦片索引；多并发解码在途时跳过缓存改写
+// 入参: ctx 上下文, result 目标图像, reduce 分辨率缩减级数
 // 返回: error 取消错误
-func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce int, limits Limits) error {
+func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce int) error {
 	if result.info.Bounds == result.extent {
 		return ctx.Err()
 	}
@@ -2074,14 +1933,10 @@ func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce i
 			count++
 		}
 	}
-	budget := min(uint64(8<<20), limits.MaxMemoryBytes/8)
-	capacity := max(count, cap(d.cache))
-	metadata := uint64(capacity) * 32
-	if count == 0 || budget <= metadata {
+	if count == 0 {
 		d.clearTileCacheLocked()
 		return nil
 	}
-	share := (budget - metadata) / uint64(count)
 	for _, old := range d.cache {
 		if old.tile == nil || old.tile.blockCache == nil {
 			continue
@@ -2098,18 +1953,8 @@ func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce i
 		}
 	}
 	for i := range next[:count] {
-		if next[i].tile != nil {
-			if next[i].tile.memory > share {
-				if next[i].tile.blockCache != nil {
-					next[i].tile.blockCache.clear()
-				}
-				next[i].tile = nil
-				next[i].budget = share
-			} else if next[i].tile.blockCache != nil {
-				next[i].tile.blockCache.setLimit(share - next[i].tile.memory)
-			} else if share > next[i].tile.memory+4096 {
-				next[i].tile.blockCache = newRegionBlockCache(share - next[i].tile.memory)
-			}
+		if next[i].tile != nil && next[i].tile.blockCache == nil {
+			next[i].tile.blockCache = newRegionBlockCache(4 << 20)
 		}
 	}
 	if cap(d.cache) < count {
@@ -2122,32 +1967,23 @@ func (d *Decoder) prepareTileCache(ctx context.Context, result *Raster, reduce i
 	return nil
 }
 
-// decodeCachedTile 复用局部瓦片的包索引及低频码块缓存，索引超出预算时按目标区域解码
-// 入参: ctx 上下文, index 瓦片索引, result 目标图像, reduce 分辨率缩减级数, limits 可用资源限制, pool 持久化工作池
+// decodeCachedTile 复用局部瓦片的包索引及低频码块缓存
+// 入参: ctx 上下文, index 瓦片索引, result 目标图像, reduce 分辨率缩减级数, pool 持久化工作池
 // 返回: error 错误信息
-func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raster, reduce int, limits Limits, pool *waveletPool) error {
+func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raster, reduce int, pool *waveletPool) error {
 	var tile *tileDecoding
 	var needFill bool
-	var fillBudget uint64
 	d.stateMu.Lock()
 	if d.cacheReduce == reduce {
 		for i := range d.cache {
 			if d.cache[i].index == index {
-				totalBudget := min(uint64(8<<20), limits.MaxMemoryBytes/8)
-				metadata := uint64(cap(d.cache)) * 32
-				var budget uint64
-				if totalBudget > metadata {
-					budget = (totalBudget - metadata) / uint64(len(d.cache))
-				}
 				if d.cache[i].tile != nil {
 					tile = d.cache[i].tile
-					if d.activeDecodes <= 1 && tile.blockCache == nil && budget > tile.memory+4096 && result.info.Bounds != result.extent {
-						tile.blockCache = newRegionBlockCache(budget - tile.memory)
+					if d.activeDecodes <= 1 && tile.blockCache == nil && result.info.Bounds != result.extent {
+						tile.blockCache = newRegionBlockCache(4 << 20)
 					}
-				} else if d.activeDecodes <= 1 && d.cache[i].budget < budget {
-					d.cache[i].budget = budget
+				} else if d.activeDecodes <= 1 {
 					needFill = true
-					fillBudget = budget
 				}
 				break
 			}
@@ -2155,73 +1991,43 @@ func (d *Decoder) decodeCachedTile(ctx context.Context, index int, result *Raste
 	}
 	d.stateMu.Unlock()
 	if needFill {
-		available := limits
-		available.MaxMemoryBytes = fillBudget
 		bounds := reduceBounds(d.index.tileBounds(index), reduce)
-		prepared, err := d.prepareTileReduce(ctx, index, bounds, reduce, available)
+		prepared, err := d.prepareTileReduce(ctx, index, bounds, reduce)
 		if err != nil {
-			var limitErr *LimitError
-			if !errors.As(err, &limitErr) {
-				d.stateMu.Lock()
-				for i := range d.cache {
-					if d.cache[i].index == index {
-						d.cache[i].budget = 0
-						break
-					}
-				}
-				d.stateMu.Unlock()
-				return err
-			}
-		} else {
-			if fillBudget > prepared.memory+4096 {
-				prepared.blockCache = newRegionBlockCache(fillBudget - prepared.memory)
-			}
-			cached := false
-			d.stateMu.Lock()
-			if d.activeDecodes <= 1 && d.cacheReduce == reduce {
-				for i := range d.cache {
-					if d.cache[i].index == index && d.cache[i].tile == nil {
-						d.cache[i].tile = prepared
-						cached = true
-						break
-					}
-				}
-			}
-			d.stateMu.Unlock()
-			if !cached && prepared.blockCache != nil {
-				defer prepared.blockCache.clear()
-			}
-			tile = prepared
+			return err
 		}
+		prepared.blockCache = newRegionBlockCache(4 << 20)
+		cached := false
+		d.stateMu.Lock()
+		if d.activeDecodes <= 1 && d.cacheReduce == reduce {
+			for i := range d.cache {
+				if d.cache[i].index == index && d.cache[i].tile == nil {
+					d.cache[i].tile = prepared
+					cached = true
+					break
+				}
+			}
+		}
+		d.stateMu.Unlock()
+		if !cached && prepared.blockCache != nil {
+			defer prepared.blockCache.clear()
+		}
+		tile = prepared
 	}
-	cacheMem := d.tileCacheMemory()
-	if cacheMem >= limits.MaxMemoryBytes {
-		return &LimitError{Resource: "tile cache memory", Limit: limits.MaxMemoryBytes, Required: cacheMem + 1}
-	}
-	limits.MaxMemoryBytes -= cacheMem
 	if tile != nil {
-		return d.reconstructTileWorkersReduce(ctx, tile, result, reduce, limits, d.options.Workers, pool)
+		return d.reconstructTileWorkersReduce(ctx, tile, result, reduce, d.options.Workers, pool)
 	}
-	return d.decodeTileWorkersReduce(ctx, index, result, reduce, limits, d.options.Workers, pool)
+	return d.decodeTileWorkersReduce(ctx, index, result, reduce, d.options.Workers, pool)
 }
 
-// alloc 从瓦片连续块切片分配指定容量，内存紧张时自动退化为精确容量
-// 入参: n 所需区间槽位数, budget 内存预算
-// 返回: []inputRange 独立容量切片, error 预算错误
-func (a *packetPartArena) alloc(n int, budget *layoutBudget) ([]inputRange, error) {
+// alloc 从瓦片连续块切片分配指定容量
+// 入参: n 所需区间槽位数
+// 返回: []inputRange 独立容量切片
+func (a *packetPartArena) alloc(n int) []inputRange {
 	if len(a.slab) < n {
-		chunk := max(n, 512)
-		if budget != nil {
-			if err := budget.add(uint64(chunk), 16); err != nil {
-				chunk = n
-				if err := budget.add(uint64(chunk), 16); err != nil {
-					return nil, err
-				}
-			}
-		}
-		a.slab = make([]inputRange, chunk)
+		a.slab = make([]inputRange, max(n, 512))
 	}
 	res := a.slab[:n:n]
 	a.slab = a.slab[n:]
-	return res, nil
+	return res
 }
